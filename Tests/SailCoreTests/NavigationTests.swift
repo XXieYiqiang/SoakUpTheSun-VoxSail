@@ -85,6 +85,43 @@ struct NavigationTests {
         #expect(demo.path == ["A", "B", "C", "A", "B"])
     }
 
+    @Test(arguments: [DriveMode.automatic, .review])
+    func spokenFormHonorsTheSelectedMode(_ mode: DriveMode) async throws {
+        let desk = SpokenNotebook()
+        let nav = Navigator(surface: desk)
+        defer { nav.stop() }
+        nav.start("点击新建手记，然后输入周六看日落，最后点击保存", policy: policy(mode), spoken: true)
+        if mode == .review {
+            for i in 0..<3 {
+                try await wait(nav, for: .approval)
+                #expect(desk.actions.count == i)
+                let prompt = try #require(nav.checkpoint)
+                nav.accept(id: prompt.id)
+            }
+        }
+        try await wait(nav, for: .finished)
+        #expect(desk.actions.count == 3)
+        #expect(desk.notebook.entries.filter { $0.title == "周六看日落" }.count == 1)
+    }
+
+    @Test func editedSpokenValueIsNotSubmittedOnConfirmation() async throws {
+        let desk = SpokenNotebook()
+        let nav = Navigator(surface: desk)
+        defer { nav.stop() }
+        nav.start("点击新建手记，然后输入周六看日落，最后点击保存", policy: policy(.review), spoken: true)
+        for i in 0..<3 {
+            try await wait(nav, for: .approval)
+            let prompt = try #require(nav.checkpoint)
+            // Same cursor offset, different contents. The final OCR check must notice.
+            if i == 2 { desk.notebook.draft = "周日看日落" }
+            nav.accept(id: prompt.id)
+        }
+        try await wait(nav, for: .failed)
+        #expect(desk.actions.count == 2)
+        #expect(desk.notebook.page == .editor)
+        #expect(desk.notebook.draft == "周日看日落")
+    }
+
     @Test(arguments: [true, false])
     func rejectChangedOrClosedDraft(changed: Bool) async throws {
         let demo = RelayPractice()
@@ -184,6 +221,32 @@ struct NavigationTests {
         try await wait(nav, for: .finished)
         #expect(surface.selected?.title == "出海清单")
         #expect(model.delivered == 1)
+    }
+}
+
+/// Give the simulated editor a measurable insertion point and field bounds,
+/// as required by spoken form verification. No accessibility API is used.
+@MainActor private final class SpokenNotebook: TextCursorChecking {
+    let notebook = PracticeSurface()
+    let rehearsal = true
+    var actions = [SailAction]()
+    func prepare() async throws { try await notebook.prepare() }
+    func releaseInputs() { notebook.releaseInputs() }
+    func insertionAtEnd(ofUTF16 count: Int, in focus: Focus) -> Bool {
+        notebook.page == .editor && focus.field == "文章" && notebook.draft.utf16.count == count
+    }
+    func observe(_ need: CaptureNeed, displayID: UInt32?) async throws -> Snapshot {
+        let view = try await notebook.observe(need, displayID: displayID)
+        guard notebook.page == .editor else { return view }
+        var focus = view.focus
+        focus.textFocus = true
+        focus.editorArea = .bounds(notebook.box("正文").rect(in: view.monitor.bounds))
+        return Snapshot(monitor: view.monitor, focus: focus, words: view.words.filter { $0.text != "正文" },
+                        mouse: view.mouse)
+    }
+    func perform(_ item: PlanItem, verified: Snapshot, progress: @escaping @MainActor (Int) -> Void) async throws {
+        actions.append(item.action)
+        try await notebook.perform(item, verified: verified, progress: progress)
     }
 }
 

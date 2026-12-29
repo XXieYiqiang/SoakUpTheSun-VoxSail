@@ -27,7 +27,7 @@ enum OfflinePlan {
         let form = voice ? SpokenForm(text) : nil
         if let form {
             if form.replacement { print("识别为插入新任务。") }
-            print("口述分步填写。每一步都需要重新确认。")
+            print("口述分步填写。实际操作时会按所选模式逐步核对目标和正文。")
             text = form.request
         } else {
             switch TaskChange.parse(text) {
