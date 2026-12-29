@@ -149,4 +149,6 @@ app="$HOME/Applications/声帆.app/Contents/MacOS/VoxSail"
 
 ## 参与开发
 
-[构建指南](docs/BUILDING.md)介绍了源码结构、签名和自检。遇到问题可以[提交 Issue](https://github.com/XXieYiqiang/SoakUpTheSun-VoxSail/issues)，附上 macOS 版本、声帆版本和复现步骤。请先移除 API 密钥和截图中的个人信息。
+[构建指南](docs/BUILDING.md)介绍了源码结构、签名和自检。[性能与准确度回归](docs/PERFORMANCE.md)记录了本机测速、Live 1.2 校准和离线复测方法。
+
+遇到问题可以[提交 Issue](https://github.com/XXieYiqiang/SoakUpTheSun-VoxSail/issues)，附上 macOS 版本、声帆版本和复现步骤。请先移除 API 密钥和截图中的个人信息。
