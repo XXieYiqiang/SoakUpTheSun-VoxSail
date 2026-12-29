@@ -68,7 +68,7 @@ private final class AudioFeed: @unchecked Sendable {
     private var routeObserver: NSObjectProtocol?
     private var cloud: CloudVoice?
     private var secret = ""
-    private var channel: SpeechChannel?
+    private var channel: SailCore.SpeechChannel?
     private var prefix = PreRoll()
     private var packets: VoiceSampleQueue?
     private var remoteBytes = 0
@@ -204,7 +204,7 @@ private final class AudioFeed: @unchecked Sendable {
                 do {
                     let key = try await cloud.credential()
                     guard current == session else { return }
-                    try SpeechChannel.validateKey(key)
+                    try SailCore.SpeechChannel.validateKey(key)
                     secret = key
                     listen()
                 } catch {
@@ -640,7 +640,7 @@ extension VoiceInput {
                 return
             }
             if channel == nil {
-                let link = try SpeechChannel(key: secret, policy: policy)
+                let link = try SailCore.SpeechChannel(key: secret, policy: policy)
                 channel = link
                 link.partial = { [weak self] text in
                     guard let self, self.cycle == token else { return }

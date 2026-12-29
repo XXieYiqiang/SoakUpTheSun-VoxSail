@@ -231,7 +231,7 @@ public enum DuplexStatus: Sendable {
                     try self.check(run)
                     if selected == .system { initial.prepareSystemPage() }
                     let key = try await self.measureLink(.callCredentials, run:run) { try await credential() }
-                    try SpeechChannel.validateKey(key)
+                    try SailCore.SpeechChannel.validateKey(key)
                     try self.check(run)
                     if let limits {
                         guard let plannerKey else { throw SailError("尚未配置规划密钥。") }
@@ -429,7 +429,7 @@ public enum DuplexStatus: Sendable {
                     _ = try Microphone.selection(channel.microphone)
                     let key = try await channel.credential()
                     try check(run)
-                    try SpeechChannel.validateKey(key)
+                    try SailCore.SpeechChannel.validateKey(key)
                     try await join(channel,key:key,run:run,reconnecting:true,adapter:MediaPeer())
                     try check(run)
                     guard let adapter = peer else { throw MediaDrop.peer }

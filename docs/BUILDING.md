@@ -6,10 +6,7 @@
 
 ## 兼容构建
 
-在 Apple 芯片、macOS 26.5.1 和 Swift 6.3.3 上，直接编译会遇到两个问题。
-
-- `SpeechChannel` 和 macOS SDK 的同名类型冲突，需要指定为 `SailCore.SpeechChannel`。
-- `DuplexPane.swift` 里显示模型名称的字符串表达式会导致类型检查超时，拆成几段即可。
+当前源码已限定 `SailCore.SpeechChannel` 的模块名，并拆分了实时对话页的模型名称表达式。使用 Swift 6.3.3 时可以直接构建。
 
 **1. 获取源码。** 已经克隆项目的读者直接进入仓库根目录即可。
 
@@ -18,23 +15,7 @@ git clone https://github.com/XXieYiqiang/SoakUpTheSun-VoxSail.git
 cd SoakUpTheSun-VoxSail
 ```
 
-**2. 在副本中处理兼容问题。** 下面的 macOS 命令从当前 Git 提交导出一份源码，所有替换都只作用于副本。副本不包含尚未提交的工作区更改。其他版本请先确认这两个问题是否仍然存在。
-
-```sh
-mkdir -p artifacts &&
-build_dir="$(mktemp -d "$PWD/artifacts/voxsail.XXXXXXXX")" &&
-git archive HEAD Package.swift Resources Scripts Sources RustCore | tar -x -C "$build_dir" &&
-cd "$build_dir" &&
-sed -i '' 's/SpeechChannel/SailCore.SpeechChannel/g' \
-  Sources/MacBridge/VoiceInput.swift Sources/MacBridge/ScreenCall.swift \
-  Sources/VoxSail/Services/Connections.swift &&
-sed -i '' 's|Text(voice.model + .*)|let planHost: String = origin == target ? "" : " · " + target\
-                            let planSuffix: String = guideOnly ? "" : "   /   " + plan.model + planHost\
-                            let modelDescription: String = voice.model + " · " + origin + planSuffix\
-                            Text(modelDescription)|' Sources/VoxSail/Views/DuplexPane.swift
-```
-
-**3. 编译并自检。** 继续使用当前终端，留在刚创建的构建目录中。如果计划使用固定签名，请改为执行[固定签名安装](#固定签名安装)。
+**2. 编译并自检。** 如果计划使用固定签名，请改为执行[固定签名安装](#固定签名安装)。
 
 ```sh
 VOXSAIL_ENGINE=swift Scripts/package.sh --native &&
@@ -44,7 +25,7 @@ open dist/声帆.app
 
 `--native` 构建与当前 Mac 处理器匹配的应用，`--universal` 同时包含 Apple 芯片和 Intel 两种架构。`VOXSAIL_ENGINE=swift` 选择 Swift 计算核心和系统 WebKit 通道，即使已安装 Rust 也能使用。
 
-**4. 安装应用。** 退出刚启动的声帆，运行 `open dist`，把「声帆」拖入「应用程序」目录。使用兼容构建时，`dist` 位于 `$build_dir` 下。先完成自检再移动应用，因为脚本需要比对压缩包和应用本体。
+**3. 安装应用。** 退出刚启动的声帆，运行 `open dist`，把「声帆」拖入「应用程序」目录。先完成自检再移动应用，因为脚本需要比对压缩包和应用本体。
 
 ## 固定签名安装
 
@@ -55,7 +36,7 @@ Scripts/signing.sh setup
 VOXSAIL_ENGINE=swift Scripts/install-local.sh
 ```
 
-之后更新时，先退出声帆，在新源码目录中运行第二条命令。使用 Swift 6.3.3 时，先完成[兼容构建](#兼容构建)的前两步。执行 `Scripts/signing.sh status` 可以核对签名身份和安装位置。
+之后更新时，先退出声帆，在新源码目录中运行第二条命令。执行 `Scripts/signing.sh status` 可以核对签名身份和安装位置。
 
 ## 常见问题
 

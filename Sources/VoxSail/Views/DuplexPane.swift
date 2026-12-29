@@ -238,7 +238,9 @@ struct DuplexPane: View {
                             let plan = studio.preferences.model
                             let origin = (try? voice.endpoint().host) ?? ""
                             let target = (try? plan.endpoint().host) ?? ""
-                            Text(voice.model + " · " + origin + (guideOnly ? "" : "   /   " + plan.model + (origin == target ? "" : " · " + target)))
+                            let planHost = origin == target ? "" : " · " + target
+                            let planSuffix = guideOnly ? "" : "   /   " + plan.model + planHost
+                            Text(voice.model + " · " + origin + planSuffix)
                                 .guideText(11).multilineTextAlignment(.center)
                         }
                         if studio.preferences.mode == .automatic {

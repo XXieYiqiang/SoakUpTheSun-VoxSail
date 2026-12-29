@@ -76,9 +76,9 @@ import SailCore
         guard !preview else { throw SailError("不可在预览中保存。") }
         let account = service.endpoint.absoluteString
         if input.trimmed.isEmpty {
-            try SpeechChannel.validateKey(await secrets.get(account))
+            try SailCore.SpeechChannel.validateKey(await secrets.get(account))
         } else {
-            try SpeechChannel.validateKey(input.trimmed)
+            try SailCore.SpeechChannel.validateKey(input.trimmed)
             try await secrets.set(input.trimmed, for: account)
         }
     }
@@ -94,7 +94,7 @@ import SailCore
         var second = planKey.trimmed
         if first.isEmpty { first = try await loadKey(a) }
         if a == b { second = first } else if second.isEmpty { second = try await loadKey(b) }
-        try SpeechChannel.validateKey(first)
+        try SailCore.SpeechChannel.validateKey(first)
         try planner.validate(key: second)
         if !liveKey.trimmed.isEmpty { try await secrets.set(first, for: a) }
         if a != b && !planKey.trimmed.isEmpty { try await secrets.set(second, for: b) }
