@@ -5,6 +5,39 @@ import Testing
 /// Synthetic Live transcript and Luna-style decisions. Use virtual delivery times
 /// so packet reordering, long pauses and takeover are repeatable offline.
 enum LiveFixture {
+    // Ten synthetic prompts in one Live 1.2 call with Luna disabled. Mean
+    // onset-to-first-text 1829.8 ms, first associated decision 1967.6 ms.
+    // Scores below are fixtures, not predictions from the live service.
+    static let firstTextMS = 1830
+    static let decisionLagMS = 138
+    static let tailMS = 1350
+    struct Utterance: Sendable {
+        let prefix: String
+        let ending: String
+        let durationMS: Int
+        let planning: Bool
+        var text: String { prefix + ending }
+        init(_ prefix: String, _ ending: String, _ durationMS: Int, planning: Bool = false) {
+            self.prefix = prefix
+            self.ending = ending
+            self.durationMS = durationMS
+            self.planning = planning
+        }
+    }
+
+    static let utterances = [
+        Utterance("请帮我打开", "日历", 1560),
+        Utterance("请点击", "搜索框", 1584),
+        Utterance("请向下", "滚动三行。", 1828),
+        Utterance("麻烦你把右边的", "保存按钮圈出来", 3151, planning: true),
+        Utterance("请打开", "备忘录,然后新建一条笔记。", 3187),
+        Utterance("请切回", "我刚才的第一个任务", 2478, planning: true),
+        Utterance("请把这段话", "输入到搜索框里,先别提交", 3792, planning: true),
+        Utterance("帮我找到", "最下面一行的详情按钮,把它标出来", 4239, planning: true),
+        Utterance("帮我打开", "浏览器搜索明天上海的天气,然后等我操作。", 4865, planning: true),
+        Utterance("请打开", "备忘录,不对,改成打开日历,然后标出今天的日期", 5117, planning: true),
+    ]
+
     static let start = Data(#"{"type":"session.started","session":{"id":"demo","store":false}}"#.utf8)
     static func input(_ text: String, id: String, from: Int = 0, to: Int = 900) throws -> Data {
         try JSONSerialization.data(withJSONObject: [
@@ -32,6 +65,41 @@ enum LiveFixture {
 }
 
 struct LiveTests {
+    @Test(arguments: LiveFixture.utterances, [1, LiveFixture.decisionLagMS, 322])
+    func replayCalibratedUtterance(_ sample: LiveFixture.Utterance, lag: Int) throws {
+        var session = try LiveFixture.started()
+        let onset = ContinuousClock.now
+        let first = onset.advanced(by: .milliseconds(LiveFixture.firstTextMS))
+        let last = onset.advanced(by: .milliseconds(sample.durationMS + LiveFixture.tailMS))
+        let split = sample.durationMS / 2
+        let head = try LiveFixture.input(sample.prefix, id: "head", to: split)
+        let tail = try LiveFixture.input(sample.ending, id: "tail", from: split, to: sample.durationMS)
+        #expect(try session.consume(head, now: first) == .words(1, sample.prefix))
+        let pending = try LiveFixture.decision("head", stage: "unfinished")
+        let assessed = try session.consume(pending, now: first.advanced(by: .milliseconds(lag)))
+        if case .admit = assessed { Issue.record("未说完的半句不应执行") }
+        #expect(try session.consume(tail, now: last) == .words(1, sample.text))
+        let decision = try LiveFixture.decision("tail", stage: sample.planning ? "needs_plan" : "ready")
+        let verdict = try session.consume(decision, now: last.advanced(by: .milliseconds(lag)))
+        #expect(verdict == .admit(1, 2, sample.text, sample.planning))
+    }
+
+    @Test func oldVerdictArrivesAfterCorrection() throws {
+        var session = try LiveFixture.started()
+        let first = ContinuousClock.now.advanced(by: .milliseconds(LiveFixture.firstTextMS))
+        let old = "请打开备忘录"
+        let revision = "，不对，改成打开日历"
+        _ = try session.consume(LiveFixture.input(old, id: "old"), now: first)
+        _ = try session.consume(LiveFixture.input(revision, id: "new", from: 900, to: 2200),
+                                now: first.advanced(by: .milliseconds(90)))
+        let late = first.advanced(by: .milliseconds(LiveFixture.decisionLagMS))
+        #expect(try session.consume(LiveFixture.decision("old"), now: late) == .none)
+        #expect(session.scoredOpening == nil)
+        let latest = try session.consume(LiveFixture.decision("new"), now: late.advanced(by: .milliseconds(90)))
+        #expect(latest == .admit(1, 2, old + revision, false))
+        #expect(try Commands.parse(old + revision) == [.doAction(.launch("日历"))])
+    }
+
     @Test func eachVerdictBelongsToOneSpelling() throws {
         var session = try LiveFixture.started()
         let speech = try LiveFixture.input("打开日历", id: "one")
