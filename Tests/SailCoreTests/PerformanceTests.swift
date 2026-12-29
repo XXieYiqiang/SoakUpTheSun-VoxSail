@@ -43,6 +43,30 @@ struct PerformanceTests {
             throw SailError("长句分包没有保留完整指令。")
         }
 
+        for (key, calls, steps, batch) in [
+            ("simple", [StreamFixture.single], 1, 8),
+            ("medium", [StreamFixture.edit], 3, 4),
+            ("complex", StreamFixture.series, 12, 1),
+        ] {
+            let events = try StreamFixture.events(calls, chunk: 12)
+            try sample("stream.\(key)", batch: batch) {
+                var acc = ReplyAccumulator(api: .responses, tools: StreamFixture.tools)
+                var reader = StepReader()
+                var items = 0
+                for event in events {
+                    let delta = try acc.accept(event: event)
+                    for update in acc.steps(delta, reader: &reader) {
+                        if case .item = update { items += 1 }
+                    }
+                }
+                let result = try acc.finish()
+                guard items == steps, result.callWidths.reduce(0, +) == steps, result.callIssues.isEmpty else {
+                    throw SailError("模拟回包与流式动作数不符。")
+                }
+                return items
+            }
+        }
+
         // Distinct boxes on a 40 × 20 grid plus two identically labelled controls.
         let grid = (0..<800).map { i in
             WordBox("项目\(i)", Patch(Double(i % 40) / 40, Double(i / 40) / 20, 0.02, 0.03))
