@@ -13,6 +13,7 @@ final class VideoMailbox: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
     private var dead = false
     private var latest: CVPixelBuffer?
     private var sequence = 0
+    private var generation = 0
     private var seenAt = 0.0
     private var capturedAt = 0.0
     private var idle = false
@@ -46,6 +47,7 @@ final class VideoMailbox: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
             idle = true
         default:
             latest = nil
+            generation &+= 1
             idle = false
             if status == .stopped { dead = true }
         }
@@ -63,6 +65,7 @@ final class VideoMailbox: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
     }
     struct Sample {
         var revision: Int
+        fileprivate let generation: Int
         var updated: TimeInterval
         var buffer: CVPixelBuffer
         var idle: Bool
@@ -74,7 +77,14 @@ final class VideoMailbox: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
         // An idle callback refreshes the clock but not the actual pixels.
         if let after, capturedAt < after { return nil }
         guard let latest else { return nil }
-        return Sample(revision: sequence, updated: seenAt, buffer: latest, idle: idle)
+        return Sample(revision: sequence, generation: generation, updated: seenAt, buffer: latest, idle: idle)
+    }
+
+    /// A copy can outlive the surface that was current when it began.
+    /// Normal frame delivery is fine. A blank, suspension or stop invalidates
+    /// the old pixels even if the stream has already resumed.
+    func stillValid(_ sample: Sample) -> Bool {
+        lock.withLock { !dead && latest != nil && sample.generation == generation }
     }
 
     /// Wait for a change only when the latest frame is ineligible. Each
@@ -250,6 +260,16 @@ struct CapturePacing {
     func read(_ filter: SCContentFilter, config: SCStreamConfiguration, fps: Int, verify: Bool,
               after:TimeInterval? = nil, adaptiveDisplay: UInt32? = nil) async throws -> CGImage
     {
+        func still() async throws -> CGImage {
+            try Task.checkCancellation()
+            let current = token
+            fallback += 1
+            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            try Task.checkCancellation()
+            guard current == token else { throw CancellationError() }
+            return image
+        }
+        try Task.checkCancellation()
         stop?.cancel()
         do {
             // A changing estimate must never interrupt a pending verification.
@@ -258,9 +278,7 @@ struct CapturePacing {
                 try open(filter, config: config, fps: fps, adaptiveDisplay: adaptiveDisplay)
             }
         } catch {
-            try Task.checkCancellation()
-            fallback += 1
-            return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            return try await still()
         }
         let ticket = token
         defer {
@@ -295,7 +313,7 @@ struct CapturePacing {
                 let copy = await Task.detached(priority: .userInitiated) { VideoMailbox.copy(frame.buffer) }.value
                 try Task.checkCancellation()
                 guard token == ticket else { throw CancellationError() }
-                if let copy {
+                if let copy, receiver.stillValid(frame) {
                     if adaptiveDisplay != nil {
                         pacing.copied(in: ProcessInfo.processInfo.systemUptime - now)
                     }
@@ -307,8 +325,6 @@ struct CapturePacing {
             guard token == ticket else { throw CancellationError() }
             clear()
         }
-        try Task.checkCancellation()
-        fallback += 1
-        return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        return try await still()
     }
 }

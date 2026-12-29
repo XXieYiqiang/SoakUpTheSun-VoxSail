@@ -90,6 +90,25 @@ struct VideoMailboxTests {
         #expect(frame != nil)
     }
 
+    @Test(arguments: [SCFrameStatus.blank, .suspended])
+    func copyMustNotOutliveAnInterruption(_ status: SCFrameStatus) throws {
+        let box = VideoMailbox()
+        let reused = try pixels()
+        box.accept(.started, buffer: reused, now: now)
+        let copying = try #require(try box.sample())
+        box.accept(.idle, buffer: nil, now: now)
+        box.accept(.complete, buffer: try pixels(), now: now)
+        #expect(box.stillValid(copying))
+        box.accept(status, buffer: nil, now: now)
+        #expect(!box.stillValid(copying))
+        box.accept(.complete, buffer: reused, now: now)
+        #expect(!box.stillValid(copying))
+        let resumed = try #require(try box.sample())
+        #expect(box.stillValid(resumed))
+        box.retire()
+        #expect(!box.stillValid(resumed))
+    }
+
     @Test(arguments: [true, false])
     func endedStreamsRejectLateFrames(_ explicit: Bool) async throws {
         let box = VideoMailbox()
