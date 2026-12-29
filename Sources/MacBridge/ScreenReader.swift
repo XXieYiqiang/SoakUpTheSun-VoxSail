@@ -236,10 +236,13 @@ struct FrameSignature: Equatable, Sendable {
     private var captureTitle: Int?
     private var filter:
         (id: UInt32, frame: CGRect, content: SCContentFilter, time: TimeInterval, privateApps: Set<pid_t>)?
-    private var cached: (stamp: Date, monitor: Monitor, focus: Focus, signature: FrameSignature, words: [WordBox])?
+    private var cached: (until: ContinuousClock.Instant, monitor: Monitor, focus: Focus,
+                         signature: FrameSignature, words: [WordBox])?
+    private var generation = 0
     private var expiry: Task<Void, Never>?
 
     func clear() {
+        generation &+= 1
         pump.clear()
         captureFocus = nil
         captureTitle = nil
@@ -248,6 +251,39 @@ struct FrameSignature: Equatable, Sendable {
         expiry?.cancel()
         expiry = nil
         cached = nil
+    }
+
+    private func check(_ ticket: Int) throws {
+        try Task.checkCancellation()
+        guard generation == ticket else { throw CancellationError() }
+    }
+
+    func words(in image: CGImage, monitor: Monitor, focus: Focus,
+               recognize: (CGImage) async throws -> [WordBox] = TextVision.readFrame) async throws -> [WordBox] {
+        try Task.checkCancellation()
+        let ticket = generation
+        // With no matching window there is nothing to reuse. Hash these
+        // immutable pixels alongside OCR, never ahead of it on the main actor.
+        async let fingerprint = FrameSignature(image)
+        if let cache = cached, cache.focus == focus, cache.monitor == monitor, .now < cache.until {
+            let key = await fingerprint
+            try check(ticket)
+            if cache.signature == key, .now < cache.until { return cache.words }
+        }
+        let result = try await recognize(image)
+        let key = await fingerprint
+        try check(ticket)
+        if let key {
+            let until = ContinuousClock.now.advanced(by: .milliseconds(2500))
+            cached = (until, monitor, focus, key, result)
+            expiry?.cancel()
+            expiry = Task { [weak self] in
+                do { try await Task.sleep(until: until, clock: .continuous) } catch { return }
+                guard !Task.isCancelled else { return }
+                self?.cached = nil
+            }
+        }
+        return result
     }
 
     private func excludingSelf(_ monitor: Monitor) async throws -> SCContentFilter {
@@ -262,7 +298,9 @@ struct FrameSignature: Equatable, Sendable {
             return cache.content
         }
         pump.clear()
+        let ticket = generation
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        try check(ticket)
         guard let display = content.displays.first(where: { $0.displayID == monitor.id }) else {
             throw SailError("这块屏幕已断开，请重新选择。")
         }
@@ -349,8 +387,9 @@ struct FrameSignature: Equatable, Sendable {
         let earliestFrame = changedPage ? ProcessInfo.processInfo.systemUptime : speechBoundary
         // A settling probe must not consume the pending pre-input check.
         if !requireFresh { strict = false }
+        let ticket = generation
         let f = try await excludingSelf(monitor)
-        try Task.checkCancellation()
+        try check(ticket)
         let config = SCStreamConfiguration()
         let scale = min(Double(f.pointPixelScale), 2880 / max(monitor.bounds.width, monitor.bounds.height))
         config.width = Int((monitor.bounds.width * scale).rounded())
@@ -366,38 +405,20 @@ struct FrameSignature: Equatable, Sendable {
             } else {
                 shot = try await SCScreenshotManager.captureImage(contentFilter: f, configuration: config)
             }
+            try check(ticket)
             if speechBoundary == speechStarted { speechStarted = nil }
         } catch is CancellationError { throw CancellationError() } catch {
+            try check(ticket)
             pump.clear()
             filter = nil
             throw SailError("没有取得屏幕画面。请检查录屏权限和显示器连接。")
         }
-        try Task.checkCancellation()
         guard let sample = await Task.detached(priority: .userInitiated, operation: { Luma(image: shot) }).value else {
             throw SailError("读取屏幕像素失败。")
         }
-        var words = [WordBox]()
-        if need == .words {
-            let signature = await Task.detached(priority: .userInitiated) { FrameSignature(shot) }.value
-            try Task.checkCancellation()
-            if let signature, let cache = cached, cache.focus == front,
-                cache.monitor == monitor && cache.signature == signature && -cache.stamp.timeIntervalSinceNow < 2.5
-            {
-                words = cache.words
-            } else {
-                words = try await TextVision.readFrame(shot)
-                try Task.checkCancellation()
-                if let signature {
-                    cached = (Date(), monitor, front, signature, words)
-                    expiry?.cancel()
-                    expiry = Task { [weak self] in
-                        do { try await Task.sleep(for: .milliseconds(2500)) } catch { return }
-                        self?.cached = nil
-                    }
-                }
-            }
-        }
-        try Task.checkCancellation()
+        try check(ticket)
+        let words = need == .words ? try await self.words(in: shot, monitor: monitor, focus: front) : []
+        try check(ticket)
         let windows = SystemView.windows(browser: browser)
         let (after, newRect) = SystemView.current(measureEditor: true, desktopOn: allowDesktop ? displayID : nil,
                                                   visibleWindows: windows)
