@@ -203,6 +203,8 @@ import WebKit
                preferred: CallTransport = .system, request: UUID? = nil) async throws
         -> String
     {
+        try Task.checkCancellation()
+        guard !ended else { throw CancellationError() }
         wantsVideo = withVideo
         #if VOX_RTC && canImport(VoxRTC)
         if preferred.selected(operating: operating, video: withVideo, omni: omni) == .native {
@@ -244,10 +246,17 @@ import WebKit
         #endif
         prepareSystemPage()
         attachIndicator(test: testOnly)
-        try await waitForPage()
-        let value = try await run(
-            "return await engine.open(dry,withVideo,operating,omni)",
-            ["dry": testOnly, "withVideo": withVideo, "operating": operating, "omni": omni])
+        // WebKit doesn't cancel a pending JavaScript promise with the Swift
+        // task. This peer belongs to a single offer, so close it on cancellation
+        // to release both the waiting continuation and the sharing indicator.
+        let value = try await withTaskCancellationHandler {
+            try await waitForPage()
+            return try await run(
+                "return await engine.open(dry,withVideo,operating,omni)",
+                ["dry": testOnly, "withVideo": withVideo, "operating": operating, "omni": omni])
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.close() }
+        }
         guard let offer = value as? [String: Any], let sdp = Self.localDescription(offer["sdp"] as? String)
         else { throw SailError("WebRTC 未生成有效的本地连接参数。") }
         partialOffer = offer["partial"] as? Bool == true
