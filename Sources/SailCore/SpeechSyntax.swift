@@ -99,7 +99,10 @@ struct SpeechSyntax {
             guard collectClauses, start < end else { return }
             let part = Self.tidy(raw[start..<end])
             guard !part.isEmpty else { return }
-            if pendingLink { hasFollowup = true }
+            if pendingLink {
+                hasFollowup = true
+                pendingLink = false
+            }
             clauses.append(part)
         }
 
@@ -184,10 +187,17 @@ struct SpeechSyntax {
                 }
             case .link:
                 let actionFollows = SpeechLexicon.command.match(following) != nil
+                // 最后 only starts a step after punctuation or a quoted value,
+                // never in a label like 最后保存 or a position like 最后一行.
+                let final = token.word.hasPrefix("最后")
+                if final && !atBoundary {
+                    guard let last = before.last(where: { !$0.isWhitespace }),
+                          QuoteScanner.pairs.values.contains(last) else { break }
+                }
                 // A bare 再 often belongs to a word or title (再见).
-                if !isObject, !before.isEmpty, (!query || actionFollows),
+                if !isObject, !before.isEmpty || (final && !clauses.isEmpty), (!query || actionFollows),
                    (token.word != "再" || clauseStart || actionFollows) {
-                    if firstLink == nil, token.word.count > 1 { firstLink = index }
+                    if !final, firstLink == nil, token.word.count > 1 { firstLink = index }
                     if waitingForClause, actionFollows {
                         revisionEnd = following.startIndex
                         waitingForClause = false
@@ -254,6 +264,9 @@ struct SpeechSyntax {
             return
         }
         add(raw.endIndex)
+        // A discrete plan must parse in full. Keep firstLink for the separate
+        // streaming path, which can still receive the rest of an utterance.
+        if pendingLink { clauses.removeAll() }
         if let revisionEnd, !waitingForClause {
             replacement = Self.completeReplacement(raw[revisionEnd...])
             if replacement { negative = false }

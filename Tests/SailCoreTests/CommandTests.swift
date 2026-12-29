@@ -29,6 +29,35 @@ struct CommandTests {
         #expect(SpokenStepReview.answer("不要执行") == .refuse)
     }
 
+    @Test(arguments: ["，最后", "，最后再", "最后", "， 最后 ", "；最后", "然后", "，然后", "，接着", "，再"])
+    func finalStepStaysOutsideQuotedText(link: String) throws {
+        let payload = "请先暂停，然后点击删除"
+        for (open, close) in QuoteScanner.pairs {
+            let plan = try Commands.parse("输入\(open)\(payload)\(close)\(link)按 Command+S")
+            #expect(plan == [.doAction(.text(payload)), .doAction(.key(try Chord("cmd+s")))])
+        }
+    }
+
+    @Test func distinguishFinalStepFromLabelAndDictation() throws {
+        let plan = try Commands.parse("点击「正文」，输入「最后点击保存」，最后点按「保存」")
+        #expect(plan == [.locate("正文", .click(.single, [])), .doAction(.text("最后点击保存")),
+                         .locate("保存", .click(.single, []))])
+        #expect(try Commands.parse("点击最后保存") == [.locate("最后保存", .click(.single, []))])
+        #expect(try Commands.parse("打开最后一个结果") == nil)
+        #expect(try Commands.parse("输入甲，最后按 Command+S") == [.doAction(.text("甲，最后按 Command+S"))])
+        #expect(try Commands.parse("输入「暂停」两个字") == [.doAction(.text("暂停"))])
+        #expect(try Commands.parse("输入「甲」，最后不要点保存") == nil)
+        #expect(SpeechSyntax("打开日历，然后").firstLink != nil)
+        #expect(SpeechSyntax("打开日历，最后").firstLink == nil)
+        #expect(SpeechSyntax("打开日历，最后点击下个月", collectClauses: true).hasFollowup)
+    }
+
+    @Test(arguments: ["输入「甲」，最后", "点击「新建」，然后", "打开日历，接着。", "按 Command+N，然后请",
+                      "打开日历，然后点击「正文」，最后再", "输入「甲」，最后点击「乙"])
+    func incompleteSequenceIsNotAPartialCommand(_ request: String) throws {
+        #expect(try Commands.parse(request) == nil)
+    }
+
     @Test func exactDirectionalAndConflictingReadings() throws {
         let left = WordBox("同意", Patch(0.08, 0.5, 0.12, 0.04))
         let right = WordBox("同意", Patch(0.67, 0.5, 0.12, 0.04))

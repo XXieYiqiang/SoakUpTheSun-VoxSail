@@ -350,7 +350,9 @@ enum SpeechLexicon {
     }
 
     static let token = SpeechIndex<Token>([
-        (.link, links + [" and then ", " then "]),
+        // 最后 can describe an ordinal. Only the scanner with clause and quote
+        // boundaries can disambiguate it. Never use it as an early Live trigger.
+        (.link, links + ["最后再", "最后", " and then ", " then "]),
         (.dictate, literalHeads + ["复制", "叫做"]),
         (.mention, ["他说", "她说", "他们说", "她们说", "说的是", "举例", "比如说", "我说过",
                     "听他说", "有人说", "同事说", "朋友说", "对方说", "他刚才说", "她刚才说", "举个例子"]),
