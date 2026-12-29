@@ -46,6 +46,15 @@ VOXSAIL_ENGINE=swift Scripts/install-local.sh
 
 ## 本机自检
 
+在仓库根目录运行离线回归。第一条命令测试简单口令、练习区的逐步操作、任务切换和实时事件乱序。第二条单独测量优化构建的解析、定位和帧比较耗时。所有模型回复和通话事件都来自合成样例，无需密钥、录屏或麦克风权限。
+
+```sh
+VOXSAIL_ENGINE=swift Scripts/swift.sh test
+VOXSAIL_ENGINE=swift VOXSAIL_BENCHMARK=1 Scripts/swift.sh test -c release -Xswiftc -enable-testing --filter localLatency
+```
+
+基准先预热一次，再测 31 批。输出的 `p50_us` 和 `p95_us` 是每批单次平均耗时的中位数和第 95 百分位，单位为微秒。比较改动时请使用同一台机器、编译参数和输入，并核对 `checksum`。这些时间不包括网络或模型推理。
+
 [发布包检查脚本](../Scripts/verify.sh)会验证压缩包、签名、架构和通话通道，并用静音和合成画面测试 WebRTC。需要单独检查时，可在带图形桌面的会话中运行以下命令。
 
 ```sh

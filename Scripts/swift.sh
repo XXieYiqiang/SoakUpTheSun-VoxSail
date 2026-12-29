@@ -6,6 +6,20 @@ export SWIFTPM_MODULECACHE_OVERRIDE="$PWD/.cache/swift"
 mkdir -p .cache/{clang,swift,spm,config,security}
 subcommand="$1"
 shift
+# Standalone Command Line Tools ship Swift Testing outside the SDK.
+# SwiftPM already configures both frameworks when using full Xcode.
+if [[ "$subcommand" == test ]]; then
+    developer="$(xcode-select -p)"
+    support="$developer/Library/Developer"
+    if [[ -d "$support/Frameworks/Testing.framework" && ! -d "$support/Frameworks/XCTest.framework" ]]; then
+        set -- --disable-xctest --enable-swift-testing \
+            -Xswiftc -F -Xswiftc "$support/Frameworks" \
+            -Xswiftc -plugin-path -Xswiftc "$developer/usr/lib/swift/host/plugins/testing" \
+            -Xlinker -F -Xlinker "$support/Frameworks" \
+            -Xlinker -rpath -Xlinker "$support/Frameworks" \
+            -Xlinker -rpath -Xlinker "$support/usr/lib" "$@"
+    fi
+fi
 export PATH="$PWD/.cache/rust/prefix/bin:$PATH"
 engine="${VOXSAIL_ENGINE:-auto}"
 case "$engine" in
