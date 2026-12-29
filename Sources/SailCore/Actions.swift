@@ -388,13 +388,30 @@ extension Spot {
     public var label: String { String(format: "(%.0f%%, %.0f%%)", x * 100, y * 100) }
 }
 extension String {
-    public var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
+    public var trimmed: String {
+        guard let first = unicodeScalars.first, let last = unicodeScalars.last else { return self }
+        let whitespace = CharacterSet.whitespacesAndNewlines
+        guard whitespace.contains(first) || whitespace.contains(last) else { return self }
+        return trimmingCharacters(in: whitespace)
+    }
     public var nilIfEmpty: String? { isEmpty ? nil : self }
     public var normalized: String {
-        folding(
-            options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: Locale(identifier: "zh_CN")
-        )
-        .components(separatedBy: .whitespacesAndNewlines).joined().lowercased()
+        // Most OCR labels and short commands need no width, accent or space
+        // folding. Check scalars, not graphemes: a combining mark must still
+        // send the *whole* string through Foundation's contextual folding.
+        var uppercase = false
+        for scalar in unicodeScalars {
+            switch scalar.value {
+            case 0x41...0x5A: uppercase = true
+            case 0x21...0x7E, 0x4E00...0x9FFF: break
+            default:
+                return folding(
+                    options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: Locale(identifier: "zh_CN")
+                )
+                .components(separatedBy: .whitespacesAndNewlines).joined().lowercased()
+            }
+        }
+        return uppercase ? lowercased() : self
     }
     public func hasAny(_ words: [String]) -> Bool { words.contains(where: contains) }
 }
