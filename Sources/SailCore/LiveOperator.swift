@@ -878,8 +878,10 @@ public struct LiveOperator {
                 boundary = quiet || (e.start_ms.flatMap { start in end.map { start - $0 > SpeechRechecks.quietMS } }
                     ?? (age > SpeechRechecks.quiet)) || age >= Self.chatterLifetime
             }
-            let punctuation = !boundary && !words.trimmed.isEmpty &&
-                !LiveRevision.literal(words) && delta.allSatisfy { $0 == " " || "，,。".contains($0) }
+            // Only a punctuation-only delta can inherit a verdict. Check
+            // the small fragment before scanning the entire previous turn.
+            let punctuation = !boundary && delta.allSatisfy { $0 == " " || "，,。".contains($0) } &&
+                !words.trimmed.isEmpty && !LiveRevision.literal(words)
             if !punctuation {
                 equivalentIDs.removeAll()
                 // Only an unjudged voice proposal can still own an earlier

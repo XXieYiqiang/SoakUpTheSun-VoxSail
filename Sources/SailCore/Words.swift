@@ -29,7 +29,10 @@ public enum ConversationCue: Equatable, Sendable {
         let value = SpeechLexicon.controlSpelling(raw)
         let old = SpeechLexicon.controlSpelling(previous)
         guard value != old else { return false }
-        let common = zip(value.utf8, old.utf8).prefix(while: { $0 == $1 }).count
+        // Appending is the normal case. Only a real rewrite needs to walk
+        // paired bytes to locate the first disagreement in the two spellings.
+        let common = value.utf8.starts(with: old.utf8) ? old.utf8.count
+            : zip(value.utf8, old.utf8).prefix(while: { $0 == $1 }).count
         // Only rescan the full sentence if a cue could straddle or follow
         // the first changed byte. Range offsets are internal to each string.
         let window = value.suffix(value.utf8.count - common + 8)

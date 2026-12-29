@@ -28,6 +28,20 @@ struct PerformanceTests {
             }
             return count
         }
+        let phrase = String(repeating: "对比列表里面左边的行程表和右边的参考记录", count: 6) + "，把改动的位置圈出来"
+        let fragments = try stride(from: 0, to: phrase.count, by: 3).map { offset in
+            try LiveFixture.input(String(phrase.dropFirst(offset).prefix(3)), id: "p\(offset)",
+                                  from: offset * 40, to: offset * 40 + 120)
+        }
+        let verdict = try LiveFixture.decision("p\((fragments.count - 1) * 3)", stage: "needs_plan")
+        try sample("live.fragmented", batch: 2) {
+            var session = try LiveFixture.started()
+            for fragment in fragments { _ = try session.consume(fragment) }
+            if case .admit(_, _, let value, _) = try session.consume(verdict), value == phrase {
+                return value.utf8.count
+            }
+            throw SailError("长句分包没有保留完整指令。")
+        }
 
         // Distinct boxes on a 40 × 20 grid plus two identically labelled controls.
         let grid = (0..<800).map { i in

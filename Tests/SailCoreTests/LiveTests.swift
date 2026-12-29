@@ -65,6 +65,37 @@ enum LiveFixture {
 }
 
 struct LiveTests {
+    @Test(arguments: ["，", ",", "。", " ", " ，。"])
+    func punctuationCanOnlyReuseAnOrdinaryVerdict(_ punctuation: String) throws {
+        let start = ContinuousClock.now.advanced(by: .milliseconds(LiveFixture.firstTextMS))
+        let tail = start.advanced(by: .milliseconds(90))
+        let scored = start.advanced(by: .milliseconds(LiveFixture.decisionLagMS))
+        for text in ["请打开日历", "输入今天", "输入「明天」", "Type example"] {
+            var session = try LiveFixture.started()
+            _ = try session.consume(LiveFixture.input(text, id: "first"), now: start)
+            _ = try session.consume(LiveFixture.input(punctuation, id: "end", from: 900, to: 920), now: tail)
+            let old = try session.consume(LiveFixture.decision("first"), now: scored)
+            if text == "请打开日历" {
+                #expect(old == .admit(1, 2, text + punctuation, false))
+                #expect(try session.consume(LiveFixture.decision("end"), now: scored) == .none)
+            } else {
+                #expect(old == .none)
+                #expect(session.scoredOpening == nil)
+                #expect(session.awaitingVerdict)
+            }
+        }
+    }
+
+    @Test(arguments: ["别动", "不 对", "暂 停", "取消", "停止", "不要执行", "先停一下"])
+    func splitInterruptionsRemainEffective(_ interruption: String) {
+        let words = "请帮我打开日历，" + interruption
+        let split = words.index(before: words.endIndex)
+        #expect(ConversationCue.cutsLiveInput(words, since: String(words[..<split])) ||
+                ConversationCue.cutsLiveInput(String(words[..<split]), since: "请帮我打开日历，"))
+        #expect(!ConversationCue.cutsLiveInput("输入「\(interruption)」", since: "输入「"))
+        #expect(!ConversationCue.cutsLiveInput(words + "。", since: words))
+    }
+
     @Test(arguments: LiveFixture.utterances, [1, LiveFixture.decisionLagMS, 322])
     func replayCalibratedUtterance(_ sample: LiveFixture.Utterance, lag: Int) throws {
         var session = try LiveFixture.started()

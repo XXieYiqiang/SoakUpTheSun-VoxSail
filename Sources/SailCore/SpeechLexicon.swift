@@ -334,7 +334,7 @@ enum SpeechLexicon {
     }
 
     static func controlSpelling(_ text: String) -> String {
-        guard text.contains(where: \.isWhitespace) else { return text }
+        guard text.unicodeScalars.contains(where: { $0.properties.isWhitespace }) else { return text }
         // Join ASR-spaced Chinese syllables without erasing the delimiters
         // of an English verb, even in a sentence containing an app name.
         var result = ""
