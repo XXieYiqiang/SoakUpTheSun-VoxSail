@@ -19,6 +19,17 @@ struct CommandTests {
         #expect(try Commands.parse("请打开备忘录不对改成打开日历") == [.doAction(.launch("日历"))])
     }
 
+    @Test func annotationControlsAndPunctuationRespectClauseBoundaries() throws {
+        #expect(try Commands.parse("重看标注") == [.doAction(.recall)])
+        #expect(try Commands.parse("请清空标注。") == [.doAction(.erase(nil))])
+        #expect(try Commands.parse("打开日历，然后清除标注") == [.doAction(.launch("日历")), .doAction(.erase(nil))])
+        #expect(try Commands.parse("输入「清除标注」四个字。") == [.doAction(.text("清除标注"))])
+        #expect(try Commands.parse("输入清除标注！") == [.doAction(.text("清除标注！"))])
+        #expect(try Commands.parse("TYPE Show again!") == [.doAction(.text("Show again!"))])
+        #expect(try Commands.parse("点击「重看标注」") == [.locate("重看标注", .click(.single, []))])
+        #expect(try Commands.parse("打开日历，然后点击第一个结果") == nil)
+    }
+
     @Test func speechHasAnExplicitPayload() throws {
         let form = try #require(SpokenForm("点击搜索框，然后输入声帆，最后点击查询"))
         #expect(form.steps == [.locate("搜索框", .click(.single, [])), .doAction(.text("声帆")),

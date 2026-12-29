@@ -74,17 +74,30 @@ public enum Instruction: Hashable, Sendable {
 }
 
 public enum Commands {
+    private static func annotationControl(_ text: String) -> Instruction? {
+        switch ConversationCue.recognize(text) {
+        case .dismiss: return .doAction(.erase(nil))
+        case .recall: return .doAction(.recall)
+        default: return nil
+        }
+    }
+
     /// A compound request is used locally only if all clauses can be parsed.
     /// Later clauses are located again after the page changes.
     public static func parse(_ text: String) throws -> [Instruction]? {
         let raw = text.trimmed
         guard !raw.isEmpty, raw.count <= 12_000 else { throw SailError("请用 1 到 12,000 个字描述任务。") }
-        if ConversationCue.recognize(raw) == .dismiss { return [.doAction(.erase(nil))] }
-        if ConversationCue.recognize(raw) == .recall { return [.doAction(.recall)] }
+        if let control = annotationControl(raw) { return [control] }
         let clauses = QuoteScanner.clauses(raw)
         guard !clauses.isEmpty else { return nil }
         var result: [Instruction] = []
         for part in clauses {
+            // The scanner strips politeness and punctuation. Only a changed
+            // clause can contain an annotation cue we haven't checked yet.
+            if !part.utf8.elementsEqual(raw.utf8), let control = annotationControl(part) {
+                result.append(control)
+                continue
+            }
             guard let items = try parseOne(part) else { return nil }
             result.append(contentsOf: items)
         }
@@ -92,13 +105,10 @@ public enum Commands {
         return result
     }
 
-    private static func parseOne(_ clause: String) throws -> [Instruction]? {
-        let value = clause.trimmed
+    private static func parseOne(_ value: String) throws -> [Instruction]? {
         let lower = value.normalized
-        if ScreenReference.needsScreen(value) { return nil }
+        if ScreenReference.position(inNormalized: lower) != nil { return nil }
         func one(_ action: SailAction) -> [Instruction] { [.doAction(action)] }
-        if ConversationCue.recognize(value) == .dismiss { return one(.erase(nil)) }
-        if ConversationCue.recognize(value) == .recall { return one(.recall) }
         if let g = value.captures(#"(?:恢复标注|再显示标注|重看标注)\s*([a-zA-Z0-9_\u4e00-\u9fa5-]{1,60})"#) {
             return one(.recallMark(g[1]))
         }
@@ -140,7 +150,7 @@ public enum Commands {
             }
             return one(.launch(app))
         }
-        if let rest = value.droppingOne(["输入文字", "输入", "写入", "键入", "打字", "type "]) {
+        if let rest = value.droppingOne(SpeechLexicon.dictation) {
             let text = String(rest.drop(while: { "：:".contains($0) })).unquoted
             guard !text.isEmpty else { throw SailError("请输入要写入的内容。") }
             return one(.text(text))
@@ -226,12 +236,7 @@ public enum Commands {
         if let g = lower.captures(#"回看第?(\d{1,3})(?:步|张|帧)(?:画面)?"#), let n = Int(g[1]) {
             return one(.inspectHistory(n))
         }
-        let short = [
-            "全选": "cmd+a", "复制": "cmd+c", "剪切": "cmd+x", "粘贴": "cmd+v", "撤销": "cmd+z",
-            "重做": "cmd+shift+z", "保存": "cmd+s", "新建标签页": "cmd+t", "刷新": "cmd+r",
-            "回车": "return", "换行": "return", "按回车": "return", "退格": "delete", "新建窗口": "cmd+n",
-        ]
-        if let key = short[lower] { return one(.key(try Chord(key))) }
+        if let key = shortcuts[lower] { return one(.key(try Chord(key))) }
         if let k = value.droppingOne(["按下快捷键", "快捷键", "按下", "按一下", "按", "press "]), !k.isEmpty {
             guard let chord = try? Chord(k.unquoted) else { return nil }
             return one(.key(chord))
@@ -239,6 +244,12 @@ public enum Commands {
         if let chord = try? Chord(value), !chord.modifiers.isEmpty { return one(.key(chord)) }
         return nil
     }
+
+    private static let shortcuts = [
+        "全选": "cmd+a", "复制": "cmd+c", "剪切": "cmd+x", "粘贴": "cmd+v", "撤销": "cmd+z",
+        "重做": "cmd+shift+z", "保存": "cmd+s", "新建标签页": "cmd+t", "刷新": "cmd+r",
+        "回车": "return", "换行": "return", "按回车": "return", "退格": "delete", "新建窗口": "cmd+n",
+    ]
 
     static func count(_ text: String) -> Int? {
         if let n = Int(text) { return n }

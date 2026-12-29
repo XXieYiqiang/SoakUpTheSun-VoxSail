@@ -45,14 +45,19 @@ struct SpeechSyntax {
         var text = String(content(part)).trimmed
         if let rest = text.droppingOne(openers) { text = rest }
         if let rest = text.droppingOne(["先", "再"]) { text = rest }
-        if let payload = payload(text), payload.first.flatMap({ QuoteScanner.pairs[$0] }) == nil {
-            return text
+        // A verb lookup is only needed if trimming might change dictated
+        // punctuation, or if an explicit character count needs validation.
+        let punctuation = "，。！？,!?"
+        if let last = text.last, punctuation.contains(last) {
+            if let payload = payload(text), payload.first.flatMap({ QuoteScanner.pairs[$0] }) == nil {
+                return text
+            }
+            while let c = text.last, punctuation.contains(c) { text.removeLast() }
+            text = text.trimmed
         }
-        while let c = text.last, "，。！？,!?".contains(c) { text.removeLast() }
-        text = text.trimmed
         // “输入「停止」两个字” describes the length of the value. Consume
         // only a matching count after a single, explicitly quoted value.
-        if let payload = payload(text), let first = payload.first, let close = QuoteScanner.pairs[first],
+        if text.hasSuffix("个字"), let payload = payload(text), let first = payload.first, let close = QuoteScanner.pairs[first],
            let end = payload.dropFirst().firstIndex(of: close) {
             let suffix = payload[payload.index(after: end)...].trimmingCharacters(in: .whitespaces)
             if suffix.hasSuffix("个字"), let count = Commands.count(String(suffix.dropLast(2))),
