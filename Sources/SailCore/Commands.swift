@@ -151,7 +151,7 @@ public enum Commands {
             return one(.launch(app))
         }
         if let rest = value.droppingOne(SpeechLexicon.dictation) {
-            let text = String(rest.drop(while: { "：:".contains($0) })).unquoted
+            let text = try dictatedValue(String(rest.drop(while: { "：:".contains($0) })).trimmed)
             guard !text.isEmpty else { throw SailError("请输入要写入的内容。") }
             return one(.text(text))
         }
@@ -252,6 +252,22 @@ public enum Commands {
     ]
 
     private static let digits = Array("零一二三四五六七八九")
+
+    private static func dictatedValue(_ input: String) throws -> String {
+        guard let first = input.first, QuoteScanner.pairs[first] != nil else { return input }
+        guard let end = QuoteScanner.closing(in: input, at: input.startIndex) else {
+            throw SailError("请补全要输入的正文和引号。")
+        }
+        let value = String(input[input.index(after: input.startIndex)..<end])
+        let suffix = String(input[input.index(after: end)...]).trimmed
+        guard !suffix.isEmpty else { return value }
+        guard let match = suffix.captures(#"([零一二两三四五六七八九十\d]{1,5})\s*个\s*字"#),
+              let number = count(match[1]) else {
+            throw SailError("没能分清引号后的内容。请把完整正文放进一对引号，后续操作用「然后」隔开。")
+        }
+        guard value.count == number else { throw SailError("引号内的正文与指定字数不符。请核对后重试。") }
+        return value
+    }
 
     static func count(_ text: String) -> Int? {
         if let n = Int(text), text.first?.isNumber == true { return n }

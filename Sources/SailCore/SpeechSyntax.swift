@@ -45,8 +45,7 @@ struct SpeechSyntax {
         var text = String(content(part)).trimmed
         if let rest = text.droppingOne(openers) { text = rest }
         if let rest = text.droppingOne(["先", "再"]) { text = rest }
-        // A verb lookup is only needed if trimming might change dictated
-        // punctuation, or if an explicit character count needs validation.
+        // A verb lookup is only needed if trimming might change dictated punctuation.
         let punctuation = "，。！？,!?"
         if let last = text.last, punctuation.contains(last) {
             if let payload = payload(text), payload.first.flatMap({ QuoteScanner.pairs[$0] }) == nil {
@@ -54,16 +53,6 @@ struct SpeechSyntax {
             }
             while let c = text.last, punctuation.contains(c) { text.removeLast() }
             text = text.trimmed
-        }
-        // “输入「停止」两个字” describes the length of the value. Consume
-        // only a matching count after a single, explicitly quoted value.
-        if text.hasSuffix("个字"), let payload = payload(text), let first = payload.first, let close = QuoteScanner.pairs[first],
-           let end = payload.dropFirst().firstIndex(of: close) {
-            let suffix = payload[payload.index(after: end)...].trimmingCharacters(in: .whitespaces)
-            if suffix.hasSuffix("个字"), let count = Commands.count(String(suffix.dropLast(2))),
-               count == payload[payload.index(after: payload.startIndex)..<end].count {
-                return String(text.dropLast(suffix.count)).trimmed
-            }
         }
         return text
     }
@@ -91,7 +80,6 @@ struct SpeechSyntax {
     init(_ raw: String, collectClauses: Bool = false) {
         var start = raw.startIndex
         var index = start
-        var quotes: [Character] = []
         var object: String.Index?
         var query = false
         var pendingLink = false
@@ -114,22 +102,15 @@ struct SpeechSyntax {
         while index < raw.endIndex {
             let c = raw[index]
             let next = raw.index(after: index)
-            if let close = quotes.last, c == close {
-                quotes.removeLast()
-                index = next
-                continue
-            }
-            let apostrophe = c == "'" && index > raw.startIndex && raw[raw.index(before: index)].isASCII
-                && raw[raw.index(before: index)].isLetter
-            if !apostrophe, let close = QuoteScanner.pairs[c] {
-                quotes.append(close)
+            if QuoteScanner.pairs[c] != nil, !QuoteScanner.apostrophe(in: raw, at: index) {
                 literal = true
                 atBoundary = false
-                index = next
-                continue
-            }
-            if !quotes.isEmpty {
-                index = next
+                guard let end = QuoteScanner.closing(in: raw, at: index) else {
+                    incompleteQuote = true
+                    clauses.removeAll()
+                    return
+                }
+                index = raw.index(after: end)
                 continue
             }
             let tail = raw[index...]
@@ -263,11 +244,6 @@ struct SpeechSyntax {
             index = end
         }
 
-        incompleteQuote = !quotes.isEmpty
-        if incompleteQuote {
-            clauses.removeAll()
-            return
-        }
         add(raw.endIndex)
         // A discrete plan must parse in full. Keep firstLink for the separate
         // streaming path, which can still receive the rest of an utterance.
@@ -284,6 +260,37 @@ enum QuoteScanner {
     static let pairs: [Character: Character] = [
         "“": "”", "‘": "’", "「": "」", "『": "』", "\"": "\"", "《": "》", "'": "'"
     ]
+
+    static func apostrophe(in text: String, at i: String.Index) -> Bool {
+        guard text[i] == "'", i > text.startIndex else { return false }
+        let previous = text[text.index(before: i)]
+        return previous.isASCII && previous.isLetter
+    }
+
+    /// Find the end of one entire value, including nested quotes. A single
+    /// quote between English letters belongs to the word (e.g. don't).
+    static func closing(in text: String, at open: String.Index) -> String.Index? {
+        guard let close = pairs[text[open]] else { return nil }
+        var stack = [close]
+        var index = text.index(after: open)
+        while index < text.endIndex {
+            let c = text[index]
+            let next = text.index(after: index)
+            if c == stack.last {
+                if (c == "'" || c == "’"), next < text.endIndex, text[next].isASCII, text[next].isLetter,
+                   text[text.index(before: index)].isASCII, text[text.index(before: index)].isLetter {
+                    index = next
+                    continue
+                }
+                stack.removeLast()
+                if stack.isEmpty { return index }
+            } else if let end = pairs[c], !apostrophe(in: text, at: index) {
+                stack.append(end)
+            }
+            index = next
+        }
+        return nil
+    }
 
     static func clauses(_ phrase: String) -> [String] {
         var raw = phrase
