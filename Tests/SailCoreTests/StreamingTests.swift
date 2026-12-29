@@ -144,4 +144,39 @@ struct StreamingTests {
         #expect(overflow.widths == [1, 0, 0])
         #expect(overflow.issues == ["b": "invalid_step", "c": "needs_observation"])
     }
+
+    @Test(arguments: [1, 12, 512])
+    func invalidSealedCallCannotReleaseNextAction(_ chunk: Int) throws {
+        // The first row can arrive before a trailing invalid field. A
+        // pending delay likewise has no dependent row in that call.
+        let click = #"{"op":"click","at":[130,300]}"#
+        for first in [
+            #"{"after":"observe","steps":[\#(click)],"extra":true}"#,
+            #"{"after":"observe","steps":[\#(click)],"after":"observe"}"#,
+            #"{"after":"observe","steps":[\#(click),{"op":"delay","ms":100}]}"#,
+        ] {
+            for order in [[0, 1], [1, 0]] {
+                let calls = [first, StreamFixture.single]
+                let events = try StreamFixture.events(calls, chunk: chunk, order: order)
+                var acc = ReplyAccumulator(api: .responses, tools: StreamFixture.tools)
+                var reader = StepReader()
+                var issued = [Instruction]()
+                for event in events.dropLast() {
+                    let delta = try acc.accept(event: event)
+                    for update in acc.steps(delta, reader: &reader) {
+                        if case .item(_, _, let data) = update {
+                            issued.append(try StepStream.decodeItem(data))
+                        }
+                    }
+                }
+                #expect(issued.first == .doAction(.click(Spot(0.130, 0.300), .single)))
+                #expect(!issued.contains(.doAction(.click(Spot(0.230, 0.315), .single))))
+                if !first.contains("delay") {
+                    let last = try #require(events.last)
+                    #expect(throws: ProposalError.self) { try acc.accept(event: last) }
+                    #expect(throws: SailError.self) { try acc.finish() }
+                }
+            }
+        }
+    }
 }

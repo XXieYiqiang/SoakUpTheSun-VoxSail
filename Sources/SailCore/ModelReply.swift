@@ -67,6 +67,7 @@ public struct ReplyAccumulator: Sendable {
     private var pending = [Pending]()
     private var reasoning = Set<Int>()
     private var nextOutput = 0
+    private var needsPrefixCheck = false
     private var early = [Instruction]()
     private var stepCount:Int { early.count }
     private var stopped = false
@@ -247,6 +248,19 @@ public struct ReplyAccumulator: Sendable {
                 continue
             }
             guard pending[n].name == "act" else { stopped = true; break }
+            // A scanner can wait for the full object or reject a trailing
+            // field. Validate every sealed predecessor before releasing any
+            // part of a subsequent call, even when it arrived out of order.
+            // With no successor, response.completed already checks the plan.
+            if needsPrefixCheck {
+                let prefix = pending.filter { ($0.index ?? Int.max) < nextOutput && $0.sealed && $0.name == "act" }
+                    .sorted { ($0.index ?? 0) < ($1.index ?? 0) }
+                    .map { ModelReply.Call(id:$0.callID,name:$0.name,arguments:$0.arguments) }
+                guard let result = try? ToolAssembly.finish(prefix),
+                      result.widths.reduce(0,+) == stepCount,
+                      result.issues.values.allSatisfy({ $0 == "invalid_note" }) else { stopped = true; break }
+                needsPrefixCheck = false
+            }
             let segment = pending[n].unread
             pending[n].unread = ""
             reader.native = true
@@ -279,14 +293,7 @@ public struct ReplyAccumulator: Sendable {
                 }
             }
             guard pending[n].sealed else { break }
-            // A scanner may elect to wait for a full object. Do not let
-            // the next call jump ahead of an unannounced or rejected row.
-            let prefix = pending.filter { ($0.index ?? Int.max) <= nextOutput && $0.sealed && $0.name == "act" }
-                .sorted { ($0.index ?? 0) < ($1.index ?? 0) }
-                .map { ModelReply.Call(id:$0.callID,name:$0.name,arguments:$0.arguments) }
-            guard let result = try? ToolAssembly.finish(prefix),
-                  result.widths.reduce(0,+) == stepCount,
-                  result.issues.values.allSatisfy({ $0 == "invalid_note" }) else { stopped = true; break }
+            needsPrefixCheck = true
             nextOutput += 1
             reader = StepReader()
         }
