@@ -17,7 +17,7 @@ enum FrameRead {
     /// All inputs refer to a single immutable image. A late Vision call
     /// cannot delay returning a successful standby result or a cancellation.
     static func run(
-        after delay: Int = 1800, limit: Int = 25_000, primary: @escaping Source,
+        after delay: Int = 1800, limit: Int = 25_000, primary: @escaping @Sendable () async throws -> [WordBox],
         standby: Source?
     ) async throws -> [WordBox] {
         try Task.checkCancellation()
@@ -25,7 +25,7 @@ enum FrameRead {
         let initial = Task.detached(priority: .userInitiated) {
             do {
                 try Task.checkCancellation()
-                let labels = try primary()
+                let labels = try await primary()
                 try Task.checkCancellation()
                 sink.yield(.words(labels))
             } catch { sink.yield(.failed(error)) }

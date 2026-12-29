@@ -64,12 +64,18 @@ public enum TextVision {
     /// Tie the lifetime of a detached frame reader to its caller. A retired
     /// window must not hold a fallback worker or return data to a new task.
     public static func readFrame(_ image: CGImage) async throws -> [WordBox] {
-        try await readFrame(image, primary: { try read(image) })
+        try await readFrame(image) {
+            // Detect candidate boxes on the immutable image while Vision
+            // reads it. Both OCR passes still go through the same lock.
+            async let layout = rowLayout(image)
+            let words = try readSingle(image)
+            return try await crosscheckRows(words, image: image, layout: layout)
+        }
     }
     // The isolated test harness can supply a blocked reader here. Production
     // callers always use the same standard pass and row checks in each process.
     package static func readFrame(
-        _ image: CGImage, primary: @escaping @Sendable () throws -> [WordBox]
+        _ image: CGImage, primary: @escaping @Sendable () async throws -> [WordBox]
     ) async throws -> [WordBox] {
         try Task.checkCancellation()
         let standby = RecognitionStartup.standby(for: image)

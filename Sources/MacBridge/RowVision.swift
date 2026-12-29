@@ -7,7 +7,17 @@ extension TextVision {
     /// captions is dropped by whole-screen OCR. Normalize only their interiors
     /// to a separate, compact contact sheet. Alternate readings require review.
     public static func crosscheckRows(_ initial: [WordBox], image: CGImage) throws -> [WordBox] {
-        guard image.width >= 580, image.height >= 280 else { return initial }
+        try crosscheckRows(initial, image: image, layout: rowLayout(image))
+    }
+
+    struct RowLayout: Sendable {
+        let peers: [Patch]
+        let columns: Int
+    }
+
+    static func rowLayout(_ image: CGImage) throws -> RowLayout? {
+        try Task.checkCancellation()
+        guard image.width >= 580, image.height >= 280 else { return nil }
         let aspect = Double(image.width) / Double(image.height)
         func grouped(_ outlines: [Patch], aligned: Bool) -> [Patch] {
             let regions = outlines.filter { box in
@@ -30,18 +40,27 @@ extension TextVision {
                 return column && row
             }
         }
-        guard let plane = Luma(image: image, maxSide: 1536) else { return initial }
+        guard let plane = Luma(image: image, maxSide: 1536) else { return nil }
+        try Task.checkCancellation()
         var peers = grouped(coalesce(plane.outlines(limit: 160)), aligned: false)
         let rounded = peers.count < 4
         if rounded {
+            try Task.checkCancellation()
             // Rounded frames can only suggest a crop in an aligned grid.
             // They never become direct targets for numeric keys or empty fields.
             peers = grouped(coalesce(plane.roundedControls()), aligned: true)
         }
-        guard (4...24).contains(peers.count) else { return initial }
+        guard (4...24).contains(peers.count) else { return nil }
         // A single long strip of many cells can lead to upside-down
         // observations. Limit the aspect ratio for this extra grid pass.
-        let columns = rounded ? 2 : 1
+        return RowLayout(peers: peers, columns: rounded ? 2 : 1)
+    }
+
+    static func crosscheckRows(_ initial: [WordBox], image: CGImage, layout: RowLayout?) throws -> [WordBox] {
+        try Task.checkCancellation()
+        guard let layout else { return initial }
+        let peers = layout.peers
+        let columns = layout.columns
         let tile = 352
         let width = tile * columns
         let step = 110
