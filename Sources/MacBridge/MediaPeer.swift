@@ -10,6 +10,7 @@ import WebKit
     private var indicator: NSPanel?
     private weak var indicatorText: NSTextField?
     private var loaded = false
+    private var pageLoad: AsyncStream<Void>.Continuation?
     private var ended = false
     private var wantsVideo = false
     private(set) var partialOffer = false
@@ -69,17 +70,53 @@ import WebKit
         page.loadHTMLString(Self.document, baseURL: URL(string: "https://localhost/"))
     }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        if webView === view, !ended { loaded = true }
+        guard webView === view, !ended else { return }
+        loaded = true
+        pageLoad?.finish()
+    }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        if !loaded { discardPage(webView) }
+    }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        if !loaded { discardPage(webView) }
+    }
+    private func discardPage(_ webView: WKWebView) {
+        guard webView === view else { return }
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "sailMedia")
+        webView.navigationDelegate = nil
+        view = nil
+        loaded = false
+        pageLoad?.finish()
+    }
+    private func waitForPage() async throws {
+        try Task.checkCancellation()
+        guard !ended else { throw CancellationError() }
+        if loaded { return }
+        guard pageLoad == nil else { throw SailError("正在启动本地 WebRTC 组件。") }
+        // Register on the main actor before suspending. Closing or losing the
+        // page wakes the same waiter, even if no navigation callback follows.
+        let (events, completion) = AsyncStream<Void>.makeStream()
+        pageLoad = completion
+        let timeout = Task {
+            do { try await Task.sleep(for: .seconds(7)) } catch { return }
+            completion.finish()
+        }
+        defer {
+            timeout.cancel()
+            pageLoad = nil
+        }
+        var iterator = events.makeAsyncIterator()
+        _ = await iterator.next()
+        try Task.checkCancellation()
+        guard !ended else { throw CancellationError() }
+        guard loaded else { throw SailError("无法启动本地 WebRTC 组件。") }
     }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         guard webView === view else { return }
-        if failed == nil, indicator == nil, operations.isEmpty, !ended {
+        if !loaded || (failed == nil && indicator == nil && operations.isEmpty && !ended) {
             // A preloaded page may be evicted while the Keychain is locked.
             // Let offer() build a fresh one without retrying a remote session.
-            webView.configuration.userContentController.removeScriptMessageHandler(forName: "sailMedia")
-            webView.navigationDelegate = nil
-            view = nil
-            loaded = false
+            discardPage(webView)
             return
         }
         if !ended {
@@ -207,11 +244,7 @@ import WebKit
         #endif
         prepareSystemPage()
         attachIndicator(test: testOnly)
-        for _ in 0..<140 {
-            if loaded || ended { break }
-            try await Task.sleep(for: .milliseconds(50))
-        }
-        guard loaded, !ended else { throw SailError("无法启动本地 WebRTC 组件。") }
+        try await waitForPage()
         let value = try await run(
             "return await engine.open(dry,withVideo,operating,omni)",
             ["dry": testOnly, "withVideo": withVideo, "operating": operating, "omni": omni])
@@ -425,6 +458,7 @@ import WebKit
         ended = true
         transport.disconnect()
         captureState = .closed
+        pageLoad?.finish()
         changes?.finish()
         indicator?.orderOut(nil)
         indicator?.contentView = nil
@@ -491,8 +525,7 @@ import WebKit
                     mixing.resume(),
                     new Promise((_,reject) => setTimeout(() => reject(Error("AUDIO_CLOCK")),3200))
                 ]);
-                await new Promise(resolve => setTimeout(resolve,160));
-                if (mixing.currentTime <= before) throw Error("AUDIO_CLOCK");
+                const clockDeadline = performance.now() + 160;
                 const audio = destination.stream.getAudioTracks()[0];
                 // Operator feedback stays in the compact caption panel. Only
                 // conversation-only calls play the incoming audio track.
@@ -538,6 +571,13 @@ import WebKit
                 rtc.oniceconnectionstatechange = () => stateChanged(rtc.iceConnectionState);
                 rtc.onconnectionstatechange = () => stateChanged(rtc.connectionState);
                 const offer = await rtc.createOffer();
+                // Build the local description while the clock starts. A resumed
+                // context alone is insufficient: require an actual audio tick.
+                while (!stopped && mixing.currentTime <= before && performance.now() < clockDeadline) {
+                    await new Promise(resolve => setTimeout(resolve,8));
+                }
+                if (stopped) throw Error("CLOSED");
+                if (mixing.currentTime <= before) throw Error("AUDIO_CLOCK");
                 await rtc.setLocalDescription(offer);
                 // WebKit may never report complete after a failed mDNS registration.
                 // Local ICE remains active and can initiate checks against the answer.
@@ -670,8 +710,10 @@ import WebKit
         media.close()
         let operating = MediaPeer()
         defer { operating.close() }
+        let started = ContinuousClock.now
         operating.prepareSystemPage()
         let operatorOffer = try await operating.offer(testOnly: true, operating: true)
+        print("✓ 本机 WebRTC 操作通道生成连接请求耗时 \(LatencyTrace.ms(since: started)) ms")
         guard operating.path == .system, operatorOffer.contains("m=video "), operatorOffer.contains("m=application ") else {
             throw SailError("实时操作缺少视频或事件通道。")
         }
