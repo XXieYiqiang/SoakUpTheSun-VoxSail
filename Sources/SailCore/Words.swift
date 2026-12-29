@@ -136,12 +136,20 @@ public enum WordLocator {
         "never", "don’t", "撤销", "撤回", "撤消", "终止", "关闭", "移除", "屏蔽", "阻止", "拒絕", "撤銷",
         "關閉", "停用", "未", "退出", "stop", "block", "deny", "denied", "reject", "revoke", "forbid",
         "remove", "prevent", "withdraw", "turnoff", "undo", "unshare", "unsubscribe", "disallow",
+        "別", "無法", "无法", "严禁", "嚴禁", "暂缓", "暫緩", "解除", "谢绝", "謝絕", "終止",
+        "disagree", "disapprove", "uninstall", "disconnect", "deselect", "deactivate", "unlock", "unmute",
     ]
 
     // Compare the whole caption even when a smaller crop is an exact hit.
     // A crop of "Revoke access" can look like an affirmative "Access" button.
     private static func contradicts(_ term: String, in caption: String) -> Bool {
-        guard caption != term, caption.contains(term) else { return false }
+        guard caption != term, let span = caption.range(of: term) else { return false }
+        // Normalization removes spaces but keeps punctuation. OCR may read
+        // the same negative prefix as "Unshare", "Un share" or "Un-share".
+        if span.lowerBound != caption.startIndex, let first = term.first, first.isASCII, first.isLetter {
+            let prefix = caption[..<span.lowerBound].trimmingCharacters(in: .punctuationCharacters)
+            if ["un", "dis", "de", "non", "no"].contains(prefix) { return true }
+        }
         return negations.contains { caption.contains($0) && !term.contains($0) }
     }
 
@@ -162,15 +170,15 @@ public enum WordLocator {
             ? exact
             : usable.filter {
                 let content = $0.key
-                if content.hasSuffix("|") || content.hasSuffix("丨") { return false }
+                guard length >= 2, !content.hasSuffix("|"), !content.hasSuffix("丨"),
+                      content.contains(term) else { return false }
                 // Some controls display their keyboard mnemonic as part of the caption.
-                if content.hasPrefix(term), length >= 2,
+                if content.hasPrefix(term),
                     String(content.dropFirst(length)).captures(#"\(&?[a-z0-9]\)"#) != nil
                 {
                     return true
                 }
-                if contradicts(term, in: content) { return false }
-                return length >= 2 && content.contains(term) && content.count <= max(4, length * 2)
+                return content.count <= max(4, length * 2) && !contradicts(term, in: content)
             }
         // A crop can remove a prefix that reverses the meaning. Suppress the
         // entire match if a conflicting full reading covers the same location.
@@ -183,8 +191,13 @@ public enum WordLocator {
             else { throw SailError("同一位置的文字含义有冲突，请亲自核对。") }
         }
         var unique = [WordBox]()
-        for hit in hits where !unique.contains(where: { $0.area.center.distance(to: hit.box.area.center) < 0.004 }) {
-            unique.append(hit.box)
+        for hit in hits {
+            if let index = unique.firstIndex(where: { $0.area.center.distance(to: hit.box.area.center) < 0.004 }) {
+                // A second OCR pass must never silently clear a review flag.
+                if hit.box.requiresReview { unique[index].requiresReview = true }
+            } else {
+                unique.append(hit.box)
+            }
         }
         guard let match = unique.first else { throw SailError("当前画面找不到「\(description)」。请确认窗口和文字，或改用视觉模型。") }
         if let side = direction?[1] {
