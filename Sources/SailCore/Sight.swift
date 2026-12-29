@@ -291,13 +291,28 @@ public struct Luma: Sendable, Equatable {
         let y0 = max(0, Int(r.minY))
         let y1 = min(height, Int(r.maxY))
         guard x0 < x1, y0 < y1 else { return 1 }
-        var changed = 0
-        for y in y0..<y1 {
-            for i in (y * width + x0)..<(y * width + x1) where abs(Int(pixels[i]) - Int(old.pixels[i])) > threshold {
-                changed += 1
+        guard threshold >= 0 else { return 1 }
+        guard threshold < 255 else { return 0 }
+        let columns = x1 - x0
+        let changed = pixels.withUnsafeBufferPointer { current in
+            old.pixels.withUnsafeBufferPointer { previous in
+                guard let a = current.baseAddress, let b = previous.baseAddress else { return 0 }
+                var total = 0
+                for y in y0..<y1 {
+                    let start = y * width + x0
+                    let row = a + start, prior = b + start
+                    // Avoid a second scan on tiny targets. Larger unchanged
+                    // rows are common while waiting for a window to settle.
+                    if columns >= 32, memcmp(row, prior, columns) == 0 { continue }
+                    for x in 0..<columns where abs(Int(row[x]) - Int(prior[x])) > threshold {
+                        // At most 16384² pixels. No overflow branch in the reduction.
+                        total &+= 1
+                    }
+                }
+                return total
             }
         }
-        return Double(changed) / Double((x1 - x0) * (y1 - y0))
+        return Double(changed) / Double(columns * (y1 - y0))
     }
 }
 

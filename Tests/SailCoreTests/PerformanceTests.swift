@@ -47,8 +47,8 @@ struct PerformanceTests {
         let pixels = (0..<(448 * 252)).map { UInt8(truncatingIfNeeded: $0 * 37) }
         let base = try #require(Luma(width: 448, height: 252, pixels: pixels))
         for (key, rows) in [("same", 0), ("sparse", 4), ("dense", 252)] {
-            var next = pixels
-            for i in 0..<(448 * rows) { next[i] ^= 0xff }
+            // Even a stationary screen arrives in a fresh capture buffer.
+            let next = pixels.indices.map { $0 < 448 * rows ? pixels[$0] ^ 0xff : pixels[$0] }
             let frame = try #require(Luma(width: 448, height: 252, pixels: next))
             sample("frame.\(key)", batch: 64) {
                 Int(frame.difference(from: base) * 1_000_000)
