@@ -41,7 +41,12 @@ public enum Instruction: Hashable, Sendable {
             guard !text.trimmed.isEmpty else { throw SailError("这块屏幕上没有识别到可读文字。") }
             return PlanItem(.answer(String(text.prefix(4000))))
         case .locate(let name, let op):
-            let hit = try WordLocator.locate(name, in: words, partial: op != .activate)
+            let hit: WordBox
+            if case .mark = op {
+                hit = try WordLocator.locateMark(name, in: words)
+            } else {
+                hit = try WordLocator.locate(name, in: words, partial: op != .activate)
+            }
             let p = hit.area.center
             let action: SailAction
             var reason = "找到「" + hit.text + "」"
@@ -139,6 +144,14 @@ public enum Commands {
             let text = String(rest.drop(while: { "：:".contains($0) })).unquoted
             guard !text.isEmpty else { throw SailError("请输入要写入的内容。") }
             return one(.text(text))
+        }
+        if ["把", "将", "给", "找到"].contains(where: value.hasPrefix),
+            let g = value.captures(
+                #"(?:把|将|给|找到)\s*([^，,。；;\n\r]{1,80}?)\s*(?:[,，]?\s*把它\s*)?(圈出来|圈起来|圈一下|画个圈|框出来|框起来|标出来|标记出来)吧?"#)
+        {
+            let target = g[1].trimmed.unquoted
+            guard !target.isEmpty, !["它", "这个", "那个"].contains(target) else { return nil }
+            return [.locate(target, .mark(g[2].hasPrefix("框") ? .box : .ring, target))]
         }
         if let g = value.captures(
             #"(?:标出|标记|圈出|圈一下|框出|指向|划线|找到|指出|highlight\s+|mark\s+)\s*(.+?)(?:(?:并写上|并注明|，写上|写上)\s*(.+))?"#)

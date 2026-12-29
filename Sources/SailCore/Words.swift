@@ -131,6 +131,23 @@ public enum WordLocator {
     public static func targetName(_ description: String) -> String {
         direction(in: description)?[2].unquoted ?? description
     }
+
+    /// A spoken button description can include a role the screen doesn't
+    /// print. This fallback is only for passive ink, never clicks or drags.
+    static func locateMark(_ description: String, in words: [WordBox]) throws -> WordBox {
+        guard description.hasSuffix("按钮"),
+              let parts = description.captures(#"(?:(?:最)?(左|右|上|下)(?:侧|边|方|面)(?:一行)?的?\s*)?(.{1,80}?)\s*按钮"#)
+        else { return try locate(description, in: words) }
+        let labels = Set(words.lazy.filter { $0.area.valid }.map { $0.text.normalized })
+        if labels.contains(description.normalized) { return try locate(description, in: words, partial: false) }
+        var label = parts[2].unquoted
+        if label == parts[2], labels.contains((label + "按钮").normalized) { label += "按钮" }
+        guard !label.isEmpty, labels.contains(label.normalized) else { return try locate(description, in: words) }
+        if parts[1].isEmpty { return try locate(label, in: words, partial: false) }
+        // Require two independent readings and the ordinary separation margin.
+        return try locate(parts[1] + "边的" + label, in: words)
+    }
+
     private static let negations = [
         "不", "别", "取消", "不要", "拒绝", "勿", "禁用", "停止", "禁止", "dont", "don't", "not", "cancel", "disable",
         "never", "don’t", "撤销", "撤回", "撤消", "终止", "关闭", "移除", "屏蔽", "阻止", "拒絕", "撤銷",
