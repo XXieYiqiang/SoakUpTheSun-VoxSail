@@ -114,7 +114,7 @@ struct SpeechSyntax {
                 continue
             }
             let tail = raw[index...]
-            guard let token = SpeechLexicon.token.match(tail) else {
+            guard let token = SpeechLexicon.token(in: tail) else {
                 if Self.edges.contains(c) {
                     atBoundary = true
                     object = nil

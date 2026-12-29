@@ -131,6 +131,47 @@ struct LiveTests {
         #expect(try Commands.parse(old + revision) == [.doAction(.launch("日历"))])
     }
 
+    @Test(arguments: [", no,", " actually,", ", actually,", ", No,", ", Actually,", "，no，", "，actually，",
+                      ",no,", "， no，", "， Actually，", ",  no,", ",\tNo,", "，  actually，"])
+    func englishCorrectionsSurviveEveryPacketBoundary(_ revision: String) throws {
+        let before = "open Safari"
+        let withdrawn = before + revision
+        let last = revision.last == "，" ? "打开日历" : "open Calendar"
+        let words = withdrawn + " " + last
+        #expect(ConversationCue.cutsLiveInput(withdrawn, since: before))
+        #expect(!ConversationCue.hasReplacement(withdrawn))
+        #expect(try Commands.parse(withdrawn) == nil)
+        #expect(ConversationCue.hasReplacement(words))
+        #expect(try Commands.parse(words) == [.doAction(.launch(last == "打开日历" ? "日历" : "Calendar"))])
+        var count = 0
+        var partial = before
+        for c in words.dropFirst(before.count) {
+            let earlier = partial
+            partial.append(c)
+            if ConversationCue.cutsLiveInput(partial, since: earlier) { count += 1 }
+        }
+        #expect(count == 1)
+        for literal in ["输入「\(words)」", "TyPe \(words)", "点击「\(words)」", "他说\(words)"] {
+            #expect(!ConversationCue.cutsLiveInput(literal))
+            #expect(!ConversationCue.hasReplacement(literal))
+        }
+        #expect(!ConversationCue.hasReplacement(withdrawn + " 确认执行"))
+    }
+
+    @Test func aCorrectionNeedsANewGoal() throws {
+        let withdrawn = "Open Safari, no, "
+        for other in ["OK", "Confirm", "Click Confirm", "确认这一步", "Open", "click", "不要执行"] {
+            #expect(!ConversationCue.hasReplacement(withdrawn + other))
+        }
+        for other in ["Open Calendar", "Click Save", "Type Hello", "Press Tab"] {
+            #expect(ConversationCue.hasReplacement(withdrawn + other))
+            #expect(try Commands.parse(withdrawn + other) == Commands.parse(other))
+        }
+        for text in ["click No", "open Notion", "type No, actually, press Tab", "click “No, actually, Cancel”"] {
+            #expect(!ConversationCue.cutsLiveInput(text))
+        }
+    }
+
     @Test func eachVerdictBelongsToOneSpelling() throws {
         var session = try LiveFixture.started()
         let speech = try LiveFixture.input("打开日历", id: "one")

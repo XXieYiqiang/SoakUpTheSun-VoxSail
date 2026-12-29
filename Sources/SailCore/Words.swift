@@ -35,6 +35,7 @@ public enum ConversationCue: Equatable, Sendable {
             : zip(value.utf8, old.utf8).prefix(while: { $0 == $1 }).count
         // Only rescan the full sentence if a cue could straddle or follow
         // the first changed byte. Range offsets are internal to each string.
+        // Eight previous characters also cover "actually" before its comma.
         let window = value.suffix(value.utf8.count - common + 8)
         guard SpeechLexicon.mayInterrupt(window), let cut = SpeechSyntax(value).brake,
               value.utf8.distance(from: value.startIndex, to: cut.upperBound) > common else { return false }

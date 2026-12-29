@@ -321,16 +321,27 @@ enum SpeechLexicon {
         "停下", "停一下", "停止", "暂停", "算了", "取消", "不要", "不用了", "别执行", "先不", "别操作"
     ]
     static let revisions = ["不对", "弄错了", "说错", "说错了", "我说错了", "搞错了", "口误", "改口", "哦不，", "哦不对"]
+    private static let englishRevisions = SpeechIndex([(true, [
+        "no,", "No,", "actually,", "Actually,", "no，", "No，", "actually，", "Actually，"
+    ])])
     static let changes = ["改成", "改为", "改用", "换成", "换为", "还是", "应该是", "而是"]
     static let corrections = SpeechIndex([(true, brakes + revisions + changes + ["不是"])])
     static let replacement = SpeechIndex([(true, commands + changes + [
-        "去", "请", "帮我", "给我", "选", "点", "搜", "看", "找", "换一个", "换一个吧", "换个", "重新", "换另一", "重来"
+        "去", "请", "帮我", "给我", "选", "点", "搜", "看", "找", "换一个", "换一个吧", "换个", "重新", "换另一", "重来",
+        "Open ", "Click ", "Press ", "Type "
     ])])
     private static let interruptStarts = Set((brakes + revisions + changes +
-        ["不是", "禁止", "不必", "不想", "不需要", "暂时别", "别再", "不要再"]).compactMap(\.first))
+        ["不是", "禁止", "不必", "不想", "不需要", "暂时别", "别再", "不要再", ",", "，"]).compactMap(\.first))
 
     static func mayInterrupt(_ text: Substring) -> Bool {
-        text.contains { interruptStarts.contains($0) }
+        var comma = false
+        for c in text where interruptStarts.contains(c) {
+            if c != "," && c != "，" { return true }
+            comma = true
+        }
+        // The short rescan window need only contain the word and its
+        // terminating comma. The full scanner checks the leading delimiter.
+        return comma && text.indices.contains { englishRevisions.match(text[$0...]) != nil }
     }
 
     static func controlSpelling(_ text: String) -> String {
@@ -349,7 +360,16 @@ enum SpeechLexicon {
         return result
     }
 
-    static let token = SpeechIndex<Token>([
+    static func token(in tail: Substring) -> (kind: Token, word: Substring)? {
+        guard tail.first == "," || tail.first == "，" else { return tokens.match(tail) }
+        // A comma seals the correction before the replacement arrives.
+        // ASR may vary the gap after punctuation. Preserve the source span.
+        let rest = tail.dropFirst().drop(while: \.isWhitespace)
+        guard let hit = englishRevisions.match(rest) else { return nil }
+        return (.revise, tail[..<hit.word.endIndex])
+    }
+
+    private static let tokens = SpeechIndex<Token>([
         // 最后 can describe an ordinal. Only the scanner with clause and quote
         // boundaries can disambiguate it. Never use it as an early Live trigger.
         (.link, links + ["最后再", "最后", " and then ", " then "]),
@@ -361,7 +381,7 @@ enum SpeechLexicon {
                    "移动到", "移到", "悬停在", "右击", "右键", "右键点击", "右键点按",
                    "标出", "标记", "圈出", "圈一下", "框出", "指向", "划线", "找到", "指出",
                    "click ", "hover ", "highlight ", "mark "]),
-        (.brake, brakes), (.revise, revisions + [", no, ", " actually, "]),
+        (.brake, brakes), (.revise, revisions + [" actually,"]),
         (.change, changes), (.contrast, ["不是"]), (.negative, ["禁止", "不必", "不想", "不需要", "暂时别", "别再", "不要再"])
     ])
 }
