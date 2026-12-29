@@ -905,7 +905,9 @@ import SailCore
             } else if let returning {
                 needsService = nav.needsServiceForReturn(returning) && prefs.model.enabled
             } else {
-                needsService = try prefs.model.requiresPlanner(for: request, preferPlanner: prefs.preferPlanner)
+                let complete = (input == nil || spoken) && change == nil
+                needsService = try prefs.model.requiresPlanner(
+                    for: request, policy: plan, applications: complete ? Applications.liveNames : nil)
             }
         } catch {
             notice = error.localizedDescription

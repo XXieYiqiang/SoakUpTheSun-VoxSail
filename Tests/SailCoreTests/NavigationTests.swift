@@ -117,6 +117,36 @@ struct NavigationTests {
         #expect(surface.page == .editor)
     }
 
+    @Test(arguments: [DriveMode.automatic, .review], [true, false])
+    func shortcutKeepsModeAndResult(_ mode: DriveMode, _ local: Bool) async throws {
+        let surface = PracticeSurface()
+        try surface.activate("出海清单")
+        let nav = Navigator(surface: surface)
+        defer { nav.stop() }
+        var settings = ModelSettings()
+        settings.enabled = true
+        var config = policy(mode, preferPlanner: true)
+        config.localIntents = true
+        let model = ScriptedPlanner([
+            #"{"after":"observe","steps":[{"op":"open","app":"备忘录"}]}"#,
+            #"{"after":"complete","steps":[{"op":"say","text":"已回到列表"}]}"#,
+        ])
+        let request = "请打开备忘录"
+        let needsService = try settings.requiresPlanner(
+            for: request, policy: config, applications: local ? ["备忘录"] : nil)
+        nav.start(request, policy: config, planner: needsService ? model : nil)
+        if mode == .review {
+            try await wait(nav, for: .approval)
+            let prompt = try #require(nav.checkpoint)
+            #expect(surface.page == .editor)
+            #expect(prompt.item.action == .launch("备忘录"))
+            nav.accept(id: prompt.id)
+        }
+        try await wait(nav, for: .finished)
+        #expect(surface.page == .list)
+        #expect(model.delivered == (local ? 0 : 2))
+    }
+
     @Test func rejectUnrequestedSend() async throws {
         let surface = PracticeSurface()
         try surface.activate("灯塔日落")

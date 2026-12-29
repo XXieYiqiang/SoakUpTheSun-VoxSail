@@ -55,11 +55,35 @@ extension ModelSettings {
     /// Preparing the local transport does not start inference. Keep ordinary
     /// local commands out of remote planners and credential lookup.
     public func requiresPlanner(for request: String, preferPlanner: Bool) throws -> Bool {
+        try requiresPlanner(for: request, policy: NavigationPolicy(preferPlanner: preferPlanner), applications: nil)
+    }
+
+    /// Only Studio's complete, discrete requests opt into deterministic
+    /// shortcuts. Navigation still resolves the command and enforces its policy.
+    package func requiresPlanner(for request: String, policy: NavigationPolicy, applications: Set<String>?) throws -> Bool {
         guard enabled else { return false }
         let cue = ConversationCue.recognize(request)
         guard cue != .recall && cue != .dismiss else { return false }
-        let local = try Commands.parse(request)
-        guard !preferPlanner, let plan = local else { return true }
+        guard let plan = try Commands.parse(request) else { return true }
+        if policy.preferPlanner {
+            guard let applications, policy.localIntents, !policy.continuousLive, !policy.visualIntent,
+                  policy.mode != .coach, !controlledTransport, notes.trimmed.isEmpty,
+                  plan.count == 1, case .direct(let step) = plan[0], !step.needsPermission,
+                  !request.contains(where: \.isNewline) else { return true }
+            // Recheck the original wording. Parsing may have removed a
+            // question mark, correction or incomplete spoken continuation.
+            switch step.action {
+            case .launch(let app):
+                guard let opening = LiveOpening.match(request, names: applications),
+                      opening.name.normalized == app.normalized,
+                      LiveOpening.remainder(in: request, after: opening.prefix) == "" else { return true }
+                return false
+            case .scroll(let amount, nil) where (1...60).contains(amount.magnitude):
+                let explicit = #"(?:请你帮我|请帮我|请你|请|帮我|麻烦你)?\s*(?:向|往)(?:上|下)(?:滚动|滑动)"#
+                return request.captures(explicit + #"\s*(?:\d{1,2}|两|[一二三四五六七八九十]{1,3})\s*行[。！!]?"#) == nil
+            default: return true
+            }
+        }
         guard onDevice, tuning.controls, plan.count == 1, case .direct(let row) = plan[0],
             case .text(let literal) = row.action
         else { return false }
