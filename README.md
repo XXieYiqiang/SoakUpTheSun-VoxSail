@@ -31,7 +31,7 @@
 git clone https://github.com/XXieYiqiang/SoakUpTheSun-VoxSail.git
 cd SoakUpTheSun-VoxSail
 VOXSAIL_ENGINE=swift Scripts/package.sh --native &&
-LC_ALL=C Scripts/verify.sh --native &&
+Scripts/verify.sh --native &&
 open dist/声帆.app
 ```
 

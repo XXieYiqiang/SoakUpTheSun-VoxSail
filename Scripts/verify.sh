@@ -77,7 +77,7 @@ for arch in $archs; do
     [[ "${VOXSAIL_ENGINE:-auto}" == auto || "$engine" == "$VOXSAIL_ENGINE" ]]
     observed="$engine"
 done
-echo "✓ 主程序和试验窗 ${archs}，计算核心 $observed，通话通道 $transport"
+echo "✓ 主程序和试验窗 ${archs}，计算核心 ${observed}，通话通道 ${transport}"
 "$file" --check-media | tee "$testdir/media.txt"
 "$file" --render-ui "$PWD/artifacts/release-ui" --live-only
 mv "$app" "$testdir/verified-bundle"

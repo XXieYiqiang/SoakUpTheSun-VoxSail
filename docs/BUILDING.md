@@ -19,7 +19,7 @@ cd SoakUpTheSun-VoxSail
 
 ```sh
 VOXSAIL_ENGINE=swift Scripts/package.sh --native &&
-LC_ALL=C Scripts/verify.sh --native &&
+Scripts/verify.sh --native &&
 open dist/声帆.app
 ```
 
@@ -41,7 +41,6 @@ VOXSAIL_ENGINE=swift Scripts/install-local.sh
 ## 常见问题
 
 - **提示「检测到已安装的声帆」或签名不一致。** 脚本会保护 `~/Applications/声帆.app`。如果确认原来装的是临时签名版，请先退出并把旧版移到其他位置备份，再重新打包。已有固定身份时，请先核对原签名。
-- **验证脚本提示 `unbound variable`。** 部分系统的 Bash 会把中文标点当成变量名的一部分。用 `LC_ALL=C Scripts/verify.sh --native` 重试。验证通用包时去掉 `--native`。
 - **找不到原生 UDP 选项。** Swift 版本使用系统 WebKit。选择 Rust 计算核心并启用原生 WebRTC 需要 Rust 1.95 或更高版本。使用 `VOXSAIL_ENGINE=rust Scripts/package.sh --native` 时，首次构建可能需要联网获取 [Cargo.lock](../RustCore/Cargo.lock) 中的依赖。
 
 ## 本机自检
