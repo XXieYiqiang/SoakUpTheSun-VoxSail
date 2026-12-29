@@ -1,5 +1,8 @@
 import Foundation
 import Testing
+#if DEBUG
+import MacBridge
+#endif
 @testable import SailCore
 
 @MainActor
@@ -20,6 +23,66 @@ struct NavigationTests {
         policy.stepReview = .selectedMode
         return policy
     }
+
+    #if DEBUG
+    enum VoiceGoal: Sendable { case open, write, star }
+
+    @Test(arguments: [
+        ("请点击", "「出海清单」", VoiceGoal.open),
+        ("点击新建手记，然后输入", "周六看日落，最后点击保存", VoiceGoal.write),
+        ("请把出海清单加上星标", "，再回到列表查看我的星标", VoiceGoal.star),
+    ])
+    func admittedSpeechReachesTheExpectedPage(_ head: String, _ tail: String, _ goal: VoiceGoal) async throws {
+        let call = try CallFixture.started()
+        let desk = SpokenNotebook()
+        let nav = Navigator(surface: desk)
+        defer {
+            call.stop()
+            nav.stop()
+        }
+        let labels = ["出海清单", "星标此篇", "返回", "我的星标"]
+        let model = ScriptedPlanner(labels.map { label in
+            #"{"after":"observe","steps":[{"op":"select","text":"\#(label)"}]}"#
+        } + [#"{"after":"complete","steps":[{"op":"say","text":"已看到我的星标"}]}"#])
+        var admissions = 0
+        call.localEffect = { [weak call] effect in
+            guard let call, case .reconsider(let request, _) = effect else { return }
+            admissions += 1
+            #expect(request == head + tail)
+            let planning = call.needsPlanning
+            nav.start(request, policy: policy(preferPlanner: planning), planner: planning ? model : nil, spoken: true)
+        }
+        try call.replayPacket(LiveFixture.input(head, id: "head"))
+        try call.replayPacket(LiveFixture.decision("head", stage: "unfinished"))
+        try call.replayPacket(LiveFixture.input(tail, id: "tail", from: 900, to: 2100))
+        try call.replayPacket(LiveFixture.decision("head"))
+        #expect(admissions == 0)
+        #expect(desk.actions.isEmpty)
+        let planning = goal == .star
+        let result = try LiveFixture.decision("tail", stage: planning ? "needs_plan" : "ready")
+        try call.replayPacket(result)
+        try call.replayPacket(result)
+        #expect(admissions == 1)
+        try await wait(nav, for: .finished)
+        #expect(desk.notebook.sent == 0)
+        switch goal {
+        case .star:
+            #expect(desk.notebook.shelf == .stars)
+            #expect(desk.notebook.shown.contains { $0.title == "出海清单" && $0.starred })
+            #expect(model.delivered == labels.count + 1)
+            for (label, screen) in zip(labels, model.readings) { #expect(screen.contains(label)) }
+            #expect(model.readings.last?.contains("出海清单") == true)
+            #expect(desk.actions.count == 4)
+        case .write:
+            #expect(desk.notebook.entries.filter { $0.title == "周六看日落" }.count == 1)
+            #expect(desk.actions.count == 3)
+        case .open:
+            #expect(desk.notebook.selected?.title == "出海清单")
+            #expect(desk.actions.count == 1)
+        }
+        if !planning { #expect(model.delivered == 0) }
+    }
+    #endif
 
     @Test(arguments: PracticeLesson.all)
     func notebook(_ lesson: PracticeLesson) async throws {

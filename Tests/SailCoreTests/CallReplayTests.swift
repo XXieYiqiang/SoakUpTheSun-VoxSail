@@ -7,7 +7,7 @@ import Testing
 /// ScreenCall's debug ingress uses the real transcript, decision, and
 /// conversation handlers without a connection, microphone or screen capture.
 @MainActor
-struct CallReplayTests {
+enum CallFixture {
     private struct Offline: PrivateSessionTransport {
         @MainActor func cancelPending() {}
         func fetch(_ request: URLRequest, api: ModelAPI,
@@ -17,16 +17,19 @@ struct CallReplayTests {
         }
     }
 
-    private func session() throws -> ScreenCall {
+    static func started() throws -> ScreenCall {
         let display = Monitor(id: 88, label: "模拟", bounds: CGRect(x: 0, y: 0, width: 1280, height: 800))
         let call = ScreenCall()
         try call.replaySession(on: display, planner: ModelPlanner(session: Offline()), policy: ListeningPolicy())
         return call
     }
+}
 
+@MainActor
+struct CallReplayTests {
     @Test(arguments: LiveFixture.utterances)
     func onlyTheCompletedRequestReachesTheRouter(_ sample: LiveFixture.Utterance) throws {
-        let call = try session()
+        let call = try CallFixture.started()
         defer { call.stop() }
         var requests = [String]()
         call.localEffect = {
@@ -46,7 +49,7 @@ struct CallReplayTests {
 
     @Test(arguments: [", no,", " actually,", ", actually,", "，不对，"])
     func retractBeforeTheNewVerdict(_ change: String) throws {
-        let call = try session()
+        let call = try CallFixture.started()
         defer { call.stop() }
         var effects = [DuplexConversation.Effect]()
         call.localEffect = { effects.append($0) }
@@ -70,7 +73,7 @@ struct CallReplayTests {
     }
 
     @Test func afterReconnectionOnlyFreshUserSpeechCanStartWork() throws {
-        let call = try session()
+        let call = try CallFixture.started()
         defer { call.stop() }
         var requests = [String]()
         call.localEffect = {
