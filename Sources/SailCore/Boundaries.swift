@@ -305,7 +305,9 @@ extension NavigationPolicy {
         let opener = #"(?:ok|好[的]?|请你?|麻烦你?|帮我|给我|你|先|再|现在|可以|能不能|在浏览器[里中]?|please|(?:can|could|would)you|就|那|嗯|呃|哦|[,，。.…]){0,8}"#
         let verb = #"(?:关闭|关掉|关上|关了|关)(?:一下|下)?"#
         let end = "(?:吧|了|啊|呀|吗|一下){0,2}"
-        let quantity = #"([两一二三四五六七八九十\d]{1,3})"#
+        // Recognize malformed quantities too. They must not inherit an
+        // earlier request's permission to close more than one tab.
+        let quantity = #"([零〇两一二三四五六七八九十百千万\d]+)"#
         let counted = [
             opener + "(?:连续|依次)?" + verb + "(?:这)?" + quantity + "(?:个)?(?:标签页?|选项卡|页面|网页)" + end,
             opener + "close(?:these)?" + quantity + "(?:browser)?tabs(?:please)?"
@@ -318,7 +320,10 @@ extension NavigationPolicy {
                 if LocalIntent.isAsideOrRefusal(turn) { return 0 }
                 let words = turn.normalized.trimmingCharacters(in: CharacterSet(charactersIn: "，。！？,.!?…"))
                 for pattern in counted {
-                    if let match = words.captures(pattern), let count = Commands.count(match[1]) { return count }
+                    if let match = words.captures(pattern) {
+                        guard match[1].count <= 3 else { return 1 }
+                        return Commands.count(match[1]) ?? 1
+                    }
                 }
             }
         }

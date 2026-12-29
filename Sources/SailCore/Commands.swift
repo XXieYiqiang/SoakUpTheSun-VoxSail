@@ -251,15 +251,21 @@ public enum Commands {
         "回车": "return", "换行": "return", "按回车": "return", "退格": "delete", "新建窗口": "cmd+n",
     ]
 
+    private static let digits = Array("零一二三四五六七八九")
+
     static func count(_ text: String) -> Int? {
-        if let n = Int(text) { return n }
-        let digits = Array("零一二三四五六七八九")
+        if let n = Int(text), text.first?.isNumber == true { return n }
         if text == "两" { return 2 }
         if text.count == 1, let digit = text.first, let n = digits.firstIndex(of: digit) { return n }
         let parts = text.components(separatedBy: "十")
         guard parts.count == 2, parts.allSatisfy({ $0.count <= 1 }) else { return nil }
-        let left = parts[0].first.flatMap { digits.firstIndex(of: $0) } ?? 1
-        let right = parts[1].first.flatMap { digits.firstIndex(of: $0) } ?? 0
+        // Only an omitted digit has an implicit value. An unrecognized
+        // digit must never authorize repeated clicks or tab closures.
+        func digit(_ part: String, omitted: Int) -> Int? {
+            guard let c = part.first else { return omitted }
+            return digits.dropFirst().firstIndex(of: c)
+        }
+        guard let left = digit(parts[0], omitted: 1), let right = digit(parts[1], omitted: 0) else { return nil }
         return left * 10 + right
     }
 
