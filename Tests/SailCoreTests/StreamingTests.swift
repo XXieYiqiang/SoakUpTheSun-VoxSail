@@ -98,4 +98,50 @@ struct StreamingTests {
         }
         #expect(throws: SailError.self) { try fresh.finish() }
     }
+
+    @Test func aRejectedRowClosesDependentCallsWithoutLosingPreviousReceipts() throws {
+        func call(_ id: String, _ rows: String) -> ModelReply.Call {
+            .init(id: id, name: "act", arguments: #"{"after":"observe","sequence":true,"steps":[\#(rows)]}"#)
+        }
+        let click = call("a", #"{"op":"tap","at":[120,300],"modifiers":["shift"],"review":true}"#)
+        let wait = call("b", #"{"op":"delay","ms":3000}"#)
+        let select = call("c", #"{"op":"select","text":"保存"}"#)
+        let result = try ToolAssembly.finish([click, wait, select])
+        #expect(result.widths == [1, 1, 1])
+        #expect(result.issues.isEmpty)
+        let plan = try PlanDecoder.decode(result.body)
+        #expect(plan.sequence)
+        guard case .direct(let first) = plan.instructions.first else {
+            Issue.record("缺少首个带修饰键的点击")
+            return
+        }
+        #expect(first.needsPermission)
+        #expect(try ToolAssembly.finish([click, wait]).widths == [1, 0])
+        #expect(throws: ProposalError.self) { try ToolAssembly.finish([wait, click]) }
+        for bad in [
+            #"{"op":"delay","ms":3001}"#, #"{"op":"click","at":[700,1100]}"#,
+            #"{"op":"hotkey","chord":"return","review":false}"#, #"{"op":"select","text":""}"#,
+        ] {
+            let stopped = try ToolAssembly.finish([click, wait, call("bad", bad), select])
+            #expect(stopped.widths == [1, 0, 0, 0])
+            #expect(stopped.issues == ["bad": "invalid_step", "c": "needs_observation"])
+        }
+        let duplicate = call("dup", #"{"op":"click","op":"tap","at":[300,320]}"#)
+        #expect(try ToolAssembly.finish([click, duplicate, select]).issues["dup"] == "invalid_arguments")
+    }
+
+    @Test func textBudgetSpansAliasesAndCallBoundaries() throws {
+        func input(_ id: String, _ op: String, _ count: Int) -> ModelReply.Call {
+            let text = String(repeating: "船", count: count)
+            let args = #"{"after":"observe","steps":[{"op":"\#(op)","text":"\#(text)"}]}"#
+            return .init(id: id, name: "act", arguments: args)
+        }
+        let first = input("a", "type_text", 6001)
+        let valid = try ToolAssembly.finish([first, input("b", "type", 5999)])
+        #expect(valid.widths == [1, 1])
+        #expect(valid.issues.isEmpty)
+        let overflow = try ToolAssembly.finish([first, input("b", "type", 6000), input("c", "type", 1)])
+        #expect(overflow.widths == [1, 0, 0])
+        #expect(overflow.issues == ["b": "invalid_step", "c": "needs_observation"])
+    }
 }

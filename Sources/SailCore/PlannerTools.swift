@@ -216,6 +216,7 @@ struct ToolAssembly {
     typealias Map = PlannerTools.Map
     typealias Call = ModelReply.Call
     private var steps = [Map]()
+    private var chain = [Instruction]()
     private var widths = [Int]()
     private var issues = [String:String]()
     private var singleContent = false
@@ -440,17 +441,21 @@ struct ToolAssembly {
     static let chainOps = PlannerCapabilities.chainOps
 
     private mutating func adopt(_ row:Map, outcome:String, series:Bool) throws {
-        let candidate = steps + [row]
-        if series && row["op"] as? String == "delay" {
-            guard !steps.isEmpty, candidate.count < 12 else { throw ProposalError("暂停应位于两个动作之间。") }
+        // An act-only prefix has the same rules as the streaming reader.
+        // Decode the new row once, then check cross-row limits on the typed
+        // steps. Mixed plans and the final serialized reply still go through
+        // the full decoder. Never cache a step that failed validation.
+        if series, outcome == "observe", chain.count == steps.count,
+           let op = row["op"] as? String, Self.chainOps.contains(op) {
             let step = try PlanDecoder.decodeStep(row)
-            guard case .direct(let item) = step, case .pause(let ms) = item.action, (0...3000).contains(ms)
-            else { throw ProposalError("无效暂停。") }
+            let prefix = Proposal(chain + [step], sequence: true)
+            try prefix.checkSequence(prefix: true)
+            chain = prefix.instructions
         } else {
-            let plan:Map = ["after":outcome,"steps":candidate,"sequence":series && candidate.count > 1]
+            let plan:Map = ["after":outcome,"steps":steps + [row],"sequence":series && !steps.isEmpty]
             _ = try PlanDecoder.decodeObject(Fields(plan), workspace: .all)
         }
-        steps = candidate
+        steps.append(row)
         after = outcome
     }
 }
