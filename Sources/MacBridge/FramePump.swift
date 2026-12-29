@@ -16,6 +16,7 @@ final class VideoMailbox: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
     private var seenAt = 0.0
     private var capturedAt = 0.0
     private var idle = false
+    private var listeners: [UUID: AsyncStream<Void>.Continuation] = [:]
     func stream(_ stream: SCStream, didStopWithError error: Error) { retire() }
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, sampleBuffer.isValid,
@@ -27,7 +28,12 @@ final class VideoMailbox: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
     }
     func accept(_ status: SCFrameStatus, buffer: CVPixelBuffer?, now: TimeInterval) {
         lock.lock()
-        defer { lock.unlock() }
+        defer {
+            let waiting = listeners.values
+            lock.unlock()
+            // Never queue surfaces or resume readers while holding the lock.
+            for listener in waiting { listener.yield(()) }
+        }
         guard !dead else { return }
         switch status {
         case .complete, .started:
@@ -50,7 +56,10 @@ final class VideoMailbox: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
         lock.lock()
         dead = true
         latest = nil
+        let waiting = listeners.values
+        listeners.removeAll()
         lock.unlock()
+        for listener in waiting { listener.finish() }
     }
     struct Sample {
         var revision: Int
@@ -66,6 +75,40 @@ final class VideoMailbox: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
         if let after, capturedAt < after { return nil }
         guard let latest else { return nil }
         return Sample(revision: sequence, updated: seenAt, buffer: latest, idle: idle)
+    }
+
+    /// Wait for a change only when the latest frame is ineligible. Each
+    /// reader checks its own speech boundary, verification revision and age.
+    @MainActor func waitForSample(after: TimeInterval?, excluding revision: Int?,
+                                  maxAge: TimeInterval, until deadline: TimeInterval) async throws -> Sample? {
+        func eligible() throws -> Sample? {
+            try Task.checkCancellation()
+            guard let frame = try sample(after: after), frame.revision != revision,
+                  ProcessInfo.processInfo.systemUptime - frame.updated < maxAge else { return nil }
+            return frame
+        }
+        if let ready = try eligible() { return ready }
+        guard ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+        let id = UUID()
+        let (changes, listener) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        lock.withLock { listeners[id] = listener }
+        defer {
+            lock.withLock { listeners[id] = nil }
+            listener.finish()
+        }
+        // A frame or retirement may have arrived between the first check and subscription.
+        if let ready = try eligible() { return ready }
+        let timeout = Task {
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            if remaining > 0 { try await Task.sleep(for: .seconds(remaining)) }
+            listener.finish()
+        }
+        defer { timeout.cancel() }
+        for await _ in changes {
+            if let ready = try eligible() { return ready }
+            if ProcessInfo.processInfo.systemUptime >= deadline { return nil }
+        }
+        return try eligible()
     }
 
     /// Copy on request, not on every incoming frame. Never pin ScreenCaptureKit's IOSurface
@@ -236,36 +279,29 @@ struct CapturePacing {
             guard ticket == token, let receiver else { throw CancellationError() }
             opening = nil
             let start = ProcessInfo.processInfo.systemUptime
-            let first = try receiver.sample()
+            let first = try receiver.sample()?.revision
             // An idle notification advances the stream revision but keeps the
             // previous pixel buffer. Verification needs a new capture.
             let capturedSince = verify ? max(start, after ?? start) : after
             let interval = max(0.028, 1.0 / Double(frequency))
             let until = start + (first == nil ? 0.52 : (verify ? interval + 0.016 : 0.008))
-            while true {
+            let frame = try await receiver.waitForSample(
+                after: capturedSince, excluding: verify ? first : nil,
+                maxAge: verify ? 0.120 : 0.45, until: until)
+            try Task.checkCancellation()
+            guard token == ticket else { throw CancellationError() }
+            if let frame {
+                let now = ProcessInfo.processInfo.systemUptime
+                let copy = await Task.detached(priority: .userInitiated) { VideoMailbox.copy(frame.buffer) }.value
                 try Task.checkCancellation()
                 guard token == ticket else { throw CancellationError() }
-                let now = ProcessInfo.processInfo.systemUptime
-                if let frame = try receiver.sample(after:capturedSince) {
-                    let fresh = frame.revision != first?.revision
-                    let acceptable = verify ? fresh && now - frame.updated < 0.120 : now - frame.updated < 0.45
-                    if acceptable {
-                        let copy = await Task.detached(priority: .userInitiated) { VideoMailbox.copy(frame.buffer) }
-                            .value
-                        try Task.checkCancellation()
-                        guard token == ticket else { throw CancellationError() }
-                        if let copy {
-                            if adaptiveDisplay != nil {
-                                pacing.copied(in: ProcessInfo.processInfo.systemUptime - now)
-                            }
-                            consecutive += 1
-                            return copy
-                        }
-                        break
+                if let copy {
+                    if adaptiveDisplay != nil {
+                        pacing.copied(in: ProcessInfo.processInfo.systemUptime - now)
                     }
+                    consecutive += 1
+                    return copy
                 }
-                if now >= until { break }
-                try await Task.sleep(for: .milliseconds(5))
             }
         } catch is CancellationError { throw CancellationError() } catch {
             guard token == ticket else { throw CancellationError() }
