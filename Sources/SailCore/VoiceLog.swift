@@ -35,11 +35,27 @@ public struct VoiceLog: Sendable {
         public let captureQueue:Int
         public let bridge:Int
         public let mediaQueue:Int
-        public init(onsetToText:Int?, captureQueue:Int, bridge:Int, mediaQueue:Int) {
+        package let hasQueueSample:Bool
+        public init(onsetToText:Int?, captureQueue:Int, bridge:Int, mediaQueue:Int, hasQueueSample:Bool = true) {
             self.onsetToText = onsetToText
             self.captureQueue = captureQueue
             self.bridge = bridge
             self.mediaQueue = mediaQueue
+            self.hasQueueSample = hasQueueSample
+        }
+
+        /// Only the first service fragment can establish an onset. Later
+        /// queue samples still contribute peaks, never an unrelated onset.
+        package static func fragment(first:Bool, onset:TimeInterval?, at now:TimeInterval,
+                                     sample:Self?) -> Self? {
+            let elapsed = onset.flatMap { time -> Int? in
+                guard first, (0...12).contains(now-time) else { return nil }
+                return Int(((now-time)*1000).rounded())
+            }
+            guard elapsed != nil || sample?.hasQueueSample == true else { return nil }
+            return Self(onsetToText:elapsed,captureQueue:sample?.captureQueue ?? 0,
+                        bridge:sample?.bridge ?? 0,mediaQueue:sample?.mediaQueue ?? 0,
+                        hasQueueSample:sample?.hasQueueSample == true)
         }
     }
     public struct Scores: Sendable {
@@ -94,6 +110,14 @@ public struct VoiceLog: Sendable {
         fileprivate var waitKind: LatencyKind?
         fileprivate var settled = false
         fileprivate var linked = false
+        fileprivate var firstTextGap: Int? {
+            guard speech != nil, handoffIndex == 1, let received, received >= began else { return nil }
+            return VoiceLog.ms(received - began)
+        }
+        fileprivate var onsetToAction: Int? {
+            guard let onset = input?.onsetToText, let gap = firstTextGap, let firstActionMS else { return nil }
+            return onset + gap + firstActionMS
+        }
 
         public var statusLabel: String {
             if state == .waiting {
@@ -115,8 +139,12 @@ public struct VoiceLog: Sendable {
             if let intent { labels.append(intent.label) }
             if let input {
                 if let t = input.onsetToText { labels.append("声音到首字约 \(t) ms") }
-                labels.append("本机音频排队峰值 \(input.captureQueue) ms，提交 \(input.bridge) ms，媒体缓冲 \(input.mediaQueue) ms")
+                if input.hasQueueSample {
+                    labels.append("本机音频排队峰值 \(input.captureQueue) ms，提交 \(input.bridge) ms，媒体缓冲 \(input.mediaQueue) ms")
+                }
             }
+            if let gap = firstTextGap { labels.append("首段文字到交接 \(gap) ms") }
+            if let total = onsetToAction { labels.append("声音到首动作约 \(total) ms") }
             if let handoffIndex { labels.append("本轮第 \(handoffIndex) 次任务交接") }
             if let decision {
                 let route = Decision.routeLabel(viaTranscript:decision.viaTranscript)
@@ -198,7 +226,8 @@ public struct VoiceLog: Sendable {
         let old = rows[0].input
         rows[0].input = InputTiming(onsetToText:old == nil ? sample.onsetToText : old?.onsetToText,
             captureQueue:max(old?.captureQueue ?? 0,sample.captureQueue),
-            bridge:max(old?.bridge ?? 0,sample.bridge), mediaQueue:max(old?.mediaQueue ?? 0,sample.mediaQueue))
+            bridge:max(old?.bridge ?? 0,sample.bridge), mediaQueue:max(old?.mediaQueue ?? 0,sample.mediaQueue),
+            hasQueueSample:old?.hasQueueSample == true || sample.hasQueueSample)
     }
     public mutating func heard(_ status: InputStatus, turn: Int) {
         guard let pending, rows.first?.id == pending, rows.first?.speech == turn else { return }
@@ -356,12 +385,14 @@ extension VoiceLog {
                              outcome: LatencyOutcome = .ok, kind: LatencyKind? = nil) {
             LatencyTrace.record(stage, ms, outcome: outcome, task: row.task, turn: row.id, kind: kind)
         }
-        if prior == nil { emit(.turnStart, outcome: .started) }
+        if prior == nil {
+            emit(.turnStart, outcome: .started)
+        }
         if prior?.task == nil, row.task != nil { emit(.turnLinked) }
         if prior?.input == nil, let onset = row.input?.onsetToText { emit(.onsetToText, onset) }
         // Publish one set of peaks at the first boundary, never one per caption.
-        if let input = row.input, row.endOfSpeech != nil || row.settled || abandoned != nil,
-           prior?.input == nil || (prior?.endOfSpeech == nil && prior?.settled != true) {
+        if let input = row.input, input.hasQueueSample, row.endOfSpeech != nil || row.settled || abandoned != nil,
+           prior?.input?.hasQueueSample != true || (prior?.endOfSpeech == nil && prior?.settled != true) {
             emit(.captureQueue, input.captureQueue)
             emit(.audioBridge, input.bridge)
             emit(.mediaQueue, input.mediaQueue)
@@ -372,6 +403,8 @@ extension VoiceLog {
             emit(.decision, decision.milliseconds, kind: kind)
         }
         if prior?.handoffMS == nil, let ms = row.handoffMS { emit(.handoff, ms) }
+        if prior?.firstTextGap == nil, let ms = row.firstTextGap { emit(.textToHandoff, ms) }
+        if prior?.onsetToAction == nil, let ms = row.onsetToAction { emit(.onsetToAction, ms) }
         if prior?.advanceMS == nil, let ms = row.advanceMS { emit(.earlyHandoff, ms) }
         if prior?.routingMS == nil, let ms = row.routingMS {
             emit(.routing, ms, kind: row.direct ? .direct : .assisted)

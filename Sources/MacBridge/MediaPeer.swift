@@ -631,7 +631,8 @@ import WebKit
                 source.connect(destination);
                 const now = mixing.currentTime;
                 if (cursor > now + 1.2) throw Error("AUDIO_DELAY");
-                cursor = Math.max(cursor,now+0.012);
+                const lead = \#(LiveMediaPace.minimumLeadMS)/1000;
+                if (cursor < now+lead) cursor = now+0.012;
                 // Every queued buffer plays in order. The sender adjusts
                 // duration only while recovering from a capture backlog.
                 source.playbackRate.value = speed;

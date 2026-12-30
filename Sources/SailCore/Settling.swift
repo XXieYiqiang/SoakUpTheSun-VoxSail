@@ -6,6 +6,12 @@ import Foundation
     func observeFreshImage(displayID: UInt32?) async throws -> Snapshot
 }
 
+/// Only a planning read can use the active media feed. A proposal does
+/// not grant input permission or serve as evidence of an action's effect.
+@MainActor package protocol PlanningSurface: WorkSurface {
+    func observePlanningImage(displayID:UInt32) async throws -> Snapshot
+}
+
 /// Learn two different quantities: when the first response arrived, and
 /// how long a redraw could pause before moving again. Neither proves success.
 private struct ResponseEstimate {

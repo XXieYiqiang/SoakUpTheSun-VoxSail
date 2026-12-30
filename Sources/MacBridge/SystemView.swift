@@ -28,7 +28,7 @@ extension NSScreen {
     }
     public static var mouse: CGPoint { CGEvent(source: nil)?.location ?? .zero }
 
-    struct VisibleWindow {
+    struct VisibleWindow: Sendable {
         var id: UInt32
         var process: pid_t
         var bounds: CGRect
@@ -36,7 +36,7 @@ extension NSScreen {
         var browserTitleID: Int?
     }
 
-    static func windows(includeDesktop: Bool = false, browser: pid_t? = nil) -> [VisibleWindow] {
+    nonisolated static func windows(includeDesktop: Bool = false, browser: pid_t? = nil) -> [VisibleWindow] {
         let options: CGWindowListOption = includeDesktop ? .optionOnScreenOnly : [.optionOnScreenOnly, .excludeDesktopElements]
         guard
             let rows = CGWindowListCopyWindowInfo(options, kCGNullWindowID)
@@ -161,6 +161,12 @@ extension NSScreen {
             process: pid,
             measureEditor: measureEditor && !IsSecureEventInputEnabled()
                 && !Boundary.restricted(front?.bundleIdentifier ?? ""))
+        return assemble(front:front,visible:visible,element:element,desktopOn:display)
+    }
+
+    private static func assemble(front:NSRunningApplication?, visible:VisibleWindow?,
+                                 element:AccessibilityProbe.Element?, desktopOn display:UInt32?) -> (Focus,CGRect?) {
+        let pid = front?.processIdentifier ?? -1
         let focus = Focus(
             application: front?.localizedName ?? "当前应用", bundle: front?.bundleIdentifier ?? "",
             process: pid, window: visible?.id ?? 0, field: element?.identifier,
@@ -178,6 +184,52 @@ extension NSScreen {
             if selected.isDesktop { return (selected, nil) }
         }
         return (focus, visible?.bounds)
+    }
+
+    struct ProcessIdentity: Equatable, Sendable {
+        let pid: pid_t
+        let bundle: String
+        let launched: Date?
+    }
+
+    private static func identity(of app:NSRunningApplication?) -> ProcessIdentity {
+        ProcessIdentity(pid:app?.processIdentifier ?? -1, bundle:app?.bundleIdentifier ?? "", launched:app?.launchDate)
+    }
+
+    /// The screen pump and the foreground planner both need read-only
+    /// witnesses. Neither may wait for another application's AX server on
+    /// the audio/UI actor. The synchronous check at actual input is separate.
+    /// Never cache this result or carry an AX handle over a suspension.
+    static func sample(desktopOn display:UInt32?, browser:pid_t?) async throws
+        -> (focus:Focus, bounds:CGRect?, windows:[VisibleWindow]) {
+        try Task.checkCancellation()
+        let key = identity(of:foreground)
+        let editor = !IsSecureEventInputEnabled() && !Boundary.restricted(key.bundle)
+        let probe = Task.detached(priority:.userInitiated) {
+            guard !Task.isCancelled else { return nil as AccessibilityProbe.Element? }
+            return AccessibilityProbe.focused(process:key.pid,measureEditor:editor)
+        }
+        let list = Task.detached(priority:.userInitiated) {
+            guard !Task.isCancelled else { return [VisibleWindow]() }
+            return windows(browser:browser)
+        }
+        let (element, rows) = await withTaskCancellationHandler {
+            await (probe.value,list.value)
+        } onCancel: {
+            probe.cancel()
+            list.cancel()
+        }
+        try Task.checkCancellation()
+        let app = foreground
+        guard identity(of:app) == key else {
+            // The old sample has no authority over a new application.
+            let fresh = windows(browser:browser)
+            let (focus, rect) = current(measureEditor:true,desktopOn:display,visibleWindows:fresh)
+            return (focus,rect,fresh)
+        }
+        let visible = frontWindow(process:key.pid, windows:rows)
+        let (focus,rect) = assemble(front:app,visible:visible,element:element,desktopOn:display)
+        return (focus,rect,rows)
     }
 
     // Quartz reports rectangles, including transparent windows that ignore
@@ -224,8 +276,8 @@ extension NSScreen {
     static func validateCurrentOwner(at point: CGPoint, expected: Focus) throws {
         try validateOwner(at: point, windows: windows(), expected: expected, hitTest: eventWindow)
     }
-    // A browser may receive the click in a second window of the same app.
-    // Resolve the actual recipient once, then pin that ID until mouse-down.
+    // Hover and click can target a second window of the same app, including
+    // floating controls. Pin the hit-tested ID until pointer dispatch.
     static func automaticRecipient(
         at point: CGPoint, windows: [VisibleWindow], expected: Focus, hitTest: (CGPoint) -> UInt32?
     ) throws -> UInt32 {
@@ -262,13 +314,13 @@ extension NSScreen {
     }
 
     @discardableResult static func checkOwner(
-        at point: CGPoint, expected: Focus, automaticClick: Bool = false
+        at point: CGPoint, expected: Focus, automaticPointer: Bool = false
     ) throws -> UInt32? {
         // Only preflight is known to precede all input. The driver's own
         // checks continue to throw an ordinary non-retryable error.
         let rows = windows()
         let recipient: UInt32?
-        if automaticClick {
+        if automaticPointer {
             recipient = try automaticRecipient(at: point, windows: rows, expected: expected, hitTest: eventWindow)
         } else if let reason = ownershipIssue(at: point, windows: rows, expected: expected, hitTest: eventWindow) {
             throw ObstructedTarget(reason: reason)
@@ -290,7 +342,7 @@ extension NSScreen {
 }
 
 enum AccessibilityProbe {
-    struct Element {
+    struct Element: Sendable {
         var identifier: String
         var secure: Bool
         var textRole: Bool?
@@ -309,10 +361,22 @@ enum AccessibilityProbe {
         let window = value as! AXUIElement
         AXUIElementSetMessagingTimeout(window, 0.08)
         var owner: pid_t = 0
-        guard AXUIElementGetPid(window, &owner) == .success, owner == process,
-              case .bounds(let rect) = frame(of: window), sameFrame(rect, bounds),
-              let title = attribute(window, kAXTitleAttribute) as? String,
-              !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        guard AXUIElementGetPid(window, &owner) == .success, owner == process else { return nil }
+        var response:CFArray?
+        let fields = [kAXPositionAttribute, kAXSizeAttribute, kAXTitleAttribute] as CFArray
+        if AXUIElementCopyMultipleAttributeValues(window,fields,[],&response) == .success,
+           let row = response as? [AnyObject], row.count == 3 {
+            return titleWitness(row,matching:bounds)
+        }
+        guard case .bounds(let rect) = frame(of:window), sameFrame(rect,bounds),
+              let title = attribute(window,kAXTitleAttribute) as? String,
+              !title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { return nil }
+        return title.hashValue
+    }
+    static func titleWitness(_ row:[AnyObject],matching bounds:CGRect) -> Int? {
+        guard row.count == 3, case .bounds(let rect) = geometry(row[0],row[1]), sameFrame(rect,bounds),
+              let title = row[2] as? String,
+              !title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { return nil }
         return title.hashValue
     }
     private static func secure(_ element: AXUIElement) -> Bool {
@@ -334,17 +398,57 @@ enum AccessibilityProbe {
         let keys = [kAXPositionAttribute, kAXSizeAttribute] as CFArray
         var output: CFArray?
         guard AXUIElementCopyMultipleAttributeValues(field, keys, [], &output) == .success,
-            let values = output as? [AnyObject], values.count == 2,
-            CFGetTypeID(values[0]) == AXValueGetTypeID(), CFGetTypeID(values[1]) == AXValueGetTypeID()
+              let values = output as? [AnyObject], values.count == 2 else { return .unavailable }
+        return geometry(values[0],values[1])
+    }
+    static func geometry(_ position:AnyObject, _ dimensions:AnyObject) -> EditorArea {
+        guard CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(dimensions) == AXValueGetTypeID()
         else { return .unavailable }
         var origin = CGPoint.zero
         var size = CGSize.zero
-        guard AXValueGetValue(values[0] as! AXValue, .cgPoint, &origin),
-            AXValueGetValue(values[1] as! AXValue, .cgSize, &size),
+        guard AXValueGetValue(position as! AXValue, .cgPoint, &origin),
+            AXValueGetValue(dimensions as! AXValue, .cgSize, &size),
             origin.x.isFinite, origin.y.isFinite, size.width.isFinite, size.height.isFinite,
             size.width > 1, size.height > 1
         else { return .unavailable }
         return .bounds(CGRect(origin: origin, size: size))
+    }
+
+    struct Profile {
+        let role:String
+        let secure:Bool
+        let area:EditorArea
+        var writable: Bool { [kAXTextAreaRole,kAXTextFieldRole,kAXComboBoxRole].contains(role) }
+    }
+
+    // Unsupported optional flags are normal. A transport error or malformed
+    // row cannot be taken as evidence that a control is safe.
+    private static func absent(_ value:AnyObject) -> Bool {
+        if value is NSNull { return true }
+        guard CFGetTypeID(value) == AXValueGetTypeID() else { return false }
+        var status = AXError.failure
+        guard AXValueGetValue(value as! AXValue,.axError,&status) else { return false }
+        return status == .attributeUnsupported || status == .noValue
+    }
+
+    static func decodeProfile(_ row:[AnyObject]) -> Profile? {
+        guard row.count == 3 || row.count == 5, let role = row[0] as? String, !role.isEmpty else { return nil }
+        let subrole = row[1] as? String, protected = row[2] as? Bool
+        let sensitive = subrole == kAXSecureTextFieldSubrole || protected == true
+        if !sensitive {
+            guard subrole != nil || absent(row[1]), protected != nil || absent(row[2]) else { return nil }
+        }
+        let box = !sensitive && row.count == 5 ? geometry(row[3],row[4]) : .unavailable
+        return Profile(role:role,secure:sensitive,area:box)
+    }
+
+    static func profile(_ control:AXUIElement, measureEditor:Bool) -> Profile? {
+        var keys = [kAXRoleAttribute,kAXSubroleAttribute,"AXProtectedContent"]
+        if measureEditor { keys += [kAXPositionAttribute,kAXSizeAttribute] }
+        var response:CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(control,keys as CFArray,[],&response) == .success,
+              let row = response as? [AnyObject], row.count == keys.count else { return nil }
+        return decodeProfile(row)
     }
 
     static func focused(process: pid_t, measureEditor: Bool = false) -> Element? {
@@ -355,6 +459,12 @@ enum AccessibilityProbe {
         else { return nil }
         let element = value as! AXUIElement
         AXUIElementSetMessagingTimeout(element, 0.12)
+        if let view = profile(element,measureEditor:measureEditor) {
+            return Element(identifier:"\(view.role)-\(CFHash(element))",secure:view.secure,
+                           textRole:view.role == "unknown" ? nil : view.writable,
+                           area:view.writable && !view.secure ? view.area : .unavailable)
+        }
+        // Older AX bridges do not implement multiple attribute reads.
         let role = (attribute(element, kAXRoleAttribute) as? String) ?? "unknown"
         let protected = secure(element)
         let writable = [kAXTextAreaRole, kAXTextFieldRole, kAXComboBoxRole].contains(role)

@@ -348,7 +348,8 @@ struct LiveInputTiming {
         onset = nil
         guard samples > 0 || sinceVoice != nil else { return nil }
         defer { peakAge = 0; peakBridge = 0; peakDepth = 0; samples = 0 }
-        return .init(onsetToText:sinceVoice, captureQueue:peakAge, bridge:peakBridge, mediaQueue:peakDepth)
+        return .init(onsetToText:sinceVoice, captureQueue:peakAge, bridge:peakBridge, mediaQueue:peakDepth,
+                     hasQueueSample:samples > 0)
     }
 }
 
@@ -356,6 +357,7 @@ struct LiveInputTiming {
 /// period and propagate backpressure instead of scheduling seconds ahead.
 struct LiveMediaPace {
     static let maximumRate = 1.16
+    static let minimumLeadMS = 4
 
     /// The age includes the current packet and a partially filled tap.
     /// Leave two full 80 ms sends untouched. The excess controls a
@@ -367,21 +369,51 @@ struct LiveMediaPace {
 
     private var ready:TimeInterval = 0
     private var bridgeBehind = false
+    private var scheduledUntil:TimeInterval = 0
+    private var jitter:TimeInterval = 0
+    private var lastReport:TimeInterval?
 
-    /// Never wait to fill a batch. When a single bridge call already costs
-    /// a whole packet, drain a pair *if both are present* on the next wake.
-    func nextPacket(from queue: inout LivePCMQueue, operating: Bool) -> Data? {
-        let paired = !operating || queue.count > 3 || (bridgeBehind && queue.count >= 2)
+    /// Predict how late the first sample will play. Submitting early moves
+    /// frames from the tap queue to Web Audio without making them younger.
+    /// Leave room for a device callback and a render quantum. Never use
+    /// the input timestamp alone to speed up a microphone with a fixed lag.
+    func recoveryAge(oldest:TimeInterval,at now:TimeInterval) -> TimeInterval {
+        guard oldest.isFinite, now.isFinite, oldest <= now else { return 0 }
+        let packet = Double(LivePCMQueue.packetMilliseconds)/1000
+        let allowance = 2 * packet - 2 * Double(Self.minimumLeadMS)/1000
+        return max(0,max(scheduledUntil,now)-oldest-allowance-jitter)
+    }
+
+    /// A macOS tap often delivers ~85 ms in one callback. Ship the two
+    /// already captured packets together. A short callback is never held
+    /// for a second packet, nor do we grow a packet beyond the wire limit.
+    func nextPacket(from queue: inout LivePCMQueue, operating: Bool, at now: TimeInterval? = nil) -> Data? {
+        let aged = now.map { $0 - queue.oldestSample(at:$0) >= Double(LivePCMQueue.packetMilliseconds) / 1000 } ?? false
+        let paired = !operating || queue.count > 3 || ((aged || bridgeBehind) && queue.count >= 2)
         return paired ? queue.batch() : queue.take()
     }
 
     mutating func queued(milliseconds:Int, now:TimeInterval, liveBridgeMS:Int? = nil) {
-        // The sink already includes this packet. Aim for one 40 ms chunk
-        // plus jitter margin, retaining extra headroom for slower bridges.
+        // The browser can schedule ordered buffers more reliably than a
+        // main-actor timer. Permit one extra *already captured* pair ahead
+        // of the current packet. Never wait for new data to fill that pair.
         let period = LivePCMQueue.packetMilliseconds
         bridgeBehind = (liveBridgeMS ?? 0) >= period
-        let lead = liveBridgeMS.map { min(105, max(60, $0 + period)) } ?? 105
-        ready = now + Double(max(0,milliseconds-lead)) / 1000
+        let lead = liveBridgeMS.map { 3 * period + min(period/2,max(0,$0)/3) } ?? 105
+        // A bridge call that took longer than an entire pair suggests a
+        // transient stall. Keep part of that margin for the next callback
+        // instead of speeding it up into another gap. It decays with time.
+        let overrun = max(0,Double(liveBridgeMS ?? 0)-Double(2*period))
+        let interval = max(0,now-(lastReport ?? now))
+        jitter = max(jitter * exp(-interval/2),min(Double(period)/2,overrun/3)/1000)
+        lastReport = now
+        // Depth was sampled inside WebKit. When the main actor is busy,
+        // counting the entire return trip as fresh queued audio stalls it
+        // a second time. Discount at most one packet, never the whole RTT.
+        let elapsed = min(period, max(0,liveBridgeMS ?? 0) / 2)
+        let depth = max(0,min(1400,milliseconds)-elapsed)
+        scheduledUntil = now + Double(depth)/1000
+        ready = now + Double(max(0,depth-lead))/1000
     }
     func delay(at now:TimeInterval) -> Duration {
         .seconds(max(0, ready-now))

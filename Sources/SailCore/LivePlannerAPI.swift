@@ -449,6 +449,9 @@ import Foundation
                     guard ancestor != nil else { throw ResponseChannel.Problem.lostContext }
                     timing.fallback(.invalid)
                     channel.discard(ancestor)
+                } catch PlannerConnection.Fault.streamRejected {
+                    try Task.checkCancellation()
+                    timing.fallback(.socketLimit, status: 400)
                 } catch PlannerConnection.Fault.exhausted {
                     // Nothing was sent. A busy socket cannot block a new request.
                     timing.fallback(.blocked)

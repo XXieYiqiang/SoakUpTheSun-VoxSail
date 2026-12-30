@@ -47,7 +47,7 @@ import SailCore
     private var linkedTask: UUID? {
         didSet {
             if linkedTask != oldValue { linkedSpeech = nil }
-            if linkedTask != nil { handoffs.forgetClosed() }
+            if linkedTask != nil { handoffs.forgetClosed(keepingSpeech:true) }
         }
     }
     private var linkedSpeech: (turn:Int, words:String)?
@@ -224,8 +224,8 @@ import SailCore
         }
         nav.speakingForTask = { [weak self] id in
             guard let self, assistsLocally, call.operating, call.state == .sharing, call.hearing,
-                  linkedTask == id, liveRevision?.trip == id else { return false }
-            return true
+                  linkedTask == id, liveRevision?.trip == id, linkedSpeech?.turn == call.speechTurn else { return false }
+            return nav.ownsSpeakingTurn(call.speechTurn,task:id)
         }
         nav.onChange = { [weak self] in
             self?.feedbackForConversation()
@@ -290,6 +290,11 @@ import SailCore
             self?.continuation = SpokenContinuation()
             self?.call.sessionPlanner?.discardPreviews()
         }
+        call.localSpeechReviewed = { [weak self] turn in
+            guard let self, self.assistsLocally, self.call.speechTurn == turn,
+                  let id = self.linkedTask, self.liveRevision?.trip == id else { return }
+            self.nav.reviewedSpeechBoundary(for:id, turn:turn)
+        }
         call.localInspection = { [weak self] words in
             guard let self, self.assistsLocally, let prior = self.liveRevision,
                   self.linkedTask == prior.trip else { return }
@@ -309,7 +314,9 @@ import SailCore
             }
             if case .admitted = signal, !self.call.awaitingDecision { self.nav.resolveSpeech() }
             if case .quiet = signal, !self.call.awaitingDecision { self.nav.finishSpeaking() }
-            if case .speech = signal {
+            if case .speech(let turn) = signal {
+                self.nav.beganSpeaking(turn:turn,onset:self.call.speechOnset)
+                self.desk?.newSpeechTurn(onset:self.call.speechOnset)
                 self.nav.finishSpeaking()
                 self.showVoiceResult = false
                 self.voiceHint = ""
@@ -410,6 +417,7 @@ import SailCore
         human.stop = { [weak self] in self?.stopLiveTask(clearMarks:true) }
         desk?.automaticOperation = { [weak self] in self?.nav.automaticOperation == true }
         desk?.readyForInput = { [weak self] in self?.human.watching == true }
+        desk?.mediaSource = call
         refreshMonitors()
     }
     func registerKeys() {
@@ -1305,6 +1313,19 @@ extension Studio {
         return true
     }
 
+    private func pendingWords(_ raw:String, commit:Bool = false, correcting:Bool = false) -> String {
+        guard privatePolicy.continuousLive, preferences.mode == .automatic, nav.phase != .question,
+              nav.phase != .paused, nav.checkpoint == nil, !nav.awaitingSpeechRevision,
+              !continuation.hasPendingScope(turn:call.speechTurn) else { return raw }
+        let owns = linkedTask == nav.trip?.id || (linkedTask == nil && nav.phase == .finished)
+        if commit, owns, !correcting, let prior = call.admittedReplacementOwner,
+           let revised = nav.replacementLaunch(raw,after:prior,turn:call.speechTurn,names:Applications.liveNames) {
+            return revised
+        }
+        return handoffs.uncovered(raw,turn:call.speechTurn,onset:call.speechOnset,
+                                  observed:owns ? nav.spokenClick : nil,committing:commit,correcting:correcting)
+    }
+
     private func localEvent(_ signal: DuplexConversation.Effect) {
         guard call.operating, call.active else { return }
         if case .stop = signal { stop(); return }
@@ -1319,7 +1340,8 @@ extension Studio {
                 voiceContext = nav.spokenContext
                 voiceHint = preferences.mode == .automatic ? "未收到完整的更正，已保留进度。" : "没确认完整指令，请再说一次。"
             }
-        case .superseded(let revision):
+        case .superseded(let heard):
+            let revision = pendingWords(heard)
             // Growing speech is not a cancellation. Keep the flight and
             // its receipts until the updated goal reaches the executor.
             let prefix = liveRevision?.spoken ?? admittedWords
@@ -1357,7 +1379,8 @@ extension Studio {
             if let planner = call.sessionPlanner, let monitor = call.monitor, preferences.mode == .automatic {
                 voiceMarks = nav.voiceMarks(on:monitor,planner:planner)
             }
-        case .preview(let words):
+        case .preview(let heard):
+            let words = pendingWords(heard)
             // Silence and other people's speech cannot cancel a pending task.
             // This path requires the on-device wake phrase or emergency stop.
             if LiveOperator.canPreview(words) { prepareSpeech(words) }
@@ -1370,11 +1393,13 @@ extension Studio {
             voiceLog.ignore()
             if !understanding && !nav.running { progressHint("没有接到新的操作请求。") }
             call.settle(.withdrawn)
-        case .preflight(let words,let visual):
+        case .preflight(let heard,let visual):
             guard interpretation == nil, !understanding, call.hearing else { return }
+            let words = pendingWords(heard)
             prepareSpeech(words,route:visual ? .screen : .words)
             if !nav.running { progressHint(visual ? "正在听，同时查看画面。" : "正在听，准备下一步。") }
-        case .prepare(let words):
+        case .prepare(let heard):
+            let words = pendingWords(heard)
             // A text preview cannot invoke an input driver or change tasks.
             guard interpretation == nil, !understanding, LiveOperator.canPreview(words) else { return }
             prepareSpeech(words)
@@ -1384,7 +1409,8 @@ extension Studio {
             } else {
                 progressHint("正在听，准备下一步。")
             }
-        case .reconsider(let raw, let correcting):
+        case .reconsider(let heard, let correcting):
+            let raw = pendingWords(heard,commit:true,correcting:correcting)
             if privatePolicy.continuousLive, nav.phase != .question, !correcting, SpokenContinuation.preamble(raw) {
                 return
             }
@@ -1400,7 +1426,10 @@ extension Studio {
                 return
             }
             if !scoped && (handleVoiceMark(raw) || (!correcting && startSearchField(raw))) { return }
-            guard var words = continuation.consume(raw,turn:call.speechTurn) else {
+            let referencingSelection = SpokenContinuation.usesSelection(raw) &&
+                call.selectionBelongs(to:nav.trip?.id) && nav.trip?.selectionForSpeech == true &&
+                (linkedTask == nav.trip?.id || (linkedTask == nil && nav.phase == .finished))
+            guard var words = continuation.consume(raw,turn:call.speechTurn,hasSelection:referencingSelection) else {
                 progressHint("在听，请接着说。")
                 call.sessionPlanner?.abandonDrafts()
                 call.report(.withdrawn)
@@ -1410,7 +1439,7 @@ extension Studio {
                 nav.phase != .question && !nav.listeningForContinuation && !nav.awaitingSpeechRevision ? nav.trip?.goal : nil
             let sameTurn = linkedSpeech?.turn == call.speechTurn
             let extended = sameTurn && (liveRevision.map { LiveRevision.continues(words,after:$0.spoken) } ?? false)
-            let issued = linkedTask.flatMap { nav.privateDispatchBegan(for:$0,turn:linkedSpeech?.turn) }
+            let issued = linkedTask.flatMap { nav.privateInputBegan(for:$0,turn:linkedSpeech?.turn) }
             let arrival = handoffs.arrival(words,correcting:correcting || extended, turn:call.speechTurn,
                 onset:call.speechOnset, running:running == nil ? nil : linkedSpeech?.words ?? running,
                 runningTurn:linkedSpeech?.turn, issued:issued)
@@ -1766,12 +1795,14 @@ extension Studio {
             let meaningful = reportedSteps != trip.steps.count || [.planning,.waiting,.paused,.approval,.guiding,.question,.failed,.finished,.stopped].contains(nav.phase)
             reportedSteps = trip.steps.count
             lastPhase = nav.phase
-            if meaningful, let entry = planner.remember(trip, status:nav.status) { call.publish(entry) }
+            if meaningful, let entry = planner.remember(trip, status:nav.status) {
+                call.publish(entry,selecting:trip.selectionForSpeech)
+            }
         }
         guard !nav.phase.active else { return }
         if let speech = linkedSpeech, nav.phase == .finished || nav.phase == .failed {
             handoffs.finish(task:linkedTask,turn:speech.turn,words:speech.words,
-                            issued:nav.privateDispatchBegan(for:linkedTask,turn:speech.turn))
+                            issued:nav.privateInputBegan(for:linkedTask,turn:speech.turn))
         }
         self.linkedTask = nil
         guard interpretation == nil, !understanding else { return }

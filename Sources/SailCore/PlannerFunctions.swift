@@ -84,7 +84,7 @@ extension PlannerCapabilities {
         .init("look_back", .history, "按已有页码回看，不能用旧图定位。", ["pages": .pages], label: "回看"),
         .init("press_control", .activateControl, "单击唯一可见的按钮、链接或菜单项。label 用完整原文。重名、图标、双击或组合动作改用 act。",
               ["label": .nonempty(100)], label: "选择控件"),
-        .init("navigate_tab", .navigateTab, "操作浏览器标签页、地址栏或查找框，不输入或提交内容。结合本轮口语、补充和指代判断关页意图，close_tab 一次只关当前页。未指定数量只关一次，指定多页时每关一次先看新画面并核对剩余数量。",
+        .init("navigate_tab", .navigateTab, "操作前台浏览器的标签页、窗口、地址栏或查找框。new_window 新建普通浏览器窗口，new_tab 只增加标签页。不输入或提交内容。结合本轮口语、补充和指代判断关页意图，close_tab 一次只关当前页。未指定数量只关一次。按序号关闭多页时，按原顺序从右往左选中目标再关，每次先看新画面并核对剩余目标，避免序号左移造成误关。",
               ["operation": .navigation], label: "操作浏览器"),
         .init("switch_window", .switchWindow, "按用户要求切到本屏幕同一应用的上一个窗口，切换后重新看屏。", [:], label: "切换窗口")
     ]

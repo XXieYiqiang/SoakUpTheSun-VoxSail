@@ -89,7 +89,7 @@ import os
         queueMS = nil
     }
 
-    func start(_ kind: LatencyKind) {
+    func start(_ kind: LatencyKind, rotated: Bool = false) {
         guard !ended else { return }
         transport = kind
         if let building { record(.requestBuild, LatencyTrace.ms(since: building), kind: category) }
@@ -99,12 +99,13 @@ import os
             record(origin.stage, outcome: .started)
             self.origin = nil
         }
+        if rotated { record(.socketRotation) }
         record(.requestStart, outcome: .started)
     }
 
-    func fallback(_ reason: LatencyOutcome) {
+    func fallback(_ reason: LatencyOutcome, status: Int? = nil) {
         guard !ended else { return }
-        record(.fallback, LatencyTrace.ms(since: sent ?? building ?? queued), outcome: reason, kind: .socket)
+        record(.fallback, LatencyTrace.ms(since: sent ?? building ?? queued), outcome: reason, kind: .socket, status: status)
         if sent != nil { building = .now }
         sent = nil
     }
@@ -157,7 +158,9 @@ import os
         let result: LatencyOutcome
         if let error {
             if error is CancellationError || Task.isCancelled { result = .cancelled }
-            else if let failure = error as? StatusFailure {
+            else if let rejection = error as? ResponseChannel.Rejection {
+                result = rejection.requiresRotation ? .socketLimit : .rejected
+            } else if let failure = error as? StatusFailure {
                 switch failure.code {
                 case 408, 504: result = .timeout
                 case 400...499: result = .rejected
@@ -179,7 +182,7 @@ import os
         if let building { record(.requestBuild, LatencyTrace.ms(since: building), outcome: result, kind: category) }
         // PrivateTransport also uses 302 for an unverified response URL.
         // Only a directly observed HTTP response can substantiate that code.
-        let failure = (error as? StatusFailure)?.code
+        let failure = (error as? StatusFailure)?.code ?? (error as? ResponseChannel.Rejection)?.status
         let status = info.status ?? (failure == 302 ? nil : failure)
         record(.requestEnd, LatencyTrace.ms(since: queued), outcome: result, status: status)
     }

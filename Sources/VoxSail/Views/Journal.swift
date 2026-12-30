@@ -111,7 +111,7 @@ struct TripView: View {
                             Text("·")
                             Text(trip.rehearsal ? "练习" : trip.mode.title)
                             Text("·")
-                            Text("\(trip.steps.count) 步")
+                            Text(trip.rehearsal || trip.mode != .automatic ? "\(trip.steps.count) 步" : trip.deliverySummary)
                             Text("·")
                             Text(String(format: "%.1f 秒", trip.duration))
                             if trip.requests > 0 { Text("·   \(trip.requests) 次请求") }

@@ -1,5 +1,26 @@
 import Foundation
 
+/// Scoped to one call to the input driver. A move toward a target is
+/// reversible. A mouse down, key, wheel event or AX press is already issued.
+@MainActor package final class InputMoment {
+    package enum Kind: String { case pointer, keyboard, scroll, control }
+    @TaskLocal package static var current: InputMoment?
+    package private(set) var first: (time: TimeInterval, kind: Kind)?
+
+    static func tracking(_ action: SailAction) -> InputMoment? {
+        switch action {
+        case .hold(.modifier,_), .sustain(.modifier): return nil
+        case .click, .modifiedClick, .key, .text, .scroll, .drag, .hold, .sustain: return InputMoment()
+        default: return nil
+        }
+    }
+
+    package func note(_ kind: Kind, at time: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard first == nil, time.isFinite, time >= 0 else { return }
+        first = (time,kind)
+    }
+}
+
 /// Ephemeral ordering for one driver call. A speech admission can refer to
 /// its ID while the driver is suspended. Only a successful return can attach
 /// evidence for an independently requested repeat. No pixels or transcript.
@@ -10,7 +31,89 @@ struct SpeechDispatch {
     let worker: UUID
     let turn: Int?
     let step: Int
+    var moment: InputMoment?
+    // Preserve driver-time semantics for operations with no input event
+    // (such as an application launch). A pending press has no timestamp.
+    @MainActor var issued: TimeInterval? {
+        guard let moment else { return began }
+        guard let first = moment.first, first.time >= began else { return nil }
+        return first.time
+    }
     var receipt: NavigationReceipt?
+    var tabChange: ObservedTabChange?
+    struct FollowUp {
+        let dispatch: UUID
+        let turn: Int
+        let onset: TimeInterval
+
+        init?(after sent: SpeechDispatch?, task: UUID?, worker: UUID, turn: Int, onset: TimeInterval?) {
+            guard let task, let sent, let change = sent.tabChange, let onset,
+                  sent.precedes(turn, task: task, worker: worker), onset > change.observedAt else { return nil }
+            dispatch = sent.id
+            self.turn = turn
+            self.onset = onset
+        }
+
+        func covers(_ item: PlanItem, in scene: Snapshot, goal: String, after sent: SpeechDispatch,
+                    task: UUID, worker: UUID, turn: Int?, step: Int, now: TimeInterval) -> Bool {
+            guard sent.id == dispatch, self.turn == turn, step == sent.step,
+                  sent.precedes(turn,task:task,worker:worker), let change = sent.tabChange else { return false }
+            return change.matches(item,goal:goal,scene:scene,onset:onset,now:now)
+        }
+    }
+    // Movement elsewhere in the window cannot retire a spoken clause.
+    var clickEffect: ClickEffect?
+    var observedSingleClick:Bool { clickEffect?.observed == true }
+    // An exact label can disprove a putative reminder of the final
+    // clause. Only a transient button label, never an input field's value.
+    var clickedName:String?
+
+    enum ClickEffect: String, Sendable {
+        case page, window, editor, localPixels, unrelatedMotion, unchanged, inconclusive
+
+        var observed:Bool {
+            switch self {
+            case .page,.window,.editor,.localPixels: true
+            case .unrelatedMotion,.unchanged,.inconclusive: false
+            }
+        }
+
+        // Keep only the type of evidence. No screenshot, URL or field
+        // content is held on the receipt or recorded in diagnostics.
+        static func inspect(_ point:Spot, before:Snapshot, after:Snapshot, sceneChanged:Bool) -> Self {
+            guard point.valid, before.monitor == after.monitor, before.monitors == after.monitors,
+                  !before.focus.secure, !after.focus.secure, after.focus.process > 0,
+                  after.focus.window != 0, !after.focus.isDesktop,
+                  !Boundary.restricted(after.focus.bundle), !Boundary.restricted(before.focus.bundle) else {
+                return .inconclusive
+            }
+            if !before.focus.sameWindow(as:after.focus) {
+                let sameApp = before.focus.process == after.focus.process &&
+                    before.focus.bundle == after.focus.bundle && before.focus.launched == after.focus.launched
+                guard before.focus.isDesktop || (sameApp && before.focus.window != 0 &&
+                    before.focus.window != after.focus.window) else { return .inconclusive }
+                return .window
+            }
+            if BrowserNavigation.supports(after.focus.bundle),
+               let old = before.browserTitleID, let new = after.browserTitleID, old != new {
+                return .page
+            }
+            guard before.windowBounds == after.windowBounds else { return .inconclusive }
+            let hit = before.monitor.position(point)
+            guard after.windowBounds?.contains(hit) != false else { return .inconclusive }
+            if after.focus.textFocus == true,
+               before.focus.textFocus == false || (before.focus.field != nil && after.focus.field != nil &&
+                   after.focus.field != before.focus.field),
+               case .bounds(let editor) = after.focus.editorArea, !editor.isEmpty,
+               after.monitor.bounds.contains(editor), editor.contains(hit) { return .editor }
+            // The broad preview guard also sees adjacent menu rows. To
+            // retire an instruction look inside the central hit region.
+            guard before.sample != nil, after.sample != nil,
+                  let visible = after.localChange(near:point,from:before,width:32) else { return .inconclusive }
+            if visible { return .localPixels }
+            return sceneChanged ? .unrelatedMotion : .unchanged
+        }
+    }
 
     func precedes(_ next: Int?, task: UUID, worker: UUID) -> Bool {
         guard let turn, let next else { return false }
@@ -52,5 +155,61 @@ struct SpeechDispatch {
             if case .scroll = action { return candidate.page == page }
             return true
         }
+    }
+}
+
+/// A tab that became current *after* one successful close. Receipts are
+/// held only on the last private dispatch and contain no title or image.
+struct ObservedTabChange {
+    let observedAt: TimeInterval
+    private let focus: Focus
+    private let window: CGRect
+    private let screen: Monitor
+    private let page: Int
+
+    init?(_ item: PlanItem, before: Snapshot, after: Snapshot, observedAt: TimeInterval) {
+        guard case .key(let key) = item.action, key.description == BrowserNavigation.close.shortcut,
+              BrowserNavigation.supports(before.focus.bundle), !item.needsPermission,
+              !before.focus.secure, !after.focus.secure, !before.focus.isDesktop,
+              before.focus.window != 0, before.focus.process > 0,
+              before.focus.sameWindow(as:after.focus), before.monitor == after.monitor,
+              let window = after.windowBounds, window == before.windowBounds,
+              let old = before.browserTitleID, let page = after.browserTitleID, old != page else { return nil }
+        self.observedAt = observedAt
+        self.focus = after.focus
+        self.screen = after.monitor
+        self.window = window
+        self.page = page
+    }
+
+    /// A new utterance must refer to *another* tab. Filler, a question,
+    /// a quote or a plain restatement never grants another close.
+    static func asksForAnother(_ goal: String) -> Bool {
+        let words = RequestContinuity.latest(goal)
+        guard !LiveRevision.literal(words), !LocalIntent.isAsideOrRefusal(words) else { return false }
+        let text = words.normalized.trimmingCharacters(in: CharacterSet(charactersIn:"，。,.!！"))
+        guard text.count <= 48 else { return false }
+        let opener = #"(?:那|然后|你|帮我|请|麻烦|好|现在|[,，]){0,5}"#
+        let verb = #"(?:关闭|关掉|关上|关了|关)(?:一下|下)?"#
+        let tab = #"(?:标签页?|选项卡|网页|页面)"#
+        let one = "(?:(?:这一个|这个)(?:\(tab))?|当前的?\(tab))"
+        let end = #"(?:吧|呀|啊|了){0,2}"#
+        let forms = [
+            "(?:也)?再" + verb + "(?:1|一)个(?:\(tab))?",
+            "(?:把|将)?\(one)(?:也|也给我|也帮我|也给)" + verb,
+            "也" + verb + "(?:这个|这一个)(?:\(tab))?",
+            "(?:把|将)?(?:下一个|另一个)\(tab)也" + verb
+        ]
+        if forms.contains(where: { text.captures(opener + $0 + end) != nil }) { return true }
+        return text.captures(#"(?:please)?close(?:another(?:tab|one)|onemore(?:tab)?|this(?:tab|one)too)(?:please)?"#) != nil
+    }
+
+    func matches(_ candidate: PlanItem, goal: String, scene: Snapshot, onset: TimeInterval, now: TimeInterval) -> Bool {
+        guard observedAt < onset, onset <= now, now - onset <= 15, onset - observedAt <= 30,
+              case .key(let key) = candidate.action, key.description == BrowserNavigation.close.shortcut,
+              !candidate.needsPermission, !Boundary.sensitive(candidate.reason),
+              !scene.focus.secure, focus.sameWindow(as:scene.focus), scene.monitor == screen,
+              scene.windowBounds == window, scene.browserTitleID == page else { return false }
+        return Self.asksForAnother(goal)
     }
 }

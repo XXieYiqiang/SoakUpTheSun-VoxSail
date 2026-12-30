@@ -97,6 +97,27 @@ public struct Cadence: Sendable, Codable, Equatable {
 }
 
 public struct PointerQuietTime: Sendable {
+    /// A position sampled while preparing the current live plan. Credit
+    /// elapsed time only if Quartz confirms *no* input in the interval.
+    /// This is never a screenshot or permission to skip final validation.
+    package struct Witness: Sendable {
+        let point: CGPoint
+        let at: TimeInterval
+        package init(point: CGPoint, at:TimeInterval) {
+            self.point = point
+            self.at = at
+        }
+    }
+
+    package func covered(by earlier: Witness, point:CGPoint, time:TimeInterval,
+                         hardwareIdle:Bool, eventAge:TimeInterval, hardwareEventAge:TimeInterval) -> Bool {
+        let gap = time - earlier.at
+        return began == nil && hardwareIdle && point.x.isFinite && point.y.isFinite &&
+            point == earlier.point && gap >= rest && gap <= 8 &&
+            eventAge > gap && eventAge < 86400 &&
+            hardwareEventAge > gap && hardwareEventAge < 86400
+    }
+
     public enum Decision: Equatable, Sendable { case allow, wait, giveUp }
     private let rest: Double
     private let limit: Double

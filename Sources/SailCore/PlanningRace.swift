@@ -405,15 +405,18 @@ extension Proposal {
 
     private func flush() {
         guard reply != nil, let request = deferred, flushJob == nil else { return }
-        // At saturation, a partial name or number cannot win against its
-        // completed spelling. Free that stream rather than waiting for a
-        // stale network reply. Keep useful independent opening clauses.
-        if jobs.count >= 3, template != nil,
-           let stale = order.first(where: { entry in
-               guard let stream = streams[entry.id], !stream.claimedAction else { return false }
-               return !request.retains(entry.goal)
-           }) {
-            retire(stale.id)
+        // The consumer has not issued any action yet. A producer that cannot
+        // supply a valid opening for this committed spelling cannot win.
+        // Retire it before reserving the replacement (also for non-streaming
+        // transports). An unsent spelling never cancels a useful prefix.
+        for entry in order where !request.retains(entry.goal) {
+            retire(entry.id)
+        }
+        // Keep the earliest independent opening and the most recent work.
+        // Do not strand the final instruction behind three slow prefixes.
+        if jobs.count >= 3,
+           let middle = order.dropFirst().dropLast().first(where: { streams[$0.id]?.claimedAction != true }) {
+            retire(middle.id)
         }
         guard jobs.count < 3 else { return }
         deferred = nil

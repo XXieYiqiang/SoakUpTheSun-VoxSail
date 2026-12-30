@@ -262,7 +262,8 @@ struct ConversationJournal: Sendable {
 
 private extension ConversationHistory.Line {
     func clipped(_ limit:Int, kind:String? = nil) -> Self {
-        Self(role:role,task:task,turn:turn,text:ConversationExcerpt.request(text,limit:limit),kind:kind ?? self.kind)
+        Self(role:role,task:task,turn:turn,text:ConversationExcerpt.request(text,limit:limit),
+             kind:kind ?? self.kind,revisesTargetOf:revisesTargetOf)
     }
 }
 
@@ -387,6 +388,9 @@ extension ConversationHistory.Snapshot {
             var row: [String:Any] = ["role":line.role.rawValue,"text":line.text,"kind":line.kind]
             row["task"] = line.task?.uuidString
             row["turn"] = line.turn
+            if let prior = line.revisesTargetOf, prior == currentTask || tasks.contains(where:{ $0.task == prior }) {
+                row["revisesTargetOf"] = prior.uuidString
+            }
             return row
         }
         var value: [String:Any] = ["tasks":rows,"dialogue":lines]

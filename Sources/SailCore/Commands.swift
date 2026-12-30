@@ -21,6 +21,10 @@ public enum Instruction: Hashable, Sendable {
         if case .direct = self { return false }
         return true
     }
+    var isTerminalReply: Bool {
+        guard case .direct(let item) = self, case .answer = item.action else { return false }
+        return true
+    }
     public var summary: String {
         switch self {
         case .direct(let step): return step.action.label

@@ -140,6 +140,14 @@ struct DragMotion {
     var pressedCount: Int { releases.count }
     private func send(_ e: CGEvent) {
         e.setIntegerValueField(.eventSourceUserData, value: EventMark.cookie)
+        if let moment = InputMoment.current, moment.first == nil {
+            switch e.type {
+            case .leftMouseDown, .rightMouseDown, .otherMouseDown: moment.note(.pointer)
+            case .keyDown: moment.note(.keyboard)
+            case .scrollWheel: moment.note(.scroll)
+            default: break
+            }
+        }
         emit(e)
     }
     private func down(_ event: CGEvent, release: CGEvent) {

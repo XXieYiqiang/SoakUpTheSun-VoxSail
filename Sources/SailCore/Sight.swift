@@ -196,15 +196,24 @@ public struct Snapshot: @unchecked Sendable {
         return words != old.words
     }
     public func changed(near spot: Spot, from old: Snapshot) -> Bool {
-        let area = Patch(
-            around: spot, width: min(0.4, 100 / monitor.bounds.width), height: min(0.4, 64 / monitor.bounds.height))
+        // Ambiguous comparisons still invalidate a preview. They cannot
+        // serve as positive evidence that an input reached its target.
+        localChange(near:spot,from:old) ?? true
+    }
+    func localChange(near spot:Spot, from old:Snapshot, width:Double = 100) -> Bool? {
+        guard spot.valid, monitor == old.monitor, monitor.bounds.width > 0, monitor.bounds.height > 0 else { return nil }
+        let area = monitor.pointerArea(at:spot,width:width)
+        guard area.valid else { return nil }
         if let a = image, let b = old.image {
-            guard let ca = a.part(area), let cb = b.part(area),
-                let ga = Luma(image: ca, maxSide: 128), let gb = Luma(image: cb, maxSide: 128)
-            else { return true }
+            guard a.width == b.width, a.height == b.height,
+                let ca = a.part(area), let cb = b.part(area),
+                let ga = Luma(image: ca, maxSide: 128), let gb = Luma(image: cb, maxSide: 128),
+                ga.width == gb.width, ga.height == gb.height
+            else { return nil }
             return ga.difference(from: gb, threshold: 26) > 0.014
         }
         if let a = sample, let b = old.sample {
+            guard a.width == b.width, a.height == b.height else { return nil }
             return a.difference(from: b, area: area) > 0.02
         }
         return words.filter({ area.contains($0.area.center) }) != old.words.filter({ area.contains($0.area.center) })

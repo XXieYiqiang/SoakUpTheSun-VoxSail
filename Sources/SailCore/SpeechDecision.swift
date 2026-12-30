@@ -27,6 +27,9 @@ struct SpeechDecision {
         var phase = TravelPhase.ready
         var automatic = true
         var reviewing = false
+        var selecting = false
+        // Normalized, locally resolvable aliases. No paths or bundle IDs.
+        var applicationNames:Set<String> = []
 
         var permitsEarlyWork: Bool {
             automatic && !reviewing && ![.approval, .guiding, .question, .paused, .performing].contains(phase)
@@ -44,6 +47,7 @@ struct SpeechDecision {
         let extending: Bool
         var punctuated = false
         var sentenceEnd = false
+        var fragmentDirected = false
     }
 
     /// Inspected once for a scored spelling. In particular, the wait timer
@@ -58,6 +62,7 @@ struct SpeechDecision {
         let answer: Bool
         let continuation: Bool
         let closedClause: Bool
+        let refining: Bool
         private let hasRequest: Bool
         private let short: Bool
 
@@ -67,6 +72,13 @@ struct SpeechDecision {
             let key = text.normalized.trimmingCharacters(in: SpeechLexicon.edge)
             short = Self.isShortAnswer(key)
             answer = context.phase == .question && short
+            let destination = LiveOpening.namedDestination(text)
+            let fragment = context.permitsEarlyWork &&
+                LiveOpening.partialSpelling(destination,names:context.applicationNames)
+            // A short name might be exactly what the user meant. A true
+            // pause can admit the original words. Never complete the name
+            // from the index or make the next spelling inherit its verdict.
+            refining = !answer && !closedClause && (fragment || SpokenContinuation.growingRefinement(text))
             continuation = SpeechLexicon.link.begins(key) || key.hasPrefix("继续") ||
                 key.hasPrefix("刚才") || meaning == .correction
             needsObject = !answer && (meaning == .unfinished || SpokenContinuation.needsObject(text))
@@ -74,7 +86,7 @@ struct SpeechDecision {
             sensitive = Boundary.sensitive(text)
             // A named document or a location can be useful context for the
             // next burst. A clock tick cannot supply its missing predicate.
-            hasRequest = answer || SpeechLexicon.command.begins(key) ||
+            hasRequest = answer || refining || SpeechLexicon.command.begins(key) ||
                 key.hasAny(["帮我", "请你", "找出", "找到", "对比", "比较", "查看", "检查", "读屏",
                             "圈出", "标出", "指出", "滚动", "打开", "搜索", "查找", "筛选", "点击", "定位",
                             "多少", "哪一个", "在哪", "是什么"])
@@ -85,7 +97,7 @@ struct SpeechDecision {
                 scope = .explicit
             } else if SpokenContinuation.opensSearchField(text) || LiveCommand.navigation(text) != nil ||
                         key.hasAny(["查看", "查找", "比较", "看看", "读屏", "圈出", "标出", "滚动", "指出"]) ||
-                        LiveOpening.namedDestination(text) != nil {
+                        destination != nil {
                 scope = .reversible
             } else {
                 scope = .ordinary
@@ -124,10 +136,50 @@ struct SpeechDecision {
     /// Preserve the established audience floor. The lower action threshold
     /// is for a clear first move. Sensitive edits and unsteady hypotheses
     /// require equally strong evidence for both answers.
-    private static let audienceFloor = 0.60
+    static let audienceFloor = 0.60
     private static let openingFloor = 0.30
     static func directed(_ signal: LiveDecision.Speech) -> Bool {
         signal.stage != .background && signal.scores.addressed >= audienceFloor
+    }
+
+    // Keep grammar alone when audience evidence on a fragment is weak.
+    // This cannot retain a target, decision key or permission to act.
+    static func grammaticalPrefix(_ signal:LiveDecision.Speech?, text:String) -> Bool {
+        guard let signal, signal.vocabulary == .current, signal.stage != .background,
+              signal.scores.addressed >= 0.4, signal.scores.addressed < audienceFloor,
+              text.count <= 64, !Boundary.sensitive(text), SpeechAct(text) == .request,
+              !text.hasAny(["?", "？","如果","假设","例如","比如","可能"]) else { return false }
+        return SpokenContinuation.preamble(text) || SpokenContinuation.incompleteHead(text)
+    }
+
+    func canUseSelection(_ text:String) -> Bool {
+        guard case .directed(let source, let decision, let reading) = state,
+              source.context.task != nil, source.context.selecting, context.selecting,
+              context.stillOwns(source.context), !source.extending, reading.meaning == .request,
+              !reading.sensitive, decision.stage == .ready || decision.stage == .needsPlan else { return false }
+        if SpokenContinuation.usesSelection(text) {
+            return decision.scores.actionable >= Self.audienceFloor
+        }
+        return decision.scores.actionable >= Self.openingFloor && SpokenContinuation.qualifiesSelection(text)
+    }
+
+    func canFinishArgument(_ text:String, after head:String) -> Bool {
+        guard case .collecting(let source) = state, context.stillOwns(source.context),
+              source.fragmentDirected, !head.isEmpty, text.hasPrefix(head), text != head,
+              let slot = SpokenContinuation.slot(head),
+              LiveRevision.continues(text,after:head), LiveRevision.compare(text,after:head) == .replaced,
+              !Boundary.sensitive(text), !LiveRevision.literal(text), SpeechAct(text) == .request,
+              !SpokenContinuation.needsObject(text) else { return false }
+        let tail = String(text.dropFirst(head.count)).normalized.trimmingCharacters(in:SpeechLexicon.edge)
+        guard !tail.isEmpty, tail.contains(where:{ $0.isLetter || $0.isNumber }), !LiveRevision.hasFollowup(tail),
+              !tail.hasAny(["，",",","。","；",";","比如","假设","如果","可能要","要不要","还是","然后","顺便","并且"]),
+              !SpeechLexicon.command.begins(tail), ConversationCue.recognize(tail) == nil,
+              !["一下","的","一","一个","这个","那个","我","我的","一个新的"].contains(tail),
+              !["的","到","在","或者","还是","然后","第"].contains(where:tail.hasSuffix) else { return false }
+        switch slot {
+        case .search, .mark: return true
+        case .launch: return LiveOpening.namedDestination(text) != nil
+        }
     }
     // A speech stage is a commitment about this spelling. Its two scores
     // are independent evidence, not values that can compensate each other.
@@ -156,7 +208,7 @@ struct SpeechDecision {
         if signal.stage == .unfinished { return .collect }
         if source.extending, let owner = source.context.task,
            context.task != owner || context.step < source.context.step { return .decline }
-        if reading.needsObject || reading.preamble { return .prepare }
+        if reading.needsObject || reading.preamble || (reading.refining && !source.sentenceEnd) { return .prepare }
         // A later receipt can change what a pronoun refers to. A weak
         // continuation may not move a target from one step to another.
         if reading.continuation || source.extending, source.context.task != nil,
@@ -200,8 +252,8 @@ struct SpeechDecision {
     private enum State {
         case empty
         case pending(Source)
-        // Only an older, independently scored step can still be accepted.
-        // A timer, delegation or duplicate verdict cannot release this tail.
+        // Inert unless a separate, already addressed verb owns this argument.
+        // A timer, delegation or duplicate verdict can't authorize a new goal.
         case collecting(Source)
         case directed(Source, LiveDecision.Speech, Reading)
     }
@@ -281,9 +333,16 @@ struct SpeechDecision {
         if case .directed(_, _, let reading) = state { return reading.needsObject }
         return false
     }
+    func canInspectRefinement(for task:UUID) -> Bool {
+        guard case .directed(let source, _, let reading) = state,
+              context.task == task, context.stillOwns(source.context),
+              !reading.forbidden, !reading.sensitive, !reading.preamble else { return false }
+        return reading.scope == .reversible && reading.canRevisit
+    }
 
     private func stable(_ source: Source, _ reading: Reading, paused: Bool) -> Bool {
-        context.stillOwns(source.context) &&
+        if reading.refining && !paused && !source.sentenceEnd { return false }
+        return context.stillOwns(source.context) &&
             (!(reading.continuation || source.extending) || context.step == source.context.step) &&
             (paused || source.punctuated || !unstable || reading.scope == .reversible)
     }
@@ -327,7 +386,8 @@ struct SpeechDecision {
         // follows that task, without making either action eligible early.
         return context.task == origin.context.task && context.step >= origin.context.step &&
             !context.reviewing && !origin.context.reviewing && context.automatic == origin.context.automatic &&
-            ![.paused, .approval, .guiding].contains(context.phase)
+            ![.approval, .guiding].contains(context.phase) &&
+            (context.phase != .paused || origin.context.phase == .paused)
     }
 
     mutating func closeSpelling() {
@@ -379,7 +439,11 @@ struct SpeechDecision {
             guard let signal, Self.directed(signal), !text.trimmed.isEmpty else { return .decline }
             let reading = Reading(text, context: context)
             let result = assessment(signal, reading, source: source)
-            if case .collect = result { closeSpelling() }
+            if case .collect = result {
+                var fragment = source
+                fragment.fragmentDirected = signal.vocabulary == .current
+                state = .collecting(fragment)
+            }
             if case .prepare = result { state = .directed(source, signal, reading) }
             return result
         case .delegation(let text, let plan):
@@ -392,6 +456,7 @@ struct SpeechDecision {
             }
             let reading = Reading(text, context: context)
             guard reading.belongs(to:context,since:source.context),
+                  !reading.refining || source.sentenceEnd,
                   !reading.forbidden, !reading.needsObject, !reading.preamble else { return .none }
             return .admit(plan: plan)
         case .look(let paused):

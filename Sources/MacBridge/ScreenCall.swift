@@ -39,6 +39,7 @@ public enum DuplexStatus: Sendable {
     @Published public private(set) var intent: LiveIntent?
     public var active: Bool { state != .idle }
     public var localInspection: ((String) -> Void)?
+    package var localSpeechReviewed: ((Int) -> Void)?
     public var localDeclined: (() -> Void)?
     public var localEffect: ((DuplexConversation.Effect) -> Void)?
     public var localTaskStop: (() -> Void)?
@@ -125,7 +126,13 @@ public enum DuplexStatus: Sendable {
     }
 
     public var onChange: (() -> Void)?
-    private let read = ScreenReader()
+    private let read = ScreenReader(media:true)
+
+    func planningSample(on display:Monitor) -> PlanningSample? {
+        guard state == .sharing, operating, sessionReady, watching, !failedPeer,
+              monitor == display, let latestFrame, latestFrame.monitor == display else { return nil }
+        return read.offer(latestFrame)
+    }
     private var peer: MediaPeer?
     private struct ChannelOptions {
         let screen:Monitor?
@@ -197,6 +204,7 @@ public enum DuplexStatus: Sendable {
         error = false
         if limits != nil {
             guard screen != nil else { return }
+            Applications.prepareLiveNames()
             operating = true
             linkedTasks = true
             captionsOnly = true
@@ -478,12 +486,22 @@ public enum DuplexStatus: Sendable {
     private var lastLook: String?
     private var lastInspection: String?
     private var lastTask: (UUID, Int, TravelPhase)?
+    /// Only visible during synchronous delivery of an already admitted
+    /// signal. Neither previews nor an unrelated utterance may borrow it.
+    package private(set) var admittedReplacementOwner:UUID?
+    private var selectionOwner:UUID?
+    package func selectionBelongs(to task:UUID?) -> Bool {
+        guard let task, let receipt = lastTask else { return false }
+        return selectionOwner == task && receipt.0 == task &&
+            (receipt.2.active || receipt.2 == .finished)
+    }
     private var sessionReady: Bool { omni?.ready ?? (operating ? stream?.ready == true : captions?.ready == true) }
     private func syncSpeechContext() {
         let phase = lastTask?.2 ?? .ready
         stream?.updateSpeechContext(task: lastTask?.0, step: lastTask?.1 ?? 0, phase: phase,
                                     automatic: quietOperation?() == true,
-                                    reviewing: localReview != nil || phase == .approval)
+                                    reviewing: localReview != nil || phase == .approval,
+                                    selecting: selectionBelongs(to:lastTask?.0),applicationNames:Applications.liveNames)
     }
 
     private func receiveOperator(_ packet: Data, run: UUID) throws {
@@ -566,8 +584,10 @@ public enum DuplexStatus: Sendable {
             if serviceHint != nil { serviceHint = nil }
             clearVisualDraft()
             let opensTurn = turn != speechTurn
+            let firstWordAt = ProcessInfo.processInfo.systemUptime
             if opensTurn {
                 speechOnset = stream?.turnOnset
+                read.heard(at:speechOnset,now:firstWordAt)
                 conversation?.verifiedRestart(onset: speechOnset)
                 meanwhileJob?.cancel()
                 meanwhileJob = nil
@@ -587,9 +607,10 @@ public enum DuplexStatus: Sendable {
             sessionPlanner?.transcriptArrived()
             receivedWords()
             feedback.heard(turn, text: text, fromMac: false, final: false)
-            if let timing = speechTiming() {
-                localInputTiming?(timing)
-            }
+            let sample = speechTiming()
+            let measurement = stream == nil ? sample : VoiceLog.InputTiming.fragment(
+                first:opensTurn,onset:speechOnset,at:firstWordAt,sample:sample)
+            if let measurement { localInputTiming?(measurement) }
             forward(.heard(turn, text, final: false),notify:false)
             guard generation == run else { return }
             // A completed conjunction can release a previously scored
@@ -603,7 +624,18 @@ public enum DuplexStatus: Sendable {
                LiveOperator.enoughForQuick(text,withMarks:hasQuickMarks?() == true), lastQuick != text,
                LiveOperator.canPreview(question.words) {
                 lastQuick = text
-                localEffect?(.preflight(question.words, visual:false))
+                // Route the first grounded screen request to the visual
+                // worker while its own verdict is in flight. A words-only
+                // worker can only resolve a launch. This path cannot claim
+                // an opening or send input before admission.
+                if watching, (lastLook == nil || sessionPlanner?.canRefineScreen(question.words,turn:turn) == true),
+                   quietOperation?() == true, hasQuickMarks?() != true,
+                   stream?.canPrepareScreen(question.words,for:turn) == true {
+                    lastLook = text
+                    localEffect?(.preflight(question.words, visual:true))
+                } else {
+                    localEffect?(.preflight(question.words, visual:false))
+                }
             }
             // Start from the first unseen word. New deltas move only the pause timers.
             if stream != nil, meanwhileJob == nil, quietOperation?() == true {
@@ -644,6 +676,15 @@ public enum DuplexStatus: Sendable {
                     lastInspection = words
                     localInspection?(words)
                 }
+                if awaitingDecision, quietOperation?() == true, let (id, _, phase) = lastTask, phase.active {
+                    if let words = stream?.visualRefinement(for:turn,task:id), lastInspection != words {
+                        lastInspection = words
+                        localInspection?(words)
+                    }
+                    // Release only the presentation/completion wait. Keep
+                    // the actual verdict alive for the same utterance.
+                    localSpeechReviewed?(turn)
+                }
                 let expiry: Duration = stream == nil ? .milliseconds(3900) : LiveOperator.chatterLifetime
                 do { try await Task.sleep(until:start.advanced(by:expiry),clock:.continuous) }
                 catch { return }
@@ -676,7 +717,15 @@ public enum DuplexStatus: Sendable {
             if let prior = stream?.leadingContext, !prior.isEmpty, quietOperation?() == true {
                 sessionPlanner?.stageSpeechContext(prior,for:n)
                 sessionPlanner?.discardPreviews()
+            } else if let prior = stream?.repairOwner, prior == lastTask?.0, quietOperation?() == true,
+                      let phase = lastTask?.2, phase == .finished || (phase.active && phase != .paused && phase != .approval) {
+                sessionPlanner?.stageSpeechRepair(of:prior,for:n)
+                sessionPlanner?.discardPreviews()
+                if !think, phase == .finished, stream?.explicitReplacementOwner == prior {
+                    admittedReplacementOwner = prior
+                }
             }
+            defer { admittedReplacementOwner = nil }
             forward(
                 .admitted(n, revision, text, transcript: true, correcting: ConversationCue.hasReplacement(text)),
                 plan: think, timing: ms)
@@ -684,7 +733,7 @@ public enum DuplexStatus: Sendable {
             if stream?.hasAssessment == true { localInputStatus?(.assessed,n) }
             if let scores = stream?.scores { localScores?(scores) }
             guard n == speechTurn, conversation?.acceptsUpdates == true else { return }
-            guard stream?.leadingContext.isEmpty != false, !SpokenContinuation.preamble(words),
+            guard stream?.leadingContext.isEmpty != false, stream?.repairOwner == nil, !SpokenContinuation.preamble(words),
                   !SpokenContinuation.scopeOnly(words) else { return }
             if recordFocusedSearch(stream?.refreshFocusedSearch(for:n,words:words)) { return }
             if claimScoredOpening(n) { return }
@@ -711,6 +760,7 @@ public enum DuplexStatus: Sendable {
             }
             // Don't let a short, unfinished verb consume the entire preview
             // interval. A newly grounded command can race its normal verdict.
+            guard !SpokenContinuation.previewMissingQualifier(words) else { return }
             if eligible, watching, acceptsQuickTool?() == true {
                 screenQuestion = conversation?.screenQuestion(words, mode: .automatic)
                 if let question = screenQuestion, lastQuick != words,
@@ -828,7 +878,7 @@ public enum DuplexStatus: Sendable {
         onChange?()
     }
 
-    public func publish(_ entry: ConversationHistory.Entry) {
+    public func publish(_ entry: ConversationHistory.Entry, selecting:Bool? = nil) {
         // A pending executor can finish while the media channel reconnects.
         // Keep the newest receipt for this generation even without a peer.
         guard operating, state == .sharing || (state == .connecting && channel != nil), linkedTasks else { return }
@@ -837,6 +887,7 @@ public enum DuplexStatus: Sendable {
             stream?.cancelObservation()
         }
         lastTask = updated
+        selectionOwner = (selecting ?? entry.selectingTarget) ? updated?.0 : nil
         syncSpeechContext()
         lastReceipt = entry.progressSummary
         sendProgress(lastReceipt)
@@ -852,6 +903,7 @@ public enum DuplexStatus: Sendable {
         omni?.invalidate()
         feedback.resolve()
         lastTask = nil
+        selectionOwner = nil
         lastInspection = nil
         lastQuick = nil
         lastLook = nil
@@ -1427,8 +1479,8 @@ public enum DuplexStatus: Sendable {
                         guard VoiceInput.micStatus == .authorized else {
                             end("麦克风权限已变更，已停止共享。",failed:true); return
                         }
-                        guard let packet = pace.nextPacket(from:&queue,operating:operating) else { break }
                         let now = ProcessInfo.processInfo.systemUptime
+                        guard let packet = pace.nextPacket(from:&queue,operating:operating,at:now) else { break }
                         let oldest = queue.oldestSample(at:now) - Double(packet.count)/Double(2*VoiceWire.rate)
                         if operating {
                             let peak = DuplexInputCheck.peak(packet)
@@ -1442,7 +1494,8 @@ public enum DuplexStatus: Sendable {
                             }
                         }
                         do {
-                            let depth = try await link.audio(packet,backlog:operating ? now-oldest : 0)
+                            let lag = operating ? pace.recoveryAge(oldest:oldest,at:now) : 0
+                            let depth = try await link.audio(packet,backlog:lag)
                             guard !Task.isCancelled, generation == run, micEpoch == epoch, peer === link else { return }
                             let finished = ProcessInfo.processInfo.systemUptime
                             pace.queued(milliseconds:depth,now:finished,

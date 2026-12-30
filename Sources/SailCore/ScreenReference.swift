@@ -3,6 +3,49 @@ import Foundation
 /// An ordinal describes a position on the user's current page. It cannot
 /// identify an installed application, even if its spelling matches one.
 public enum ScreenReference {
+    /// A repeated drawing verb at the end of the same utterance can
+    /// arrive as several spelling updates after its target is on screen.
+    /// The prefix must already contain that shape and the entire subject.
+    /// No new object, modifier, additional mark or correction is consumed.
+    static func repeatsDrawingVerb(_ words:String, after prior:String) -> Bool {
+        guard words.count <= 640, !prior.isEmpty, words.hasPrefix(prior), words.count > prior.count,
+              !words.contains(where:\.isNewline), !LiveRevision.literal(words), !Boundary.sensitive(words),
+              let boundary = words.lastIndex(where:{ "，,。；;".contains($0) }) else { return false }
+        let subject = String(words[..<boundary]).trimmed
+        guard prior.trimmed.hasPrefix(subject), requestsAnnotation(subject),
+              !subject.hasAny(["如果","或者","还是","不用","别","不要","改成","并且","然后","取消","再来","再画","另外"]),
+              !subject.contains(where:{ "「」“”\"".contains($0) }) else { return false }
+        let end = String(words[words.index(after:boundary)...]).normalized
+        guard let verb = end.captures(#"(?:请你|请|你)?(?:帮我|给我)?(圈|框|标)(?:出(?:来)?|一下|起来)?(?:吧|啊|呀|呢)?[。!！]?"#)?[1],
+              let front = SpokenContinuation.afterLead(subject).captures(#"(圈|框|标)(?:出来|起来|出|一下)(?:啊|吧|呀|呢)?[,，]?(.{2,120})"#),
+              front[1] == verb, !front[2].trimmingCharacters(in:SpeechLexicon.edge).isEmpty,
+              !front[2].hasAny(["点击","打开","搜索","输入","切换","圈出","标出","框出","画框","箭头","画线"]) else { return false }
+        return true
+    }
+
+    /// A request to leave a visible result has a different completion
+    /// condition from a question about the screen. Never infer it from
+    /// quoted text, a search term or an instruction to remove old marks.
+    static func requestsAnnotation(_ goal: String) -> Bool {
+        let words = RequestContinuity.latest(goal)
+        guard !words.isEmpty, !LiveRevision.literal(words), !Boundary.sensitive(words),
+              !LocalIntent.isAsideOrRefusal(words), VoiceMarkRequest(words) == nil else { return false }
+        let key = words.normalized.trimmingCharacters(in:SpeechLexicon.edge)
+        let tokens = ["圈出", "圈一下", "圈起来", "圈上", "框出", "框起来", "标出", "标一下",
+                      "画圈", "画框", "画箭头", "画线", "划线", "标记一下", "高亮显示"]
+        guard let start = tokens.compactMap({ key.range(of:$0, options:.backwards)?.lowerBound }).max() else {
+            return false
+        }
+        let head = String(key[..<start])
+        let rest = String(key[start...])
+        guard !rest.hasAny(["圈出的", "标出的", "画圈的", "圈起来的", "框出的", "怎么画"]),
+              !head.hasAny(["不要", "不用", "别再", "不需要", "取消", "清除", "去掉", "擦掉", "如何", "怎么"]),
+              !head.hasSuffix("别"), !head.hasSuffix("不") else { return false }
+        if head.hasAny(["搜索","搜一下","输入","写入","查找","查一下","播放"]),
+           !head.hasAny(["然后","之后","并且","再把","接着","帮我把","并将","并把","，",","]),
+           !head.hasSuffix("并") && !head.hasSuffix("再") { return false }
+        return true
+    }
     static func isPosition(_ value: String) -> Bool {
         let noun = value.normalized.trimmingCharacters(in: .punctuationCharacters)
         return noun.captures(#"(?:列表中|列表里|上面|下面|页面上|搜索到|搜到|结果里|结果中|这里|里面|其中|最上面|最下面|左边|右边|当前页|刚才|刚才那个|的|在|显示|搜索结果|一下){0,6}(?:(?:倒数)?第[零〇一二两三四五六七八九十百千\d]{1,6}|最前|最后|首|头|上|下|这|那|最上面|最下面|左边|右边)(?:一)?(?:个|条|项|行|篇|张|列|页|款|位|部|幅|段|支|名|排)(?:的)?(?:结果|搜索结果|视频|链接|网页|页面|网站|选项|文件|文件夹|按钮|应用|图片|标签|标签页|商品|窗口|文档|帖子|新闻|文章|卡片|项目|图标|网址|软件|匹配项|内容|记录)?(?:吧|呀|啊|试试|看看)?"#) != nil
@@ -72,7 +115,179 @@ public struct SpokenContinuation: Sendable {
     /// searches require the visual planner to select their actual field.
     public static func opensSearchField(_ input: String) -> Bool {
         let s = input.normalized.trimmingCharacters(in:.punctuationCharacters)
-        return s.captures(#"(?:ok|好的?|请|那|你|现在|然后|接着|再|帮我|给我|麻烦|先|去|[,，。]){0,10}(?:搜索|搜一搜|搜一下)(?:一|一下)?"#) != nil
+        return afterLead(s).captures(#"(?:搜索|搜一搜|搜一下)(?:一|一下)?"#) != nil
+    }
+
+    // Strip conversational lead-ins once, only for classification. Neither
+    // the utterance sent to the planner nor the literal query is rewritten.
+    static func afterLead(_ text:String) -> String {
+        var key = text.normalized.trimmingCharacters(in:SpeechLexicon.edge)[...]
+        for _ in 0..<16 {
+            guard let match = lead.match(key) else { break }
+            key = key[match.word.endIndex...]
+        }
+        return String(key)
+    }
+    private static let lead = SpeechIndex([(true,[
+        "ok","好的","好","请","那","你","现在","然后","接着","接下来","再","帮我","给我","麻烦",
+        "先","去","就是","就","我说","我让你","请你","能不能","帮忙","呃","嗯","哦",",","，","。"
+    ])])
+
+    // A classification of a bare verb authorizes no object. A later, directed
+    // argument for this same verb can fill the slot, never start another step.
+    enum Slot { case search, mark, launch }
+    static func slot(_ phrase:String) -> Slot? {
+        let head = afterLead(phrase)
+        switch head {
+        case "搜","搜索","搜索一","搜索一下","搜一搜","搜一下","查找","查找一下": return .search
+        case "圈出","圈出来","圈一下","标出","标一下","标出来","框出","框出来","指出","找出","定位": return .mark
+        case "打开","打开一下","启动","新开","新建","开","点开","查看","切换到": return .launch
+        default: return nil
+        }
+    }
+
+    static func incompleteHead(_ phrase:String) -> Bool {
+        let head = afterLead(phrase)
+        if objectProgress(phrase) == .missing { return true }
+        if head.hasSuffix("最") || head.hasSuffix("更") {
+            guard !head.hasAny(["搜索","查询","输入","写入","发送","名字","叫做","名为","「","“"]) else { return false }
+            if head.hasAny(["选择","选出","选一","挑一","挑选","比较","找出","找到","圈出","标出","筛选"]) { return true }
+        }
+        if pendingDestination(head) { return true }
+        if ["一","然","接下","帮","我让","我","你","开","新","搜","查","点","点开","启动","新开","新建","选"].contains(head) { return true }
+        if head.captures(#"(?:选|挑|选择|挑选|找|打开|点开|查看|切换到|点击)(?:一个|个|一条|一项|一个最|那个|这个)?(?:最+|更|新|新的|第|我的)"#) != nil { return true }
+        // A trailing form of address is not a new instruction. A completed
+        // first clause is still available to the independent prefix path.
+        if head.hasAny(["，",","]), head.captures(#".+[,，](?:然后|那|那就|接着|再|还有)?(?:你|帮我|请你|你帮我|你选|你选择|打开|点开|找|选)"#) != nil { return true }
+        if head.captures(#"(?:打开|开|启动|新开|新建|创建|选择|查看|找|选|搜索|查找)(?:一|一下|一个|个|新的|一个新的|一个新|第[一二三四五六七八九十0-9]*)"#) != nil { return true }
+        return slot(phrase).map { $0 != .mark } ?? false
+    }
+
+    enum ObjectProgress { case complete, missing, qualifying }
+
+    /// Live may emit a demonstrative, a classifier and the noun as
+    /// separate updates. Wait only on the dependent object, never on
+    /// an independent clause or a literal supplied for search or entry.
+    static func objectProgress(_ words:String) -> ObjectProgress {
+        guard (3...180).contains(words.count), words.hasAny(["的那","的这","的 那","的 这",",","，"]),
+              !words.hasAny(["搜索","搜一下","查找","查询","输入","写入","发送","叫做","名为","「","“","?","？"]),
+              !LiveRevision.literal(words) else { return .complete }
+        let text = words.normalized.trimmingCharacters(in:SpeechLexicon.edge)
+        if let split = text.lastIndex(where: { $0 == "," || $0 == "，" }),
+           ["那","这","再","接着","然后","还有","并且"].contains(String(text[text.index(after:split)...])) {
+            return .missing
+        }
+        guard let pivot = text.lastIndex(of:"的"), text[..<pivot].count >= 2 else { return .complete }
+        let tail = String(text[text.index(after:pivot)...])
+        if tail == "那" || tail == "这" || tail == "那一" || tail == "这一" { return .missing }
+        guard tail.count <= 5,
+              let group = tail.captures(#"[那这]一?[个项条张份款本段家种]([\p{Han}]{0,2})"#),
+              !group[1].hasAny(["开","关","选","点","删","发","搜","改","吧","啊","呀","呢","吗","了"]) else { return .complete }
+        return .qualifying
+    }
+
+    /// "选出最高的条目，最…" can still be refining the same object.
+    /// Keep the first complete clause eligible. Do not replace its worker
+    /// for just an adjective fragment. A real pause can close the phrase.
+    static func growingRefinement(_ phrase:String) -> Bool {
+        if objectProgress(phrase) == .qualifying || describesPriorNoun(phrase) { return true }
+        guard (6...200).contains(phrase.count), phrase.hasAny(["最","更"]),
+              !phrase.hasAny(["搜索","发送","输入","写入","叫做","「","“","?","？"]),
+              !LiveRevision.literal(phrase) else { return false }
+        let key = afterLead(phrase)
+        guard let last = key.lastIndex(where: { $0 == "最" || $0 == "更" }),
+              key[last...].count <= 3, key.last != "的",
+              let first = key.firstIndex(where: { $0 == "最" || $0 == "更" }),
+              first < last, key[first..<last].count > 3, key[first..<last].contains("的"),
+              String(key[..<first]).hasAny(["选","挑","找","圈","比较","标出","筛选"]),
+              !String(key[first..<last]).hasAny(["接着","然后","另外","并且","再帮","再选","再找"])
+        else { return false }
+        return true
+    }
+
+    /// An explanatory clause can start with only a pronoun, a location
+    /// or a repeat of a noun just mentioned. It contributes context, not
+    /// another requested step. A fresh verb or a new noun ends this rule.
+    static func describesPriorNoun(_ phrase:String) -> Bool {
+        guard (4...240).contains(phrase.count),
+              let split = phrase.lastIndex(where: { $0 == "," || $0 == "，" }),
+              !phrase.hasAny(["搜","查询","查找","发送","输入","写入","名字","叫做","「","“","?","？","不要","别"]),
+              !LiveRevision.literal(phrase) else { return false }
+        let before = String(phrase[..<split]).normalized
+        let extra = String(phrase[phrase.index(after:split)...]).normalized
+        guard before.count >= 2, !extra.isEmpty, extra.count <= 48,
+              let parts = extra.captures(#"(?:就是)?(?:它|他|她|那里|这里|上面|下面|里面|这边|那边)(?:那边|那里|这里|上面|里面|下面)?(?:不是|应该|好像)?(?:有|是|还有)?(?:[一这那]?[个项条张份种])?([\p{Han}a-z0-9]{0,28})"#)
+        else { return false }
+        let noun = parts[1]
+        if noun.isEmpty { return true }
+        guard !noun.hasAny(actions), !noun.hasAny(["关","别","停","不","再","换","改","要","取","点","去","和","先","给","帮","把","请","然后"]) else { return false }
+        return before.contains(noun)
+    }
+
+    // A complete first step can already be in flight when a second
+    // constituent starts arriving. Avoid replanning against half a target.
+    private static func pendingDestination(_ text:String) -> Bool {
+        guard text.count <= 240, !text.isEmpty,
+              let tail = text.split(whereSeparator: { "，,。;；".contains($0) }).last else { return false }
+        let clause = String(tail)
+        if ["拉到","调到","拖到","移动到","移到","切换到","拖至","拉至","调至","改为","调成","设置成",
+            "设置为","换成","切换成","拖动到","拖拽到","改成"].contains(where:clause.hasSuffix) {
+            // A literal query can end with the name of a command.
+            return !clause.hasAny(["搜索","查找","输入","发送","名字","叫做","名为","「","“"])
+        }
+        guard let object = clause.captures(#"(?:然后|再|你|帮我|我说|请){0,5}(?:把|将)(?:那个|这个|当前的)?([^，,。!?？]{0,50})"#)?[1] else { return false }
+        // Admit an unfamiliar predicate normally. Only known noun endings
+        // and dangling conjunctions are safely identifiable as incomplete.
+        return object.isEmpty || ["也","给","给我","的","先","到","成","那个","这个","第","快速","进度",
+               "按钮","开关","模式","进度条","滑块","窗口","标签页","应用","菜单","输入框","选项","链接",
+               "标记","文件","表格","页面","文档","图片","视频","工具栏","窗口里"].contains(where:object.hasSuffix)
+               && !object.hasAny(["打开","关闭","关掉","删","移动","拖","拉","设为","调整","最小化","放大","缩小",
+                                 "复制","保存","改成","设置","切换","选择","置顶","放在","换成","清空","选中","发送"])
+    }
+
+    // Resolving an omitted object requires a current selection task and a
+    // separate positive verdict. This never applies to a standalone "打开".
+    package static func usesSelection(_ phrase:String) -> Bool {
+        guard !phrase.hasAny(["?","？","如果","比如","不要","不想","能不能","别","刚才","还是"]) else { return false }
+        return afterLead(phrase).captures(#"(?:打开|点开|查看|选中|选它)(?:一下)?(?:吧|呀|啊|嘛)?"#) != nil
+    }
+    package static func suppliesSelection(_ goal:String) -> Bool {
+        let text = RequestContinuity.latest(goal)
+        guard !text.isEmpty, !Boundary.sensitive(text), !LiveRevision.literal(text),
+              !LocalIntent.isAsideOrRefusal(text) else { return false }
+        // A qualification ("the least expensive one") refines a selection;
+        // a different action in the latest clause ends that association.
+        if qualifiesSelection(text) {
+            let clauses = goal.components(separatedBy:LiveRevision.additionSeparator)
+            if let head = clauses.dropLast().reversed().prefix(4).first(where:{ !qualifiesSelection($0) }) {
+                return suppliesSelection(head)
+            }
+        }
+        return ScreenReference.requestsAnnotation(text) ||
+            text.hasAny(["挑选","挑一","选出","找出","选中","选一个","选个","选取","推荐一个","选择"])
+    }
+
+    static func qualifiesSelection(_ phrase:String) -> Bool {
+        let key = afterLead(phrase)
+        guard key.count <= 42, !SpeechLexicon.command.begins(key),
+              !key.hasAny(["吗","呢","?","？","，",",","还是","或者","如果","比如","假如","不要","先别"]),
+              !key.hasSuffix("最"), !key.hasSuffix("更") else { return false }
+        return key.captures(#"(?:那个|这个|要|挑|选)?(?:最+|比较|更)[^。;；]{2,32}"#) != nil
+    }
+
+    // A menu/setting name can temporarily be scored as background while
+    // the speaker is still forming the predicate. It is NOT an instruction.
+    static func possibleSetting(_ text:String) -> Bool {
+        let name = afterLead(text)
+        guard (2...24).contains(name.count), name.allSatisfy({ $0.isLetter || $0.isNumber }),
+              !Boundary.sensitive(name), SpeechAct(text) == .request,
+              !name.hasAny(SpeechLexicon.commands), !name.hasAny(SpeechLexicon.brakes),
+              !name.hasAny(["关","调","设为","改为","如果","比如","他们","已经","我说","不要","不想","不行","别","没"]) else { return false }
+        return true
+    }
+    static func beginsAdjustment(_ text:String) -> Bool {
+        let s = text.normalized.trimmingCharacters(in:SpeechLexicon.edge)
+        return ["开","关","改","设","调","换","切","降","升","选","拉","增","减","放","缩"].contains(where:s.hasPrefix)
     }
 
     static func waitingForSearch(_ words: String) -> Bool {
@@ -83,6 +298,16 @@ public struct SpokenContinuation: Sendable {
             clause.captures(#"(?:请|帮我|给我){0,3}(?:搜索一|搜一)"#) != nil ||
             ["搜","搜索"].contains(ScreenReference.fragment(words) ?? "")
     }
+    /// An imperative ending with a bare classifier is often immediately
+    /// followed by the selection criteria. Skip only speculative work on
+    /// this fragment. A real admission can still mean "pick any one".
+    package static func previewMissingQualifier(_ phrase:String) -> Bool {
+        guard phrase.count <= 110, !phrase.contains(where:\.isNewline),
+              !phrase.hasAny(["随便","任意","随机","随意","随手","任一","哪个都","任选","。","！","!"]),
+              !LiveRevision.literal(phrase) else { return false }
+        let key = afterLead(phrase)
+        return key.captures(#"(?:挑选|挑出|选出|推荐|圈出|标出|选取|挑|选|找出|找)(?:一下)?(?:一|两)?[个条项张款份部种本段]"#) != nil
+    }
     // A pause ends the short utterance, not the unfinished request. Keep
     // its exact spelling, including a destination or qualifier before a verb.
     static func needsObject(_ words: String) -> Bool {
@@ -90,7 +315,7 @@ public struct SpokenContinuation: Sendable {
         guard !key.isEmpty, key.count < 240, !Boundary.sensitive(words),
               !LiveRevision.literal(words), !LocalIntent.isAsideOrRefusal(words),
               ConversationCue.recognize(words) == nil else { return false }
-        if ScreenReference.isIncomplete(words) || waitingForSearch(words) || opensSearchField(words) || scopeOnly(words) { return true }
+        if ScreenReference.isIncomplete(words) || waitingForSearch(words) || incompleteHead(words) || scopeOnly(words) { return true }
         if key.captures(#"(?:然后|请|再|帮我|你|给我|接着|[,，]){0,8}(?:看|看看|看一下|查一下|确认一下|检查一下|帮我找|找|帮我把|把|帮我在|帮我)"#) != nil { return true }
         if ["会不会","是否","有没有","能否","是不是","能不能","可不可以"].contains(where:key.hasSuffix) { return true }
         // A complete first step followed by an unfinished second one
@@ -116,13 +341,18 @@ public struct SpokenContinuation: Sendable {
         return prefix + words
     }
 
-    public mutating func consume(_ raw: String, turn:Int? = nil, now: Double = ProcessInfo.processInfo.systemUptime) -> String? {
+    public mutating func consume(_ raw: String, turn:Int? = nil, now: Double = ProcessInfo.processInfo.systemUptime,
+                                 hasSelection:Bool = false) -> String? {
         // Revisions replace a burst. Always replay from the same boundary.
         if let turn {
             if let start, start.turn == turn { pending = start.pending }
             else { start = (turn,pending) }
         } else { start = nil }
         var words = raw.trimmed
+        if hasSelection && Self.usesSelection(words) {
+            pending = nil
+            return words
+        }
         if let prefix = pending, now <= prefix.until, let joined = Self.joined(prefix.words, words) {
             words = joined
         }

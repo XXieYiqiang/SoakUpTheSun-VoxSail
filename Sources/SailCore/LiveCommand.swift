@@ -17,12 +17,36 @@ package struct LiveCommand {
     ]
 
     static func navigation(_ words: String) -> BrowserNavigation? {
-        guard let command = standalone(words) else { return nil }
-        return tabs[command.normalized]
+        guard (2...128).contains(words.count), !words.contains(where:\.isNewline),
+              !words.hasAny(["？","?","不要","别","如果","假设","例如","比如","能不能","还是","或者"]),
+              !LiveRevision.literal(words), !Boundary.sensitive(words) else { return nil }
+        if let command = standalone(words), let operation = tabs[command.normalized] { return operation }
+        // Both sides have to be exhausted. Never infer a tab from "打开…",
+        // drop the query after it, or treat a site's search field as ⌘L.
+        let phrase = SpokenContinuation.afterLead(words)
+        guard let row = phrase.captures(#"(?:在(?:这个|当前的?|本)(?:页面|网页|浏览器|窗口)(?:里边|里面|里|中|上)?(?:吧|呀)?[,，]?)?(?:请你|请|你|帮我|给我){0,3}([^，,；;。]{3,16}?)(?:吧|呀|啊)?"#)
+        else { return nil }
+        let action = row[1]
+        if let operation = tabs[action] { return operation }
+        if action.captures(#"(?:新建|新开|创建)(?:一个|个)?(?:新的?)?标签页|打开(?:一个|个)?新的?标签页"#) != nil {
+            return .newTab
+        }
+        return nil
     }
 
     private static func standalone(_ words: String) -> String? {
         words.captures(#"(?:请|麻烦|帮我|请帮我|麻烦帮我)?\s*([^，,。！!、；;]+?)(?:吧)?[。！! ]*"#)?[1]
+    }
+
+    /// An ordinary app launch can merely reactivate an existing window.
+    /// Only an explicit, fully scoped request can instead create a window.
+    /// A generic browser means the current one, never a named alternative.
+    private static func windowRequest(_ words:String) -> BrowserSearch.Browser? {
+        guard !LiveRevision.literal(words), !words.hasAny(["别","取消","不要","不用","还是","或者","默认"]),
+              let parts = SpokenContinuation.afterLead(words).captures(
+                #"(?:新开|新建|创建|开一个新|打开一个新|打开新)(?:一个|个)?(?:新的?|的)?([a-z\p{Han}]{2,20}?)(?:的?窗口)?(?:吧|啊|呀)?"#)
+        else { return nil }
+        return BrowserSearch.Browser.exactName(parts[1])
     }
 
     // Only native, fully specified navigation has no payload left to grow.
@@ -38,6 +62,8 @@ package struct LiveCommand {
             case .scroll: return true
             case .key:
                 guard let operation = step.browserNavigation else { return false }
+                // "新开一个浏览器" can still grow into "浏览器标签页".
+                if operation == .newWindow { return state == .separated }
                 return [.address, .find, .previous, .next, .newTab].contains(operation)
             default: return false
             }
@@ -70,16 +96,24 @@ package struct LiveCommand {
                   let instruction = LocalIntent.search(request).instruction else { return nil }
             return Self(instruction:instruction, requiredBrowser:clause.browser == nil || afterOpening ? inherited : nil)
         }
-        guard !afterOpening, let command = standalone(words)
-        else { return nil }
-        if let operation = tabs[command.normalized],
-           let browser = BrowserSearch.Browser.allCases.first(where: { window.browserIsFrontmost($0) }),
+        guard !afterOpening else { return nil }
+        let target = windowRequest(words)
+        if let operation = target == nil ? navigation(words) : .newWindow,
            let key = try? Chord(operation.shortcut) {
+            let browser:BrowserSearch.Browser
+            if let target, target != .system {
+                guard window.browserIsFrontmost(target) else { return nil }
+                browser = target
+            } else {
+                guard let current = BrowserSearch.Browser.allCases.first(where: { window.browserIsFrontmost($0) })
+                else { return nil }
+                browser = current
+            }
             var step = PlanItem(.key(key))
             step.browserNavigation = operation
             return Self(instruction:.direct(step), requiredBrowser:browser)
         }
-        guard command.hasAny(["滚", "滑", "翻", "scroll"]),
+        guard let command = standalone(words), command.hasAny(["滚", "滑", "翻", "scroll"]),
               let steps = try? Commands.parse(command), steps.count == 1,
               case .direct(let step) = steps[0], case .scroll(let lines,nil) = step.action,
               (1...100).contains(abs(lines)), window.desktopLaunchNames == nil else { return nil }

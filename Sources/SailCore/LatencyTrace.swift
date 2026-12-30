@@ -9,9 +9,10 @@ public enum LatencyStage: String, Codable, Sendable, CaseIterable {
     case turnStart, onsetToText, captureQueue, mediaQueue, audioBridge
     case decision, decisionQueue, handoff, earlyHandoff, routing, turnLinked
     case speechJoined, speechRenewed, lateSpeech, forecastReady, forecastJoined, forecastDeclined
-    case speechHold, speechResumed, speechPause
+    case speechHold, speechResumed, speechPause, openingKept, revisionViewChanged, annotationPlaced
+    case revisionRecaptured, revisionTargetKept, textToHandoff, onsetToAction
     case handoffToPlan, handoffToCheck, handoffToAction, userWait, turnEnd
-    case requestQueue, requestBuild, requestStart, firstResponse, firstStep, requestEnd, fallback, retry, backup
+    case requestQueue, requestBuild, socketRotation, requestStart, firstResponse, firstStep, requestEnd, fallback, retry, backup
     case run, planning, observation, preflight, dispatch, settling, replayBlocked
 
     public var belongsToCall: Bool {
@@ -26,13 +27,13 @@ public enum LatencyStage: String, Codable, Sendable, CaseIterable {
 
 public enum LatencyOutcome: String, Codable, Sendable {
     case ok, started, cancelled, failed, timeout, blocked, unchanged, paused, skipped, superseded
-    case network, rejected, invalid, ignored, repeated, uncertain, unrecognized
+    case network, rejected, invalid, ignored, repeated, uncertain, unrecognized, socketLimit
     case notRouted, incompleteSpeech, noSpeechDecision
     case missingApp, missingWindow, covered, outside, unverified
 
     public var needsAttention: Bool {
         switch self {
-        case .failed, .timeout, .blocked, .unchanged, .network, .rejected, .invalid, .repeated,
+        case .failed, .timeout, .blocked, .unchanged, .network, .rejected, .socketLimit, .invalid, .repeated,
              .uncertain, .unrecognized, .notRouted, .incompleteSpeech, .noSpeechDecision,
              .missingApp, .missingWindow, .covered, .outside, .unverified: return true
         default: return false
@@ -105,7 +106,7 @@ public struct LatencySummary: Identifiable, Sendable {
 
     public static func recent(_ samples: [LatencySample]) -> [Self] {
         let stages: [LatencyStage] = [
-            .callLink, .onsetToText, .decision, .handoffToAction, .requestQueue, .firstResponse, .firstStep,
+            .callLink, .onsetToText, .textToHandoff, .decision, .handoffToAction, .onsetToAction, .requestQueue, .firstResponse, .firstStep,
             .preflight, .dispatch, .settling
         ]
         var buckets = [LatencyStage:[Int]]()

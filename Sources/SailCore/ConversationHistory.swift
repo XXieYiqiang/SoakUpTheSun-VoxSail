@@ -40,6 +40,7 @@ public struct ConversationHistory: Sendable {
         let turn: Int?
         let text: String
         let kind: String
+        var revisesTargetOf: UUID?
     }
     public struct Snapshot: Encodable, Sendable, Equatable {
         let tasks: [Entry]
@@ -83,9 +84,15 @@ public struct ConversationHistory: Sendable {
     private var journal = ConversationJournal()
     private var lastInput: TimeInterval?
     private var staged: (turn:Int, text:String, at:TimeInterval)?
+    private var repair: (turn:Int, previous:UUID, at:TimeInterval)?
     private var device: (String, TimeInterval)?
     public var revision: UInt64 { journal.version }
     public init() {}
+
+    mutating func stageRepair(of previous:UUID,for turn:Int,now:TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard turn > 0, turn >= (repair?.turn ?? 0) else { return }
+        repair = (turn,previous,now)
+    }
 
     mutating func stage(_ text:String,for turn:Int, now:TimeInterval = ProcessInfo.processInfo.systemUptime) {
         guard turn > 0, turn >= (staged?.turn ?? 0) else { return }
@@ -144,7 +151,15 @@ public struct ConversationHistory: Sendable {
                 journal.submit(.line(Line(role:.user,task:task,turn:turn,text:fragment.text,kind:"fragment")),at:now)
             }
         }
-        journal.submit(.line(Line(role:.user, task:task, turn:turn, text:clean, kind:"request")),at:now)
+        var request = Line(role:.user, task:task, turn:turn, text:clean, kind:"request")
+        if let link = repair, let turn, turn >= link.turn {
+            if turn > link.turn { repair = nil }
+            else if task != nil, (0..<12).contains(now - link.at), !clean.isEmpty,
+                    !Self.privateContent(words), !LiveRevision.literal(words) {
+                request.revisesTargetOf = link.previous
+            }
+        }
+        journal.submit(.line(request),at:now)
     }
 
     mutating func presented(_ text: String, task: UUID, question: Bool,
@@ -216,7 +231,24 @@ extension TravelStep {
     }
 }
 
+extension Trip {
+    /// This is a linguistic referent only. A following verb still requires
+    /// its own decision and a new observation; never re-use an old point.
+    package var selectionForSpeech: Bool {
+        guard SpokenContinuation.suppliesSelection(goal) else { return false }
+        if phase.active { return true }
+        guard phase == .finished,
+              execution?.states.contains(where: { [.uncertain,.skipped,.queued].contains($0) }) != true,
+              let step = steps.last(where: { $0.delivery != .observation && $0.delivery != .reply })
+        else { return false }
+        return step.delivery == .annotation || step.delivery == .desktop
+    }
+}
+
 extension ConversationHistory.Entry {
+    package var selectingTarget:Bool {
+        liveTask?.2.active == true && SpokenContinuation.suppliesSelection(request)
+    }
     public var liveTask: (UUID,Int,TravelPhase)? {
         guard let state = TravelPhase(rawValue:phase) else { return nil }
         return (task,count,state)

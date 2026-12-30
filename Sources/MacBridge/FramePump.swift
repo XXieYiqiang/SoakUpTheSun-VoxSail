@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import CoreMedia
 import CoreVideo
+import Darwin
 import Foundation
 import SailCore
 import ScreenCaptureKit
@@ -23,9 +24,20 @@ final class VideoMailbox: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
                 as? [[SCStreamFrameInfo: Any]], let value = metadata.first?[.status] as? Int,
             let status = SCFrameStatus(rawValue: value)
         else { return }
-        accept(status, buffer: sampleBuffer.imageBuffer, now: ProcessInfo.processInfo.systemUptime)
+        let now = ProcessInfo.processInfo.systemUptime
+        let captured = Self.presented((metadata.first?[.displayTime] as? NSNumber)?.uint64Value,
+                                      received:mach_absolute_time(), uptime:now)
+        accept(status,buffer:sampleBuffer.imageBuffer,now:now,displayed:captured)
     }
-    func accept(_ status: SCFrameStatus, buffer: CVPixelBuffer?, now: TimeInterval) {
+    // The sample can sit in the callback queue across a click or a change
+    // of page. Convert elapsed host ticks, never compare raw ticks to seconds.
+    // Unknown timestamps cannot prove that pixels postdate an input event.
+    static func presented(_ tick:UInt64?, received:UInt64, uptime:TimeInterval) -> TimeInterval {
+        guard let tick, tick > 0, tick <= received, uptime.isFinite else { return 0 }
+        let lag = CMClockMakeHostTimeFromSystemUnits(received-tick).seconds
+        return lag.isFinite && lag >= 0 && lag < uptime ? uptime-lag : 0
+    }
+    func accept(_ status: SCFrameStatus, buffer: CVPixelBuffer?, now: TimeInterval, displayed:TimeInterval? = nil) {
         lock.lock()
         defer { lock.unlock() }
         guard !dead else { return }
@@ -33,7 +45,7 @@ final class VideoMailbox: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
         case .complete, .started:
             guard let buffer else { return }
             latest = buffer
-            capturedAt = now
+            capturedAt = displayed ?? now
             idle = false
         case .idle:
             guard latest != nil else { return }
@@ -55,6 +67,7 @@ final class VideoMailbox: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
     struct Sample {
         var revision: Int
         var updated: TimeInterval
+        let captured: TimeInterval
         var buffer: CVPixelBuffer
         var idle: Bool
     }
@@ -65,7 +78,7 @@ final class VideoMailbox: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
         // An idle callback refreshes the clock but not the actual pixels.
         if let after, capturedAt < after { return nil }
         guard let latest else { return nil }
-        return Sample(revision: sequence, updated: seenAt, buffer: latest, idle: idle)
+        return Sample(revision: sequence, updated: seenAt, captured: capturedAt, buffer: latest, idle: idle)
     }
 
     /// Copy on request, not on every incoming frame. Never pin ScreenCaptureKit's IOSurface
@@ -133,6 +146,16 @@ struct CapturePacing {
 /// Short-lived, screen-only burst. A click check will never accept an older
 /// unconfirmed idle canvas. Slow or missing delivery falls back to one fresh still.
 @MainActor final class FramePump {
+    // Identify the actual backing frame, not the time at which a slow
+    // encoder returned it. A screenshot fallback has no stream witness.
+    private weak var copiedImage:CGImage?
+    private var copiedAt:TimeInterval?
+
+    func currentCapture(of image:CGImage) -> TimeInterval? {
+        guard copiedImage === image, let copiedAt, copiedAt > 0, let receiver,
+              let current = try? receiver.sample(), current.captured == copiedAt else { return nil }
+        return copiedAt
+    }
     private var stream: SCStream?
     private var receiver: VideoMailbox?
     private var source: SCContentFilter?
@@ -154,6 +177,8 @@ struct CapturePacing {
 
     func clear() {
         token = UUID()
+        copiedImage = nil
+        copiedAt = nil
         stop?.cancel()
         stop = nil
         receiver?.retire()
@@ -241,14 +266,18 @@ struct CapturePacing {
             // previous pixel buffer. Verification needs a new capture.
             let capturedSince = verify ? max(start, after ?? start) : after
             let interval = max(0.028, 1.0 / Double(frequency))
-            let until = start + (first == nil ? 0.52 : (verify ? interval + 0.016 : 0.008))
+            let until = start + Self.waitLimit(interval:interval,cold:first == nil,verify:verify)
             while true {
                 try Task.checkCancellation()
                 guard token == ticket else { throw CancellationError() }
                 let now = ProcessInfo.processInfo.systemUptime
-                if let frame = try receiver.sample(after:capturedSince) {
+                if let frame = try receiver.sample() {
                     let fresh = frame.revision != first?.revision
-                    let acceptable = verify ? fresh && now - frame.updated < 0.120 : now - frame.updated < 0.45
+                    let eligible = capturedSince.map { frame.captured >= $0 } ?? true
+                    // The next callback confirmed idle pixels older than
+                    // this input. Ask for a fresh still immediately.
+                    if !eligible && fresh && frame.idle { break }
+                    let acceptable = eligible && (verify ? fresh && now - frame.captured < 0.120 : now - frame.updated < 0.45)
                     if acceptable {
                         let copy = await Task.detached(priority: .userInitiated) { VideoMailbox.copy(frame.buffer) }
                             .value
@@ -259,6 +288,8 @@ struct CapturePacing {
                                 pacing.copied(in: ProcessInfo.processInfo.systemUptime - now)
                             }
                             consecutive += 1
+                            copiedAt = frame.captured
+                            copiedImage = copy
                             return copy
                         }
                         break
@@ -274,5 +305,14 @@ struct CapturePacing {
         try Task.checkCancellation()
         fallback += 1
         return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+    }
+
+    static func waitLimit(interval:TimeInterval,cold:Bool,verify:Bool) -> TimeInterval {
+        if cold {
+            // Bound cold start by capture cadence. A missing frame still
+            // falls back to a full-resolution shot with the same filter.
+            return min(0.45,max(0.115,interval*2.25))
+        }
+        return verify ? interval + 0.016 : 0.008
     }
 }

@@ -144,6 +144,12 @@ public struct LiveRevision: Sendable {
             return .unchanged
         }
         if Self.isCorrection(extra) || isNewDirective(extra) { return .replaced }
+        if ScreenReference.repeatsDrawingVerb(words,after:spoken) { return .unchanged }
+        if spokenSelectionEcho(extra,after:prior) { return .unchanged }
+        if leftover.first.map({ "，,".contains($0) }) == true,
+           !extra.hasAny(["，",","]), SpokenContinuation.describesPriorNoun(words) {
+            return .unchanged
+        }
         if ["并", "并且", "然", "然后", "接着", "再帮", "再帮我"].contains(extra) { return .unchanged }
         // Only remove a prefix when there is an actual clause boundary.
         // e.g. 搜索苹果 -> 搜索苹果手机 changes the search terms.
@@ -160,6 +166,24 @@ public struct LiveRevision: Sendable {
             return LiveOpening.unfinished(extra) ? .unchanged : .added(extra)
         }
         return .replaced
+    }
+
+    // A sentence may reach the selector before the comparative's nominal
+    // ending, then gain one or more spoken affirmations. A subsequent noun
+    // or verb still changes the goal. Never normalise dictated text here.
+    private static func spokenSelectionEcho(_ extra:String, after prior:String) -> Bool {
+        guard extra.count <= 10, prior.count <= 160,
+              extra.first == "的" || extra.first == "对",
+              !prior.hasAny(["搜","查询","写","输入","发送","叫做","名为","「","“","如果","或者","?","？"]),
+              !Self.literal(prior), !Boundary.sensitive(prior),
+              SpokenContinuation.suppliesSelection(prior),
+              let ending = prior.normalized.captures(#".*(?:最|更|比较)([^，,。;；]{1,12})"#)?[1],
+              !ending.hasAny(["然后","并且","改成","重选","另外","别","不","再"]) else { return false }
+        var tail = extra.normalized
+        if tail.first == "的", !ending.hasSuffix("的") {
+            tail = String(tail.dropFirst()).trimmingCharacters(in:separators)
+        }
+        return tail.isEmpty || tail.allSatisfy { $0 == "对" }
     }
 
     /// An explicit sequence marker can link a *newly admitted* utterance
@@ -189,7 +213,8 @@ public struct LiveRevision: Sendable {
 /// cursors on the Trip so a competing request or a parked task cannot move them.
 struct SpeechCoverage: Sendable {
     private var read = ""
-    private var acted = ""
+    private(set) var acted = ""
+    private(set) var launched:String?
     private var atStep = 0
 
     // Tentative spelling is owned by DuplexConversation. A Trip only
@@ -212,8 +237,9 @@ struct SpeechCoverage: Sendable {
         adoptedStep = steps
     }
 
-    mutating func delivered(_ goal:String, step:Int) {
+    mutating func delivered(_ goal:String, step:Int, launching app:String? = nil) {
         acted = goal
+        launched = step == 1 ? app : nil
         atStep = step
     }
 

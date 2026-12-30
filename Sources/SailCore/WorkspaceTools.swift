@@ -62,7 +62,7 @@ struct WorkspaceTools: OptionSet, Hashable, Sendable {
 }
 
 package enum BrowserNavigation: String, CaseIterable, Sendable {
-    case address, find, newTab = "new_tab", close = "close_tab", next = "next_tab", previous = "previous_tab", back, forward
+    case address, find, newTab = "new_tab", newWindow = "new_window", close = "close_tab", next = "next_tab", previous = "previous_tab", back, forward
 
     package static func supports(_ bundle: String) -> Bool {
         switch bundle.lowercased() {
@@ -76,6 +76,7 @@ package enum BrowserNavigation: String, CaseIterable, Sendable {
         case .address: "command+l"
         case .find: "command+f"
         case .newTab: "command+t"
+        case .newWindow: "command+n"
         case .close: "command+w"
         case .next: "control+tab"
         case .previous: "control+shift+tab"

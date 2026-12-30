@@ -217,23 +217,82 @@ struct FrameSignature: Equatable, Sendable {
     }
 }
 
+/// A preview is useful for a new plan only while it is still the current
+/// image of the same document. This proof expires at the next input.
+struct PlanningSample {
+    let frame:Snapshot
+    let captured:TimeInterval
+
+    func matches(boundary:TimeInterval, started:TimeInterval, now:TimeInterval, display:Monitor,
+                 screens:[Monitor], focus:Focus, bounds:CGRect?, title:Int?, mouse:Spot?) -> Bool {
+        guard captured > boundary, captured <= started, now >= started, now - captured <= 0.125,
+              !focus.isDesktop, !focus.secure, focus.window != 0, !Boundary.restricted(focus.bundle),
+              frame.focus == focus, frame.windowBounds == bounds, bounds != nil,
+              frame.monitor == display, frame.monitors == screens,
+              frame.image != nil, frame.sample != nil, frame.mouse == mouse,
+              frame.browserTitleID == title else { return false }
+        return title != nil || !BrowserNavigation.supports(focus.bundle)
+    }
+}
+
+/// Revalidating a filter does not require stopping an identical stream.
+/// Match the real protected processes as well as the reported exclusions.
+struct ScreenScope:Equatable {
+    struct Process:Hashable {
+        let id:pid_t
+        let bundle:String
+        let launched:Date?
+    }
+    let id:UInt32
+    let frame:CGRect
+    let scale:Float
+    let apps:Set<Process>
+    let covered:Set<pid_t>
+    let constrained:Bool
+
+    func renews(_ prior:Self) -> Bool {
+        self == prior && apps.allSatisfy { $0.launched != nil } && covered == Set(apps.map(\.id))
+    }
+}
+
 @MainActor final class ScreenReader {
+    private let media:Bool
+    private var planningBoundary:TimeInterval = 0
+    func invalidatePlanningFrames() {
+        planningBoundary = max(planningBoundary,ProcessInfo.processInfo.systemUptime)
+    }
+    // A single post-action check does not retire the lower bound: idle
+    // callbacks can keep returning the old image on subsequent reads.
+    var earliestPixels:TimeInterval? {
+        let minimum = max(planningBoundary,speechStarted ?? 0)
+        return minimum > 0 ? minimum : nil
+    }
+    private var epoch:UInt64 = 0
+    init(media:Bool = false) { self.media = media }
     var frameRate = 0
     var adaptiveFrameRate = false
     var strict = false
-    var speechStarted:TimeInterval?
+    private(set) var speechStarted:TimeInterval?
+    func heard(at onset:TimeInterval?, now:TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        // Live timestamps can arrive after a newer input or an earlier
+        // utterance. They can advance a lower bound, never roll it back.
+        let start = onset.flatMap { $0.isFinite && $0 > 0 && $0 <= now ? $0 : nil } ?? now
+        planningBoundary = max(planningBoundary,start)
+        speechStarted = max(speechStarted ?? 0,planningBoundary)
+    }
     private let pump = FramePump()
     func activeBurstRate(for display: UInt32) -> Int? {
         adaptiveFrameRate && frameRate > 0 ? pump.activeBurstRate(for: display) : nil
     }
     private var captureFocus: Focus?
     private var captureTitle: Int?
-    private var filter:
-        (id: UInt32, frame: CGRect, content: SCContentFilter, time: TimeInterval, privateApps: Set<pid_t>)?
+    private var filter:(scope:ScreenScope,content:SCContentFilter,time:TimeInterval)?
     private var cached: (stamp: Date, monitor: Monitor, focus: Focus, signature: FrameSignature, words: [WordBox])?
     private var expiry: Task<Void, Never>?
 
-    func clear() {
+    func clear(physicalChange:Bool = true) {
+        epoch &+= 1
+        if physicalChange { invalidatePlanningFrames() }
         pump.clear()
         captureFocus = nil
         captureTitle = nil
@@ -244,19 +303,41 @@ struct FrameSignature: Equatable, Sendable {
         cached = nil
     }
 
+    private static func exclusions() -> Set<ScreenScope.Process> {
+        Set(NSWorkspace.shared.runningApplications.compactMap { app -> ScreenScope.Process? in
+            guard let id = app.bundleIdentifier, Boundary.restricted(id) else { return nil }
+            return .init(id:app.processIdentifier,bundle:id,launched:app.launchDate)
+        })
+    }
+
+    func offer(_ frame:Snapshot) -> PlanningSample? {
+        guard media, let image = frame.image, let captured = pump.currentCapture(of:image),
+              let filter, filter.scope.id == frame.monitor.id, filter.scope.frame == frame.monitor.bounds,
+              ProcessInfo.processInfo.systemUptime - filter.time < 2.5,
+              filter.scope.apps == Self.exclusions() else { return nil }
+        return PlanningSample(frame:frame,captured:captured)
+    }
+
     private func excludingSelf(_ monitor: Monitor) async throws -> SCContentFilter {
+        let generation = epoch
         let now = ProcessInfo.processInfo.systemUptime
-        let privateApps = Set(
-            NSWorkspace.shared.runningApplications.compactMap { app -> pid_t? in
-                Boundary.restricted(app.bundleIdentifier ?? "") ? app.processIdentifier : nil
-            })
-        if let cache = filter, cache.id == monitor.id, cache.frame == monitor.bounds, now - cache.time < 2.5,
-            cache.privateApps == privateApps
+        let privateApps = Self.exclusions()
+        if let cache = filter, cache.scope.id == monitor.id, cache.scope.frame == monitor.bounds,
+            cache.scope.apps == privateApps
         {
-            return cache.content
+            if now - cache.time < 2.5 { return cache.content }
+        } else {
+            if filter != nil { pump.clear() }
+            filter = nil
         }
-        pump.clear()
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        try Task.checkCancellation()
+        guard generation == epoch else { throw CancellationError() }
+        guard privateApps == Self.exclusions() else {
+            filter = nil
+            pump.clear()
+            throw SailError("受保护应用正在切换，已放弃这次画面。")
+        }
         guard let display = content.displays.first(where: { $0.displayID == monitor.id }) else {
             throw SailError("这块屏幕已断开，请重新选择。")
         }
@@ -264,6 +345,8 @@ struct FrameSignature: Equatable, Sendable {
         let shielded = content.applications.filter { Boundary.restricted($0.bundleIdentifier) }
         let f: SCContentFilter
         if mine.isEmpty {
+            filter = nil
+            pump.clear()
             let secure = Set(shielded.map(\.processID))
             let own = content.windows.filter {
                 guard let process = $0.owningApplication?.processID else { return false }
@@ -272,7 +355,16 @@ struct FrameSignature: Equatable, Sendable {
             f = SCContentFilter(display: display, excludingWindows: own)
         } else {
             f = SCContentFilter(display: display, excludingApplications: mine + shielded, exceptingWindows: [])
-            filter = (monitor.id, monitor.bounds, f, now, privateApps)
+            let process = ProcessInfo.processInfo
+            let scope = ScreenScope(id:monitor.id,frame:monitor.bounds,scale:f.pointPixelScale,apps:privateApps,
+                                    covered:Set(shielded.map(\.processID)),constrained:process.isLowPowerModeEnabled ||
+                                    process.thermalState == .serious || process.thermalState == .critical)
+            if let cache = filter, scope.renews(cache.scope) {
+                filter = (scope,cache.content,now)
+                return cache.content
+            }
+            pump.clear()
+            filter = (scope,f,now)
         }
         return f
     }
@@ -285,12 +377,14 @@ struct FrameSignature: Equatable, Sendable {
     // page reacts. The final input check still compares the intended field.
     static func reconcile(
         _ front: Focus, _ after: Focus, original: CGRect?, current: CGRect?,
-        need: CaptureNeed, adaptive: Bool, sameDisplays: Bool
+        need: CaptureNeed, adaptive: Bool, sameDisplays: Bool,
+        initialTitle:Int? = nil, finalTitle:Int? = nil
     ) -> FrameDecision {
         guard sameDisplays, !front.secure, !after.secure, !Boundary.restricted(after.bundle),
               front.process == after.process, front.launched == after.launched, front.bundle == after.bundle
         else { return .stop }
-        let sameScene = front.sameWindow(as: after) && original == current
+        let changedTab = initialTitle != nil && finalTitle != nil && initialTitle != finalTitle
+        let sameScene = !changedTab && front.sameWindow(as: after) && original == current
         let sameField = front.field == after.field && front.editorArea == after.editorArea
         if sameScene && sameField { return .useLatest }
         guard adaptive else { return .stop }
@@ -301,24 +395,41 @@ struct FrameSignature: Equatable, Sendable {
     }
 
     func read(_ need: CaptureNeed, displayID: UInt32?, adaptive: Bool = false, allowDesktop: Bool = false,
-              requireFresh: Bool = false) async throws -> Snapshot {
+              requireFresh: Bool = false, planning:(@MainActor () -> PlanningSample?)? = nil) async throws -> Snapshot {
         try await capture(need, displayID: displayID, adaptive: adaptive, allowDesktop: allowDesktop && displayID != nil,
-                          requireFresh: requireFresh, retry: nil)
+                          requireFresh: requireFresh, retry: nil, planning:planning)
     }
 
     private func capture(_ need: CaptureNeed, displayID: UInt32?, adaptive: Bool, allowDesktop: Bool,
-                         requireFresh: Bool, retry: Focus?) async throws -> Snapshot {
+                         requireFresh: Bool, retry: Focus?, planning:(@MainActor () -> PlanningSample?)? = nil) async throws -> Snapshot {
         try Task.checkCancellation()
+        let requestedAt = ProcessInfo.processInfo.systemUptime
+        let epoch = self.epoch
+        let checking = strict
+        let selected = allowDesktop ? displayID : nil
+        func verifyLifetime() throws {
+            try Task.checkCancellation()
+            guard epoch == self.epoch else { throw CancellationError() }
+        }
         let monitors = SystemView.monitors()
         let browser: pid_t?
         if adaptive, need != .metadata, let app = SystemView.external,
            BrowserNavigation.supports(app.bundleIdentifier ?? "") {
             browser = app.processIdentifier
         } else { browser = nil }
-        let initialWindows = browser.map { SystemView.windows(browser: $0) }
-        let (front, rect) = SystemView.current(measureEditor: need != .metadata, desktopOn: allowDesktop ? displayID : nil,
-                                               visibleWindows: initialWindows)
-        let initialTitle = initialWindows.flatMap { SystemView.browserTitleID(of: front, in: $0) }
+        let front:Focus, rect:CGRect?, initialTitle:Int?
+        if need == .metadata {
+            (front,rect) = SystemView.current(desktopOn:selected)
+            initialTitle = nil
+        } else {
+            // Consume only the lease present before we yield. A new input
+            // check must not accidentally be satisfied by a previous frame.
+            if !requireFresh { strict = false }
+            let before = try await SystemView.sample(desktopOn:selected,browser:browser)
+            try verifyLifetime()
+            (front, rect) = (before.focus, before.bounds)
+            initialTitle = browser == front.process ? SystemView.browserTitleID(of:front,in:before.windows) : nil
+        }
         if let retry, !front.sameWindow(as: retry) { throw SailError("窗口仍在切换，已放弃旧画面。") }
         let mouse = SystemView.mouse
         let chosen =
@@ -338,13 +449,21 @@ struct FrameSignature: Equatable, Sendable {
         let changedPage = captureFocus != nil && captureTitle != initialTitle
         captureFocus = front
         captureTitle = initialTitle
-        let liveCheck = requireFresh || strict || retry != nil || changedPage
+        let liveCheck = requireFresh || checking || retry != nil || changedPage
         let speechBoundary = speechStarted
-        let earliestFrame = changedPage ? ProcessInfo.processInfo.systemUptime : speechBoundary
-        // A settling probe must not consume the pending pre-input check.
-        if !requireFresh { strict = false }
+        if changedPage { invalidatePlanningFrames() }
+        let earliestFrame = earliestPixels
+        if let planning, adaptive, !media, !liveCheck, !strict, need == .image, displayID == monitor.id,
+           let candidate = planning(),
+           candidate.matches(boundary:earliestFrame ?? 0,started:requestedAt,
+                             now:ProcessInfo.processInfo.systemUptime,display:monitor,screens:monitors,
+                             focus:front,bounds:rect,title:initialTitle,mouse:pointer),
+           monitors == SystemView.monitors() {
+            speechStarted = nil
+            return candidate.frame
+        }
         let f = try await excludingSelf(monitor)
-        try Task.checkCancellation()
+        try verifyLifetime()
         let config = SCStreamConfiguration()
         let scale = min(Double(f.pointPixelScale), 2880 / max(monitor.bounds.width, monitor.bounds.height))
         config.width = Int((monitor.bounds.width * scale).rounded())
@@ -360,16 +479,18 @@ struct FrameSignature: Equatable, Sendable {
             } else {
                 shot = try await SCScreenshotManager.captureImage(contentFilter: f, configuration: config)
             }
+            try verifyLifetime()
             if speechBoundary == speechStarted { speechStarted = nil }
         } catch is CancellationError { throw CancellationError() } catch {
+            try verifyLifetime()
             pump.clear()
             filter = nil
             throw SailError("没有取得屏幕画面。请检查录屏权限和显示器连接。")
         }
-        try Task.checkCancellation()
         guard let sample = await Task.detached(priority: .userInitiated, operation: { Luma(image: shot) }).value else {
             throw SailError("读取屏幕像素失败。")
         }
+        try verifyLifetime()
         var words = [WordBox]()
         if need == .words {
             let signature = await Task.detached(priority: .userInitiated) { FrameSignature(shot) }.value
@@ -380,7 +501,7 @@ struct FrameSignature: Equatable, Sendable {
                 words = cache.words
             } else {
                 words = try await TextVision.readFrame(shot)
-                try Task.checkCancellation()
+                try verifyLifetime()
                 if let signature {
                     cached = (Date(), monitor, front, signature, words)
                     expiry?.cancel()
@@ -392,12 +513,16 @@ struct FrameSignature: Equatable, Sendable {
             }
         }
         try Task.checkCancellation()
-        let windows = SystemView.windows(browser: browser)
-        let (after, newRect) = SystemView.current(measureEditor: true, desktopOn: allowDesktop ? displayID : nil,
-                                                  visibleWindows: windows)
+        let sampled = try await SystemView.sample(desktopOn:selected,browser:browser)
+        try verifyLifetime()
+        let (after,newRect,windows) = sampled
         let sameDisplays = monitors == SystemView.monitors()
-        switch Self.reconcile(front, after, original: rect, current: newRect, need: need,
-                              adaptive: adaptive, sameDisplays: sameDisplays) {
+        let finalTitle = initialTitle != nil && front.sameWindow(as:after) && sameDisplays
+            ? SystemView.browserTitleID(of:after,in:windows) : nil
+        let resultState = Self.reconcile(front, after, original: rect, current: newRect, need: need,
+                                         adaptive: adaptive, sameDisplays: sameDisplays,
+                                         initialTitle:initialTitle,finalTitle:finalTitle)
+        switch resultState {
         case .useLatest: break
         case .recapture where retry == nil:
             return try await capture(need, displayID: monitor.id, adaptive: adaptive, allowDesktop: allowDesktop,
@@ -407,13 +532,14 @@ struct FrameSignature: Equatable, Sendable {
             if !sameDisplays { throw SailError("显示器布局已改变，请重新选择共享屏幕。") }
             if after.secure || Boundary.restricted(after.bundle) { throw SailError("当前窗口受保护，已停止读取。") }
             if !front.sameWindow(as: after) || rect != newRect { throw SailError("前台窗口已切换，已放弃旧画面。") }
+            if initialTitle != finalTitle { throw SailError("浏览器页面仍在切换，已放弃旧画面。") }
             throw SailError("输入框仍在切换，未向新位置输入。")
         }
         var result = Snapshot(
             monitor: monitor, monitors: monitors, focus: after, image: shot, sample: sample, words: words,
             mouse: pointer, windowBounds: rect)
         if adaptive { result.otherWindow = SystemView.sibling(of: after, in: windows, on: monitor)?.id }
-        if let initialTitle, initialTitle == SystemView.browserTitleID(of: after, in: windows) {
+        if let initialTitle, initialTitle == finalTitle {
             result.browserTitleID = initialTitle
         }
         return result

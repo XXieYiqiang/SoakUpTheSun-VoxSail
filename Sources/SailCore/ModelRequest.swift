@@ -168,6 +168,9 @@ enum ModelRequest {
             data["pages"] = selection.pages.map { ["page": $0.id, "app": $0.app] as Map }
             if settings.privateSession, let conversation, !conversation.empty {
                 data["conversation"] = try conversation.forPlanning(goal:trip.goal).object()
+                if conversation.dialogue.contains(where: { $0.task == trip.id && $0.revisesTargetOf != nil }) {
+                    instruction += "\nrevisesTargetOf 表示用户刚改口。单独的新名称通常替换对应任务的目标，结合当时的动词和现在的画面理解。已完成的动作不要重做，这种关联本身不授权操作。"
+                }
                 if !context.duringSpeech, context.canAct, checking == nil,
                    let continuous = conversation.continuousSpeech(for:trip.id,goal:trip.goal) {
                     data["continuousSpeech"] = continuous
@@ -183,7 +186,7 @@ enum ModelRequest {
             if picture, let image = scene.image {
                 let encoding = PictureSampling.encoding(image, context: context, settings: settings,
                     standalone: standaloneFrame, preserveDetail: inspecting || position != nil,
-                    visualModel: visualModel, slowLink: slowVisualLink)
+                    visualModel: visualModel, slowLink: slowVisualLink, locating:position == .locate)
                 let raster = encoding.raster
                 let size = max(8, raster.longSide)
                 if settings.privateSession {
@@ -543,12 +546,16 @@ struct UpdatedWindow: Error {
         return frame.monitor == scene.monitor && frame.focus.sameWindow(as:scene.focus)
             && frame.windowBounds == scene.windowBounds && !frame.significantlyDiffers(from:scene)
     }
+    func unchangedRevisionTarget(_ choice:FirstAction.Choice, from scene:Snapshot) -> Bool {
+        guard case .visual(let plan) = choice, let frame = latestView, frame.taken > scene.taken else { return false }
+        return frame.keepsRevisionTarget(plan, from:scene)
+    }
     /// A private frame can arrive between admission and the final proposal.
     /// A similar-looking tab or another field cannot inherit a draft.
     func forecastStillCurrent(_ scene: Snapshot) -> Bool {
         guard let frame = latestView, frame.taken > scene.taken else { return true }
         return frame.canKeepCue(from: scene) && frame.browserTitleID == scene.browserTitleID &&
-            frame.otherWindow == scene.otherWindow && !frame.significantlyDiffers(from: scene)
+            frame.otherWindow == scene.otherWindow && stillCurrent(scene)
     }
     /// Release the previous plan's slot when an admitted supplement
     /// arrives. This does not affect speech association or executing input.
@@ -606,6 +613,9 @@ struct UpdatedWindow: Error {
     public private(set) var memory = ConversationHistory()
     public func stageSpeechContext(_ text:String,for turn:Int) {
         if isPrivateSession { memory.stage(text,for:turn) }
+    }
+    package func stageSpeechRepair(of task:UUID,for turn:Int) {
+        if isPrivateSession { memory.stageRepair(of:task,for:turn) }
     }
     public func transcriptArrived() {
         if isPrivateSession { memory.inputArrived() }

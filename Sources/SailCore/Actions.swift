@@ -362,6 +362,9 @@ public struct PlanItem: Hashable, Sendable {
     public var target: String?
     package var browserNavigation: BrowserNavigation?
     package var destinationWindow: UInt32?
+    /// Set only by the on-device resolver. A disappeared accessibility
+    /// target must never turn into a coordinate-only tap.
+    package var requiresNativePress = false
     public var replyPin: Pin?
     public var isFinding = false
     var passiveWait = false

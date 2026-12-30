@@ -155,7 +155,7 @@ struct TimingJournal: View {
                     Text((row.stage.belongsToCall ? "通话 " : "请求 ") + id.shortLabel)
                 }
                 if let step = row.step, step > 0 { Text("步骤 \(step)") }
-                if let code = row.status { Text("HTTP \(code)") }
+                if let code = row.status { Text(row.kind == .socket ? "状态 \(code)" : "HTTP \(code)") }
             }.font(.system(size: 11.5)).foregroundStyle(Color.subtle)
         }.font(.system(size: 12.5)).textSelection(.enabled)
     }
@@ -165,7 +165,7 @@ struct TimingJournal: View {
             return row.outcome.needsAttention || [.fallback, .retry, .backup, .callRecovery, .deviceRecovery].contains(row.stage)
         }
         switch row.stage {
-        case .requestQueue, .requestBuild, .requestStart, .firstResponse, .firstStep, .requestEnd,
+        case .requestQueue, .requestBuild, .socketRotation, .requestStart, .firstResponse, .firstStep, .requestEnd,
              .fallback, .retry, .backup: return filter == .model
         case .run, .planning, .observation, .preflight, .dispatch, .settling, .replayBlocked: return filter == .desktop
         default: return filter == .speech
@@ -257,6 +257,13 @@ private extension LatencyStage {
         case .forecastReady: "取用提前规划结果"
         case .forecastJoined: "接续提前规划的等待时间"
         case .forecastDeclined: "未采用提前规划"
+        case .openingKept: "补充语音时保留首步"
+        case .revisionViewChanged: "补充语音后画面变化，重新规划"
+        case .annotationPlaced: "图形已交给标注层"
+        case .textToHandoff: "首段文字到交接"
+        case .onsetToAction: "声音到首动作（估算）"
+        case .revisionRecaptured: "跳过旧图，按新画面规划"
+        case .revisionTargetKept: "目标区域未变，沿用补充规划"
         case .handoffToPlan: "交接到规划"
         case .handoffToCheck: "交接到核对"
         case .handoffToAction: "交接到首动作"
@@ -264,6 +271,7 @@ private extension LatencyStage {
         case .turnEnd: "语音轮次收尾"
         case .requestQueue: "请求排队"
         case .requestBuild: "准备请求"
+        case .socketRotation: "切换规划连接"
         case .requestStart: "请求发出"
         case .firstResponse: "模型首响"
         case .firstStep: "首个可用步骤"
@@ -333,6 +341,7 @@ private extension LatencyOutcome {
         case .superseded: "已更新"
         case .network: "网络异常"
         case .rejected: "请求被拒"
+        case .socketLimit: "规划连接已达上限"
         case .invalid: "数据无效"
         case .ignored: "已忽略"
         case .repeated: "重复"

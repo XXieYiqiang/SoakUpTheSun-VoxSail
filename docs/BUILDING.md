@@ -2,7 +2,7 @@
 
 [返回 README](../README.md) · [兼容构建](#兼容构建) · [固定签名安装](#固定签名安装) · [代码导览](#代码导览)
 
-以下步骤适用于 **VoxSail 0.7.11（57）**。应用最低支持 macOS 14，Swift Package 要求 Swift 6 工具链。运行 `swift --version` 查看编译器版本。首次构建需要 Xcode 或 Command Line Tools。
+以下步骤适用于 **VoxSail 0.7.25（71）**。应用最低支持 macOS 14，Swift Package 要求 Swift 6 工具链。运行 `swift --version` 查看编译器版本。首次构建需要 Xcode 或 Command Line Tools。
 
 ## 兼容构建
 

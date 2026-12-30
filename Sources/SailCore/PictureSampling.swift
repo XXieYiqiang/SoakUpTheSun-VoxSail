@@ -19,7 +19,10 @@ struct PictureRaster: Equatable {
     /// dimensions, including the short edge's integer rounding, inside it.
     /// A panoramic image also has a side limit independent of its area.
     static func session(_ source: CGImage, standalone: Bool) -> Self {
-        let allowance = standalone ? 2_073_600 : 640_000
+        fit(source, allowance:standalone ? 2_073_600 : 640_000)
+    }
+
+    fileprivate static func fit(_ source:CGImage, allowance:Int) -> Self {
         var low = 1, high = min(2560, max(source.width, source.height))
         while low < high {
             let middle = low + (high - low + 1) / 2
@@ -37,6 +40,45 @@ enum PictureSampling {
     struct Encoding {
         let raster: PictureRaster
         let quality: Double
+    }
+
+    /// One denser *replacement* for the small opening image. Never append
+    /// a second reference grid or increase retries, drafts and receipts.
+    private static func readingRaster(_ image:CGImage, base:PictureRaster, context:PlanningContext,
+                                      locating:Bool) -> PictureRaster? {
+        let scene = context.scene
+        let points = scene.monitor.bounds.size
+        guard !context.duringSpeech, !context.retryingPlan, !context.resumingElsewhere,
+              context.trip.steps.isEmpty, context.canAct, context.automaticOperation,
+              context.trip.mode == .automatic, !context.verifyReceiptOnly, context.markReview == nil,
+              !context.trip.inspectionOnly, !context.trip.checkingPosition, context.missedAt == nil,
+              context.markup.isEmpty, context.historyFrames.isEmpty, context.returnView == nil,
+              context.comparison.isEmpty, context.recalled == nil, scene.alternateReading == nil,
+              points.width.isFinite, points.height.isFinite, points.width >= 1, points.height >= 1,
+              Double(base.height)*14 / points.height < 9.5, base.longSide < max(image.width,image.height),
+              let contrast = scene.sample, contrast.width >= 32, contrast.height >= 32 else { return nil }
+        let sx = Double(image.width)/points.width, sy = Double(image.height)/points.height
+        guard abs(sx-sy) <= 0.02*max(sx,sy) else { return nil }
+        let command = RequestContinuity.latest(context.trip.goal)
+        guard (1...600).contains(command.utf8.count), !LiveRevision.literal(command),
+              !Boundary.sensitive(command), !LocalIntent.isAsideOrRefusal(command) else { return nil }
+        // Intent only affects resolution. It is never used to choose a
+        // control or authorize an action. Ordinary search and typing stay small.
+        let toggle = command.hasAny(["模式","开关","选项","按钮","复选框","菜单","工具栏"]) &&
+            command.hasAny(["切换","勾选","启用","禁用","关掉","关闭","打开","点按","点击","开启"])
+        guard locating || toggle || ClickAlignment.exactControl(command) != nil ||
+                SpokenContinuation.suppliesSelection(command) else { return nil }
+        let textRows = scene.words.lazy.filter {
+            !$0.requiresReview && $0.area.valid && $0.area.h * Double(base.height) < 11
+        }.prefix(6)
+        guard textRows.count == 6 || edgePressure(contrast) >= 1 else { return nil }
+
+        // Target three samples per four points (10.5 px for a 14 pt
+        // label). The area cap bounds cost on wide and rotated displays.
+        let area = min(1_166_400, points.width*points.height*0.75*0.75)
+        let raster = PictureRaster.fit(image, allowance:Int(area))
+        guard raster.longSide > base.longSide else { return nil }
+        return raster
     }
 
     // Readability margins for the presets calibrated in this app.
@@ -57,7 +99,7 @@ enum PictureSampling {
 
     static func encoding(_ image: CGImage, context: PlanningContext, settings: ModelSettings,
                          standalone: Bool, preserveDetail: Bool, visualModel: String?,
-                         slowLink: Bool) -> Encoding {
+                         slowLink: Bool, locating:Bool = false) -> Encoding {
         let sharp = context.crop == .full
         let ceiling: PictureRaster
         if settings.privateSession {
@@ -67,6 +109,12 @@ enum PictureSampling {
         }
         let tuning = settings.tuning
         let baseline = Encoding(raster: ceiling, quality: Double(tuning.quality) / 100)
+        if settings.privateSession, !standalone, !slowLink, !preserveDetail || locating,
+           tuning.adaptiveJPEG, !tuning.halves, tuning.quality >= 75, context.crop == nil,
+           let visualModel, glyphFloor(for:visualModel) != nil,
+           let target = readingRaster(image,base:ceiling,context:context,locating:locating) {
+            return Encoding(raster:target,quality:max(0.85,baseline.quality))
+        }
         // A smaller JPEG must never free up space for an extra history frame.
         guard !sharp, !preserveDetail, !context.trip.checkingPosition, context.missedAt == nil,
               context.markup.isEmpty, context.historyFrames.isEmpty, context.returnView == nil,

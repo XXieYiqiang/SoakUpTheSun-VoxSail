@@ -174,7 +174,17 @@ public struct Boundary: Sendable {
             throw SailError("焦点已离开输入框，没有发送文字。")
         }
         if let p = item.action.point {
-            guard !current.changed(near: p, from: proposed) else { throw SailError("目标附近已变化，未点击旧位置。") }
+            // The caller rules out held input. A control shortcut must
+            // still resolve the AX role, label, geometry and enabled state
+            // at delivery. Its driver never falls back to a raw click.
+            if automaticEntry, proposed.browserTitleID != nil, current.browserTitleID != nil,
+               current.browserTitleID != proposed.browserTitleID {
+                throw SailError("浏览器页面已变化，未沿用旧位置。")
+            }
+            guard !current.changed(near: p, from: proposed) ||
+                  (automaticEntry && current.tracksForegroundPoint(item,from:proposed)) else {
+                throw SailError("目标附近已变化，未使用旧位置。")
+            }
             if case .drag(_, let to) = item.action, current.changed(near: to, from: proposed) {
                 throw SailError("拖动终点发生了变化。")
             }
@@ -302,7 +312,7 @@ extension NavigationPolicy {
     /// A changed tab is not a reason to replay the same shortcut.
     static func requestedTabClosures(_ goal: String) -> Int {
         guard !declinedClose(goal) else { return 0 }
-        let opener = #"(?:ok|好[的]?|请你?|麻烦你?|帮我|给我|你|先|再|现在|可以|能不能|在浏览器[里中]?|please|(?:can|could|would)you|就|那|嗯|呃|哦|[,，。.…]){0,8}"#
+        let opener = #"(?:ok|好[的吧]?|了吧|请你?|麻烦你?|帮我|给我|你|先|再|现在|可以|能不能|在浏览器[里中]?|please|(?:can|could|would)you|就|只|那|嗯|呃|哦|[,，。.…]){0,8}"#
         let verb = #"(?:关闭|关掉|关上|关了|关)(?:一下|下)?"#
         let end = "(?:吧|了|啊|呀|吗|一下){0,2}"
         let quantity = #"([两一二三四五六七八九十\d]{1,3})"#
@@ -310,19 +320,44 @@ extension NavigationPolicy {
             opener + "(?:连续|依次)?" + verb + "(?:这)?" + quantity + "(?:个)?(?:标签页?|选项卡|页面|网页)" + end,
             opener + "close(?:these)?" + quantity + "(?:browser)?tabs(?:please)?"
         ]
-        let clauses = QuoteScanner.clauses(goal)
-        for clause in clauses.reversed() {
-            guard !LiveRevision.literal(clause) else { continue }
-            let turns = clause.components(separatedBy: LiveRevision.additionSeparator)
-            for turn in turns.reversed() {
-                if LocalIntent.isAsideOrRefusal(turn) { return 0 }
-                let words = turn.normalized.trimmingCharacters(in: CharacterSet(charactersIn: "，。！？,.!?…"))
+        let positions = [
+            opener + "(?:依次|分别)?" + verb + "(第.+?)" + end + "$",
+            opener + "(?:把|将)?(第.+?)(?:都|全部|一起|一并)?" + verb + end + "$"
+        ]
+        // A short follow-up can refer to the earlier selection. A new
+        // selection replaces it, including a correction down to one tab.
+        let turns = goal.replacingOccurrences(of: "\n补充意见 ", with: LiveRevision.additionSeparator)
+        for turn in turns.components(separatedBy: LiveRevision.additionSeparator).reversed() {
+            if declinedClose(turn) { return 0 }
+            for clause in QuoteScanner.clauses(turn).reversed() {
+                guard !LiveRevision.literal(clause) else { continue }
+                let words = clause.normalized.trimmingCharacters(in: CharacterSet(charactersIn: "，。！？,.!?…"))
                 for pattern in counted {
                     if let match = words.captures(pattern), let count = Commands.count(match[1]) { return count }
                 }
+                guard words.contains("关") else { continue }
+                for pattern in positions {
+                    if let match = words.captures(pattern) { return distinctTabCount(match[1]) ?? 1 }
+                }
+                if words.hasAny(["标签","选项卡","页面","网页","只关","仅关"]) { return 1 }
             }
         }
         return 1
+    }
+
+    // Match the entire selection, not every number in the conversation.
+    // The classifier and noun can be shared across list entries.
+    private static func distinctTabCount(_ selection: String) -> Int? {
+        let parts = selection.components(separatedBy: CharacterSet(charactersIn: "、,，和跟与及"))
+        var indices = Set<Int>()
+        var named = false
+        for part in parts {
+            guard let match = part.captures(#"第?([一二两三四五六七八九十0-9]{1,3})(?:个|张)?(标签页?|选项卡|页面|网页)?"#),
+                  let index = Commands.count(match[1]), index > 0 else { return nil }
+            indices.insert(index)
+            if !match[2].isEmpty { named = true }
+        }
+        return named ? indices.count : nil
     }
 
     private static let consequences = [

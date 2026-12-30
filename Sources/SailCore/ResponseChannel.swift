@@ -4,6 +4,34 @@ import Foundation
 /// credentials. A transport error never replays a possibly accepted request.
 @MainActor final class ResponseChannel {
     enum Problem: Error { case lostContext }
+    /// Keep only a validated status and closed categories. The provider's
+    /// message and request identifiers may contain private user data.
+    struct Rejection: LocalizedError {
+        let status: Int?
+        let requiresRotation: Bool
+        let streamRefused: Bool
+
+        init?(_ event: [String:Any], raw: String) {
+            guard event["type"] as? String == "error",
+                  let detail = event["error"] as? [String:Any],
+                  (try? PlanSyntax.check(Data(raw.utf8))) != nil else { return nil }
+            let code = detail["code"] as? String
+            // Missing context is handled by Receiver, which knows whether
+            // the request had a parent and whether output has already begun.
+            guard code != "previous_response_not_found" else { return nil }
+            status = (event["status"] as? Int).flatMap { (400...599).contains($0) ? $0 : nil }
+            requiresRotation = code == "websocket_stream_limit_reached" || code == "websocket_connection_limit_reached"
+            streamRefused = code == "websocket_stream_limit_reached" && status == 400
+                && detail["type"] as? String == "invalid_request_error" && detail["param"] as? String == "stream_id"
+                && event.keys.allSatisfy { ["type","status","error","stream_id","event_id","request_id"].contains($0) }
+        }
+
+        var errorDescription: String? {
+            if requiresRotation { return "规划连接已达上限。为避免重复操作，本次未重发，下次将使用新连接。" }
+            if let status { return StatusFailure(status).errorDescription }
+            return "规划服务返回错误，本次未重发。"
+        }
+    }
     struct Parent: Equatable, Sendable {
         let id: String
         let tokens: Int

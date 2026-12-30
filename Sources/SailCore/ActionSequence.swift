@@ -61,6 +61,56 @@ extension Snapshot {
         return words.filter { $0.area.contains(point) || area.contains($0.area.center) }
     }
 
+    /// Only a passive reveal or a compulsory, independently verified AX
+    /// press may ignore moving background pixels. Never transfer a point
+    /// across tabs, displays or a change of input owner.
+    func tracksForegroundPoint(_ item:PlanItem, from old:Snapshot) -> Bool {
+        guard !item.needsPermission, item.replyPin == nil, item.browserNavigation == nil,
+              item.destinationWindow == nil, let point = item.action.point, point.valid,
+              canKeepCue(from:old), focus.window != 0, !focus.isDesktop,
+              otherWindow == old.otherWindow, browserTitleID == old.browserTitleID,
+              !BrowserNavigation.supports(focus.bundle) || browserTitleID != nil,
+              let bounds = windowBounds, bounds.contains(monitor.position(point)) else { return false }
+        switch item.action {
+        case .hover:
+            return item.target == nil
+        case .click(_, .single) where item.requiresNativePress:
+            guard let name = item.target, let hit = ClickAlignment.exactHit(name,in:old),
+                  hit.action == item.action, hit.target == name, alternateReading == nil,
+                  let word = old.words.first(where:{ $0.area.center == point && $0.text.trimmed == name }),
+                  words.isEmpty || ClickAlignment.exactHit(name,in:self)?.action == item.action
+            else { return false }
+            return unchangedWordPixels(from:old,in:word.area)
+        default: return false
+        }
+    }
+
+    /// An exact, newly admitted revision can survive a small animation
+    /// elsewhere on the page. Compare the actual target at full resolution.
+    /// This is proposal reuse only; the driver still captures and validates
+    /// the destination before sending a single event.
+    func keepsRevisionTarget(_ plan:Proposal, from old:Snapshot) -> Bool {
+        guard !plan.sequence, plan.instructions.count == 1,
+              case .direct(let item) = plan.instructions[0],
+              item.target == nil, !item.needsPermission, item.replyPin == nil else { return false }
+        if case .hover = item.action { return tracksForegroundPoint(item,from:old) }
+        guard canKeepCue(from:old), focus.window != 0, !focus.isDesktop, !old.focus.isDesktop,
+              browserTitleID == old.browserTitleID, otherWindow == old.otherWindow,
+              let sample, let prior = old.sample, sample.difference(from:prior) < 0.03 else { return false }
+        switch item.action {
+        case .click(let point, .single) where point.valid:
+            let area = Patch(around:point, width:max(0.16, 120 / monitor.bounds.width),
+                             height:max(0.12, 80 / monitor.bounds.height))
+            return area.valid && unchangedWordPixels(from:old,in:area)
+        case .text:
+            guard stableEditor(for:item.action,since:old), case .bounds(let box) = focus.editorArea else { return false }
+            let origin = monitor.normalized(box.origin)
+            let area = Patch(origin.x,origin.y,box.width / monitor.bounds.width,box.height / monitor.bounds.height)
+            return area.valid && unchangedWordPixels(from:old,in:area)
+        default: return false
+        }
+    }
+
     /// Measure distance to the sampled cell in Quartz points. Coarse
     /// captures can add at most half the pointing tolerance on either axis.
     func nearbyControl(_ first: Spot, _ second: Spot, proposed: Snapshot? = nil) -> Bool {
@@ -225,6 +275,11 @@ struct ActionSequence: Sendable {
             guard WordLocator.targetName(name).normalized == item.target?.normalized else {
                 throw SailError("连续操作中没有精确匹配的界面文字。")
             }
+        } else if automaticEntry, case .hover = item.action,
+                  scene.canKeepCue(from:original), scene.canKeepCue(from:latest) {
+            // This check grants movement only. Following clicks and drags
+            // are resolved separately against the frame after the reveal.
+            return adjusted
         } else if let p = item.action.point {
             guard unchangedTarget(p, in:scene) else { throw SailError("原方案的下一个目标已经变化。") }
             if case .drag(_, let end) = item.action, scene.changed(near: end, from: original) {

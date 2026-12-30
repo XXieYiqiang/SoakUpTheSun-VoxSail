@@ -86,6 +86,8 @@ public enum TravelPhase: String, Sendable {
 }
 
 public struct TravelStep: Hashable, Identifiable, Sendable {
+    public enum Delivery: Sendable { case desktop, annotation, reply, observation, partialInput, unverified }
+    public let delivery: Delivery
     public let id = UUID()
     public let label: String
     public let symbol: String
@@ -98,7 +100,8 @@ public struct TravelStep: Hashable, Identifiable, Sendable {
     /// signal quiet later than the speaker's actual last syllable.
     public let beforeQuiet: Bool
     public init(_ label: String, symbol: String, detail: String = "", time: Date = Date(),
-                streamed: Bool = false, beforeQuiet: Bool = false) {
+                streamed: Bool = false, beforeQuiet: Bool = false, delivery: Delivery = .observation) {
+        self.delivery = delivery
         self.label = label
         self.symbol = symbol
         self.detail = detail
@@ -117,7 +120,18 @@ public struct Trip: Identifiable, Sendable {
     /// Adopt an accepted revision as one update. A provisional screen look
     /// can still use a different goal without overwriting the displayed title.
     mutating func adoptGoal(_ words: String) {
-        if words != goal { exploredAlternative = false }
+        if words != goal {
+            if !carriesDrawingReceipt(to:words) {
+                exploredAlternative = false
+                deliveredGraphic = false
+            }
+            // Only an appended, distinct spoken request starts a new
+            // interval. Spelling updates keep existing receipts.
+            if !steps.isEmpty, words.hasPrefix(goal + LiveRevision.additionSeparator),
+               RequestContinuity.latest(words).normalized != RequestContinuity.latest(goal).normalized {
+                requestBoundary = steps.count
+            }
+        }
         goal = words
         title = Self.defaultTitle(for: words)
     }
@@ -130,6 +144,38 @@ public struct Trip: Identifiable, Sendable {
     public let started: Date
     public var ended: Date?
     public var steps = [TravelStep]()
+    private var requestBoundary = 0
+    /// A zoom or screen read alone cannot fulfil a request for input.
+    /// Never retry over an uncertain delivery, even across utterances.
+    var onlyObservedLatestRequest:Bool {
+        guard requestBoundary <= steps.count,
+              !steps.contains(where:{ $0.delivery == .partialInput || $0.delivery == .unverified })
+        else { return false }
+        return steps.dropFirst(requestBoundary).allSatisfy { $0.delivery == .observation }
+    }
+    /// Keep step indices intact for plan receipts. A zoom, a wait or a
+    /// reply is useful context but is not a dispatched desktop operation.
+    public var deliverySummary: String {
+        let inputs = steps.filter { $0.delivery == .desktop }.count
+        let marks = steps.filter { $0.delivery == .annotation }.count
+        var parts = [String]()
+        if inputs > 0 { parts.append("\(inputs) 次操作") }
+        if marks > 0 { parts.append("\(marks) 次标注") }
+        if steps.contains(where: { $0.delivery == .partialInput }) { parts.append("部分输入已发出") }
+        if steps.contains(where: { $0.delivery == .unverified }) { parts.append("操作待核对") }
+        if !parts.isEmpty {
+            if requestBoundary > 0, requestBoundary <= steps.count {
+                let suffix = steps.dropFirst(requestBoundary)
+                if suffix.allSatisfy({ $0.delivery == .observation || $0.delivery == .reply }) {
+                    parts.append(suffix.contains(where:{ $0.delivery == .reply }) ? "后续仅回复" :
+                                    suffix.isEmpty ? "后续未执行" : "后续仅查看")
+                }
+            }
+            return parts.joined(separator:" · ")
+        }
+        if steps.contains(where: { $0.delivery == .reply }) { return "仅文字回复" }
+        return steps.isEmpty ? "未执行" : "仅查看"
+    }
     // Ephemeral diagnostics only. Never add these to model context or usage records.
     public private(set) var planningEvents = [String]()
     mutating func notePlanning(_ event:String) {
@@ -159,6 +205,18 @@ public struct Trip: Identifiable, Sendable {
     var planFirst = false
     // Persists across observations, transport retries and task parking.
     var exploredAlternative = false
+    // Set only after the board accepts a shape, never by a tool call or
+    // a textual prediction. The receipt outlives fading and frame reviews.
+    var deliveredGraphic = false
+    func carriesDrawingReceipt(to updated:String) -> Bool {
+        guard deliveredGraphic, updated.hasPrefix(goal), !goal.isEmpty,
+              !updated.dropFirst(goal.count).contains(where:\.isNewline) else { return false }
+        let earlier = RequestContinuity.latest(goal), latest = RequestContinuity.latest(updated)
+        return ScreenReference.requestsAnnotation(earlier) &&
+            (latest == earlier || LiveRevision.trailingOnly(latest,after:earlier) ||
+             ScreenReference.repeatsDrawingVerb(latest,after:earlier))
+    }
+    var missingGraphic: Bool { !deliveredGraphic && ScreenReference.requestsAnnotation(goal) }
     // A missing judgment can only request an observation after the
     // authorized prefix. It cannot enable input or a new task.
     var inspectionOnly = false

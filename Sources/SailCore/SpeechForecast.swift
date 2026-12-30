@@ -86,6 +86,16 @@ public enum SpeechPreparation: Sendable {
     }
     private var pending: Pending?
     private var delayed: Task<Void, Never>?
+    // Permit a newly grounded spelling to replace a scheduled but unsent
+    // screen read. A worker already using a channel cannot grant a second one.
+    func canRefineScreen(_ words:String, turn:Int) -> Bool {
+        guard let draft = pending, draft.route == .screen, draft.policy.speechTurn == turn,
+              draft.policy.continuousLive, delayed != nil, !draft.key.isEmpty,
+              !LiveRevision.literal(draft.words), !LiveRevision.literal(words),
+              !ConversationCue.hasReplacement(words) else { return false }
+        let key = ForecastGoal.key(words)
+        return key.utf8.count > draft.key.utf8.count && key.utf8.starts(with:draft.key.utf8)
+    }
     private func clearPending() {
         delayed?.cancel()
         delayed = nil
@@ -135,7 +145,18 @@ public enum SpeechPreparation: Sendable {
               TaskReference.parse(words) == nil else { clearPending(); return }
         // This preflight has no scoped mark menu. Its only usable live
         // result is an application launch. Leave visual forecasts independent.
-        let canLaunch = !policy.continuousLive || LiveOpening.namedDestination(words) != nil
+        let destination = policy.continuousLive ? LiveOpening.namedDestination(words) : nil
+        if policy.continuousLive {
+            // Screen and words preflights can arrive in either order. Filter
+            // both before they reserve work, never delay the real admission.
+            guard LiveOperator.canPreview(words),
+                  !SpokenContinuation.previewMissingQualifier(words),
+                  !LiveOpening.partialSpelling(destination,names:policy.liveApplicationNames) else {
+                if let earlier = pending, ForecastGoal.key(words).hasPrefix(earlier.key) { clearPending() }
+                return
+            }
+        }
+        let canLaunch = !policy.continuousLive || destination != nil
         let revision = planner.memory.revision
         let key = ForecastGoal.key(words)
         let now = ContinuousClock.now
@@ -217,7 +238,8 @@ public enum SpeechPreparation: Sendable {
         // browser tool. A preview itself never selects a destination.
         if policy.localIntents, !policy.preferPlanner,
            (!policy.continuousLive && (BrowserClause(words) != nil || BrowserClause.opening(words) != nil)) ||
-           LiveOpening.match(words,names:policy.liveApplicationNames) != nil { return }
+           LiveOpening.match(words,names:policy.liveApplicationNames) != nil ||
+           (policy.continuousLive && LiveOpening.leadingApp(words,names:policy.liveApplicationNames) != nil) { return }
         let relative = ScreenReference.needsScreen(words)
         let screen = (route == .words ? nil : scene).flatMap { frame -> Snapshot? in
             guard frame.monitor.id == policy.displayID, frame.taken.timeIntervalSinceNow > -1.1,
@@ -546,7 +568,9 @@ public enum SpeechPreparation: Sendable {
         // That answer must not end an independently admitted command.
         if candidate.whileSpeaking, result.after == .complete,
            result.instructions.contains(where: { step in
-               if case .direct(let item) = step, case .answer = item.action { return true }
+               if case .direct(let item) = step, case .answer = item.action {
+                   return item.replyPin?.style != .ring || !current.trip.missingGraphic
+               }
                return false
            }) { return nil }
         if needsFullPlan {
@@ -582,6 +606,9 @@ extension ModelPlanner {
     }
     func hasSelectedOpening(for context: PlanningContext) -> Bool {
         forecast.hasOpening(context,planner:self)
+    }
+    package func canRefineScreen(_ words:String,turn:Int) -> Bool {
+        forecast.canRefineScreen(words,turn:turn)
     }
     public func discardPreviews() { forecast.clearPreviews() }
     public func abandonDrafts() { forecast.reset() }

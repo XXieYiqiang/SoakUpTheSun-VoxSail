@@ -7,6 +7,21 @@ public struct VoiceMarkRequest: Equatable, Sendable {
     let operation: Operation
     let name: String?
 
+    /// Only offer a parallel shortcut if an existing drawing could be
+    /// hidden or restored. A visual request still sees every visible mark
+    /// and retains the full edit toolset, including for unexpected wording.
+    static func mayChangeVisibility(_ goal:String) -> Bool {
+        let words = RequestContinuity.latest(goal)
+        guard !LiveRevision.literal(words) else { return false }
+        if VoiceMarkRequest(words) != nil { return true }
+        if let cue = ConversationCue.recognize(words), cue == .dismiss || cue == .recall { return true }
+        let key = words.normalized
+        return key.hasAny(["擦","抹","清掉","清除","去掉","清空","去除","取消","删除","删掉","移除",
+                           "隐藏","消失","收起","拿掉","撤掉","撤销","恢复","还原","找回","重现","重看",
+                           "再显示","再看","重新显示","显示刚","显示原","显示上","重新标","重新画",
+                           "erase","remove","hide","clear","restore","showagain","bringback","redisplay"])
+    }
+
     init(_ operation:Operation, name:String?) {
         self.operation = operation
         self.name = name

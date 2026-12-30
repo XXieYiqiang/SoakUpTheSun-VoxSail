@@ -498,6 +498,8 @@ import Foundation
     static func stillMatches(_ instruction: Instruction, before: Snapshot, now: Snapshot) -> Bool {
         guard case .direct(let step) = instruction else { return true }
         if let target = step.action.point, now.changed(near:target, from:before) { return false }
+        if let pin = step.replyPin, pin.style == .ring,
+           now.changed(near:pin.area.center, from:before) { return false }
         if case .drag(_,let end) = step.action, now.changed(near:end, from:before) { return false }
         return true
     }

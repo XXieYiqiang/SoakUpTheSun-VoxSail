@@ -24,9 +24,26 @@ import SailCore
         "word": "com.microsoft.Word", "excel": "com.microsoft.Excel", "ppt": "com.microsoft.Powerpoint",
         "keynote": "com.apple.iWork.Keynote", "pages": "com.apple.iWork.Pages", "numbers": "com.apple.iWork.Numbers",
     ]
-    public static let liveNames: Set<String> = Set(aliases.compactMap { key, bundle in
+    private static let defaults: Set<String> = Set(aliases.compactMap { key, bundle in
         Boundary.restricted(bundle) ? nil : key
     }).union(["浏览器", "browser"])
+    public private(set) static var liveNames = defaults
+    private static var refreshing = false
+
+    /// Discover names while the service is connecting. The actual path is
+    /// always resolved again at dispatch, including the existing checks on
+    /// bundle identity, restricted applications and duplicate names.
+    static func prepareLiveNames() {
+        guard !refreshing else { return }
+        refreshing = true
+        let own = Bundle.main.bundleIdentifier
+        let scan = Task.detached(priority:.utility) { InstalledApplications.scan(excluding:own) }
+        Task { @MainActor in
+            let names = await scan.value
+            liveNames = defaults.union(names.subtracting(aliases.keys))
+            refreshing = false
+        }
+    }
 
     public static func resolve(_ input: String) throws -> URL {
         guard Boundary.permitsAppName(input) else { throw SailError("请提供已安装的应用名称。") }
@@ -39,13 +56,8 @@ import SailCore
             result = workspace.urlForApplication(withBundleIdentifier: identifier)
         }
         if result == nil {
-            let roots = [
-                "/System/Applications", "/System/Applications/Utilities", "/Applications", "/Applications/Utilities",
-                NSHomeDirectory() + "/Applications",
-            ]
             let candidates: Set<URL> = Set(
-                roots.flatMap { path -> [URL] in
-                    let dir = URL(fileURLWithPath: path, isDirectory: true)
+                InstalledApplications.locations.flatMap { dir -> [URL] in
                     return
                         ((try? FileManager.default.contentsOfDirectory(
                             at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? [])
@@ -75,7 +87,7 @@ import SailCore
         return url
     }
 
-    static func open(_ name: String) async throws {
+    static func open(_ name: String) async throws -> NSRunningApplication {
         let url = try resolve(name)
         try Task.checkCancellation()
         let config = NSWorkspace.OpenConfiguration()
@@ -84,6 +96,7 @@ import SailCore
         let app = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
         try Task.checkCancellation()
         try await waitForFront(app)
+        return app
     }
 
     static func search(_ query: BrowserSearch) async throws {
@@ -116,7 +129,8 @@ import SailCore
     }
 }
 
-@MainActor public final class MacSurface: BrowserChecking, SettlingSurface, PointerPresenting, AdaptiveCaptureSurface {
+@MainActor public final class MacSurface: BrowserChecking, SettlingSurface, PointerPresenting, AdaptiveCaptureSurface, PlanningSurface {
+    package weak var mediaSource: ScreenCall?
     package var suppressPointerMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
     package func pointerAnchor(on screen: Monitor) -> Spot? {
@@ -146,6 +160,7 @@ import SailCore
 
     public let rehearsal = false
     private let reader = ScreenReader()
+    private var lastOpening:(name:String,owner:NSRunningApplication)?
     package func activeBurstRate(for display: UInt32) -> Int? {
         reader.activeBurstRate(for: display)
     }
@@ -161,6 +176,7 @@ import SailCore
         }
     }
     private var beforeValidation: CGPoint?
+    private var idleSample: PointerQuietTime.Witness?
     public var captureFPS = Cadence().fps {
         didSet {
             reader.adaptiveFrameRate = false
@@ -186,12 +202,17 @@ import SailCore
     /// Restore only a visible, ordinary window on the chosen display, and
     /// only while VoxSail still owns the foreground. Don't launch any app.
     public func beginSharing(_ screen: Monitor, returningFocus: Bool) {
+        idleSample = nil
+        reader.invalidatePlanningFrames()
         sharedDisplay = screen
         focusRequest = nil
         if returningFocus { yieldDashboard(on: screen) }
     }
 
     public func endSharing() {
+        idleSample = nil
+        lastOpening = nil
+        reader.invalidatePlanningFrames()
         sharedDisplay = nil
         focusRequest = nil
     }
@@ -214,6 +235,7 @@ import SailCore
     }
 
     public func prepare() async throws {
+        idleSample = nil
         try Task.checkCancellation()
         if let screen = sharedDisplay {
             beforePrepare()
@@ -232,8 +254,8 @@ import SailCore
         }
     }
 
-    public func newSpeechTurn() {
-        reader.speechStarted = ProcessInfo.processInfo.systemUptime
+    public func newSpeechTurn(onset:TimeInterval? = nil) {
+        reader.heard(at:onset)
     }
 
     public func observe(_ need: CaptureNeed, displayID: UInt32?) async throws -> Snapshot {
@@ -242,6 +264,22 @@ import SailCore
 
     package func observeFreshImage(displayID: UInt32?) async throws -> Snapshot {
         try await observe(.image, displayID: displayID, requireFresh: true)
+    }
+
+    package func observePlanningImage(displayID:UInt32) async throws -> Snapshot {
+        guard let sharedDisplay, sharedDisplay.id == displayID, focusRequest == nil,
+              automaticOperation(), !reader.strict, !driver.sustained, hardwareIsIdle,
+              reader.frameRate > 0, let mediaSource else {
+            return try await observe(.image,displayID:displayID)
+        }
+        let result = try await reader.read(.image,displayID:displayID,adaptive:true,allowDesktop:true,
+                                     planning:{ [weak self,weak mediaSource] in
+            guard let self, self.sharedDisplay == sharedDisplay, self.focusRequest == nil,
+                  self.automaticOperation(), !self.driver.sustained, self.hardwareIsIdle else { return nil }
+            return mediaSource?.planningSample(on:sharedDisplay)
+        })
+        noteIdlePosition(result)
+        return result
     }
 
     private func observe(_ need: CaptureNeed, displayID: UInt32?, requireFresh: Bool) async throws -> Snapshot {
@@ -262,8 +300,20 @@ import SailCore
             }
         }
         let desktop = sharedDisplay.map { $0.id == displayID && CGDisplayBounds($0.id) == $0.bounds } == true
-        return try await reader.read(need, displayID: displayID, adaptive: automaticOperation(),
-                                     allowDesktop: desktop, requireFresh: requireFresh)
+        let image = try await reader.read(need, displayID: displayID, adaptive: automaticOperation(),
+                                          allowDesktop: desktop, requireFresh: requireFresh)
+        if need != .metadata { noteIdlePosition(image) }
+        return image
+    }
+
+    private func noteIdlePosition(_ scene: Snapshot) {
+        idleSample = nil
+        guard sharedDisplay == scene.monitor, beforeValidation == nil, !driver.sustained,
+              focusRequest == nil, cadence.pipeline, speed != .gentle,
+              automaticOperation(), !scene.focus.secure, hardwareIsIdle else { return }
+        let location = SystemView.mouse
+        guard scene.monitor.bounds.contains(location) else { return }
+        idleSample = .init(point:location,at:ProcessInfo.processInfo.systemUptime)
     }
 
     public func refine(_ term: String, in scene: Snapshot) async throws -> [WordBox] {
@@ -282,10 +332,29 @@ import SailCore
         return flags.intersection([.maskControl, .maskAlternate, .maskCommand, .maskShift]).isEmpty && buttons == 0
     }
     public func awaitNeutralInput() async throws {
+        try Task.checkCancellation()
         // Global hotkeys fire on key-down. Do not pass those modifiers through to the
         // target. A fresh screenshot still follows this wait, before any actual input.
         beforeValidation = nil
         var still = PointerQuietTime(cadence)
+        let earlier = idleSample
+        idleSample = nil
+        if let earlier, let display = sharedDisplay, focusRequest == nil, !driver.sustained,
+           cadence.pipeline, speed != .gentle, automaticOperation(), readyForInput(),
+           !IsSecureEventInputEnabled(), let anyInput = CGEventType(rawValue: UInt32.max) {
+            // kCGAnyInputEventType is a macro not imported into Swift.
+            // Only the elapsed time is read, never the keys or event payload.
+            let position = SystemView.mouse
+            let age = CGEventSource.secondsSinceLastEventType(.combinedSessionState,eventType:anyInput)
+            let hardware = CGEventSource.secondsSinceLastEventType(.hidSystemState,eventType:anyInput)
+            if display.bounds.contains(position),
+               still.covered(by:earlier,point:position,time:ProcessInfo.processInfo.systemUptime,
+                             hardwareIdle:hardwareIsIdle,eventAge:age,hardwareEventAge:hardware) {
+                reader.strict = true
+                beforeValidation = position
+                return
+            }
+        }
         while true {
             try Task.checkCancellation()
             let position = SystemView.mouse
@@ -303,13 +372,21 @@ import SailCore
     }
     public var inputIsHeld: Bool { driver.sustained }
     public func releaseInputs() {
+        idleSample = nil
+        lastOpening = nil
+        let wasHeld = driver.sustained
         driver.releaseAll()
         beforeValidation = nil
-        reader.clear()
+        // Cancel outstanding reads and discard all local caches even if no
+        // key was pressed. Only a release changes the separate media feed.
+        reader.clear(physicalChange:wasHeld)
     }
 
     public func perform(_ item: PlanItem, verified: Snapshot, progress: @escaping @MainActor (Int) -> Void) async throws
     {
+        idleSample = nil
+        defer { reader.invalidatePlanningFrames() }
+        lastOpening = nil
         try Boundary(reserved: reserved).validate(item.action)
         if case .visit(let site) = item.action {
             try await Applications.browse(site.url, with: .system)
@@ -320,7 +397,9 @@ import SailCore
             return
         }
         if case .launch(let app) = item.action {
-            try await Applications.open(app)
+            let owner = try await Applications.open(app)
+            try Task.checkCancellation()
+            if automaticOperation(), sharedDisplay != nil { lastOpening = (app,owner) }
             return
         }
         guard SystemView.canControl() else { throw SailError("请先在「权限」中允许辅助功能，才能代你操作。") }
@@ -336,7 +415,7 @@ import SailCore
             guard BrowserNavigation.supports(expected.bundle), !expected.isDesktop, expected.window != 0,
                   !driver.sustained, automaticOperation(), sharedDisplay == nil || sharedDisplay == monitor,
                   case .key(let key) = effective, key.description == operation.shortcut
-            else { throw SailError("浏览器已切换，未发送标签页快捷键。") }
+            else { throw SailError("浏览器已切换，未发送窗口或标签页快捷键。") }
         }
         if case .scroll(let amount, nil) = effective {
             let current = SystemView.mouse
@@ -356,18 +435,22 @@ import SailCore
         if let p = effective.point {
             let position = monitor.position(p)
             guard !covered(position) else { throw SailError("提示栏遮住了目标，请移动提示栏后再试。") }
-            let automatic: Bool
-            if case .click = effective { automatic = automaticOperation() } else { automatic = false }
+            let automaticPointer: Bool
+            switch effective {
+            case .click: automaticPointer = automaticOperation()
+            case .hover: automaticPointer = automaticOperation() && !driver.sustained && driver.pressedCount == 0
+            default: automaticPointer = false
+            }
             if desktop {
                 desktopTarget = try SystemView.desktopTarget(at: position, on: monitor)
                 recipient = nil
             } else {
                 do {
-                    recipient = try SystemView.checkOwner(at: position, expected: expected, automaticClick: automatic)
+                    recipient = try SystemView.checkOwner(at: position, expected: expected, automaticPointer: automaticPointer)
                 } catch let blocked as ObstructedTarget {
                     // The Dock and Finder desktop can remain visible beside a
                     // regular app. An unrelated overlapping app is not the Dock.
-                    guard automatic, sharedDisplay == monitor,
+                    guard automaticPointer, case .click = effective, sharedDisplay == monitor,
                           let target = try? SystemView.desktopTarget(at: position, on: monitor),
                           let id = NSRunningApplication(processIdentifier: target.process)?.bundleIdentifier?.lowercased(),
                           id == "com.apple.dock" || (id == "com.apple.finder" && target.layer < 0)
@@ -423,15 +506,20 @@ import SailCore
                   automaticOperation(), sharedDisplay == nil || sharedDisplay == monitor,
                   let label = ControlActivation.candidate(item, verified: verified, recipient: recipient) {
             native = { [self] check in
-                try ControlActivation.perform(label: label, at: monitor.position(spot), in: expected) {
+                let pressed = try ControlActivation.perform(label: label, at: monitor.position(spot), in: expected) {
                     try check()
                     let pointer = SystemView.mouse
                     guard automaticOperation(), hardwareIsIdle, hypot(pointer.x - q.x, pointer.y - q.y) < 2,
                           SystemView.current().0.sameWindow(as: expected)
                     else { throw SailError("操作前窗口或鼠标发生变化，已停止点击。") }
                 }
+                if !pressed && item.requiresNativePress {
+                    throw SailError("原控件已不可用，未发送坐标点击。")
+                }
+                return pressed
             }
         } else { native = nil }
+        if item.requiresNativePress, native == nil { throw SailError("原控件已改变，未发送坐标点击。") }
         var lastCheck = -Double.infinity
         try await driver.apply(
             effective, on: monitor, speed: speed, native: native,
@@ -461,10 +549,10 @@ import SailCore
                 }
                 if let target = effective.point, driver.pressedCount == 0 || driver.retained != nil {
                     let p = monitor.position(target)
-                    guard !covered(p), hardwareIsIdle else { throw SailError("点击位置被遮挡或你正在操作键鼠。") }
+                    guard !covered(p), hardwareIsIdle else { throw SailError("目标位置被遮挡或你正在操作键鼠。") }
                     if let recipient {
                         guard automaticOperation(), SystemView.eventWindow(at: p) == recipient else {
-                            throw SailError("点击前接收窗口已改变，已停止。")
+                            throw SailError("操作前接收窗口已改变，已停止。")
                         }
                     } else {
                         try SystemView.validateCurrentOwner(at: p, expected: expected)
@@ -558,6 +646,28 @@ extension MacSurface: TargetTextReading {
         guard let image = scene.image, !scene.focus.secure, !Boundary.restricted(scene.focus.bundle)
         else { throw SailError("无法在本机核对当前画面。") }
         return try await TextVision.readFrame(image)
+    }
+}
+
+extension MacSurface: NamedControlChecking {
+    package func ownsLaunch(_ name:String, in scene:Snapshot) -> Bool {
+        guard let opening = lastOpening, opening.name == name, !opening.owner.isTerminated,
+              opening.owner.processIdentifier == scene.focus.process,
+              opening.owner.bundleIdentifier == scene.focus.bundle,
+              sharedDisplay == scene.monitor, automaticOperation(), !scene.focus.secure,
+              !Boundary.restricted(scene.focus.bundle) else { return false }
+        return SystemView.foreground?.processIdentifier == scene.focus.process
+    }
+
+    package func supportsPress(_ name:String, at point:Spot, in scene:Snapshot) async -> Bool {
+        guard automaticOperation(), sharedDisplay == scene.monitor, !driver.sustained,
+              !scene.focus.secure, !scene.focus.isDesktop, !Boundary.restricted(scene.focus.bundle),
+              scene.focus.process != SystemView.thisPID, SystemView.canControl(),
+              SystemView.foreground?.processIdentifier == scene.focus.process else { return false }
+        guard await ControlActivation.matches(name,at:scene.monitor.position(point),in:scene.focus)
+        else { return false }
+        return !Task.isCancelled && automaticOperation() && sharedDisplay == scene.monitor && !driver.sustained
+            && SystemView.foreground?.processIdentifier == scene.focus.process
     }
 }
 

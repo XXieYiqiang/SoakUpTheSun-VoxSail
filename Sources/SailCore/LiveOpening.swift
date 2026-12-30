@@ -6,7 +6,7 @@ struct LiveOpening: Sendable {
     let prefix: String
     let name: String
 
-    private static let lead = #"(?:(?:ok|好的?|声帆|请|麻烦|你|能不能|帮忙|帮我|给我|先|现在|直接)[,， ]*){0,12}(?:打开|启动|切换到|切到|open\s+)\s*(?:一下|一个|我的|默认的|默认)?\s*"#
+    private static let lead = #"(?:(?:ok|好的?|声帆|请|麻烦|你|能不能|帮忙|帮我|给我|先|现在的话|现在|直接|嗯|呃|那就|我让你|我说)[,， ]*){0,12}(?:打开|启动|切换到|切到|open\s+)\s*(?:一下|一个|我的|默认的|默认)?\s*"#
     private static let links = #"(?:然后再|接下来|然后|并且|接着|之后|顺便|再|并)"#
     private static let breaks = CharacterSet(charactersIn: " ，,。！!、；;")
     private static let partialVerb = #"(?:搜|搜索|搜一|搜索一|搜索一下|搜一下|查|查找|查一下|点击|点开|输入|打开|选择)"#
@@ -27,9 +27,39 @@ struct LiveOpening: Sendable {
               !Boundary.sensitive(words), !LocalIntent.isAsideOrRefusal(words),
               !words.hasAny(["取消","算了","改成","改为","换成","不对","不要","别","如果","假设","比如","举例"]) else { return nil }
         let first = words.captures(#"(.{2,}?)\s*[,，。；;]?\s*(?:然后|并且|接着|之后|接下来|顺便).*"#)?[1].trimmed ?? words.trimmed
-        guard let app = match(first,names:names) else { return nil }
+        guard let app = match(first,names:names) else {
+            // If both clauses arrived together, preserve the exact first
+            // clause as the launch receipt. Do not infer an app from the
+            // button name or drop any trailing instruction.
+            guard let split = words.firstIndex(where:{ ",，。；;".contains($0) }),
+                  let opening = match(String(words[..<split]),names:names),
+                  words.hasPrefix(opening.prefix), !LiveRevision.literal(words),
+                  !ConversationCue.cutsLiveInput(words), !ConversationCue.hasReplacement(words),
+                  !words.hasAny(["？","?","或者","还是","不是","例如"]),
+                  ClickAlignment.buttonAfterPause(String(words.dropFirst(opening.prefix.count))) != nil else { return nil }
+            return (opening,true)
+        }
         let rest = remainder(in:words,after:app.prefix) ?? ""
         return (app,!unfinished(rest))
+    }
+
+    /// A short replacement can change the object of a completed launch,
+    /// never an input, a search term, a document or a compound instruction.
+    static func replacingApplication(_ raw:String, after prior:Trip, names:Set<String>) -> String? {
+        guard (2...40).contains(raw.count), prior.mode == .automatic, !prior.rehearsal,
+              !prior.inspectionOnly, prior.steps.count == 1, prior.steps.first?.delivery == .desktop,
+              let launched = prior.speechCoverage.launched,
+              prior.speechCoverage.acted == prior.goal,
+              let destination = namedDestination(prior.goal), !destination.more,
+              destination.name.normalized == launched.normalized,
+              let parsed = raw.trimmed.captures(#"([A-Za-z0-9\p{Han} ]{2,40})[。！!]?"#),
+              !LocalIntent.isAsideOrRefusal(raw), !LiveRevision.literal(raw) else { return nil }
+        let name = parsed[1].trimmed, key = name.normalized
+        guard key.count >= 2, key != launched.normalized, names.contains(key),
+              !names.contains(where:{ $0 != key && $0.hasPrefix(key) }),
+              !Boundary.sensitive(name), Boundary.permitsAppName(name),
+              let verified = match("打开"+name,names:names), verified.name.normalized == key else { return nil }
+        return verified.prefix
     }
 
     /// Select only an application. No provisional transcript is used
@@ -58,6 +88,15 @@ struct LiveOpening: Sendable {
               let parts = words.trimmed.captures(lead + #"([A-Za-z0-9\p{Han} ]{1,40}?)(?:[,， ]*("# + links + #".+))?[。！!]*"#),
               Boundary.permitsAppName(parts[1]) else { return nil }
         return (parts[1].trimmed, !parts[2].isEmpty)
+    }
+
+    /// A strict prefix of an installed name is a poor speculative request.
+    /// Never complete the name from this list. An admitted request, even a
+    /// short name, still goes through the regular resolver.
+    static func partialSpelling(_ destination:(name:String, more:Bool)?, names:Set<String>) -> Bool {
+        guard let destination, !destination.more, !names.isEmpty else { return false }
+        let key = destination.name.normalized
+        return !key.isEmpty && !names.contains(key) && names.contains { $0.hasPrefix(key) }
     }
 
     /// The original launch already has a receipt. Only its own browser

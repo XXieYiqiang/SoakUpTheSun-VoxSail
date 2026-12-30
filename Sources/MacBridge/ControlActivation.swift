@@ -29,6 +29,20 @@ enum ControlActivation {
         return enabled == true && supportsPress ? .press : .pointer
     }
 
+    // Some applications expose an accessible name instead of a title.
+    // Use it only for the exact hit and an exact name match. Never switch
+    // targets because a neighbouring control has a plausible description.
+    static func route(label:String, title:String?, description:String?, enabled:Bool?,
+                      supportsPress:Bool, area:EditorArea, point:CGPoint) -> Route {
+        guard enabled != false else { return .reject }
+        guard case .bounds(let box) = area else { return .pointer }
+        guard box.contains(point) else { return .reject }
+        if title?.trimmed.isEmpty != false, description?.trimmed == label.trimmed {
+            return route(label:label,title:description,enabled:enabled,supportsPress:supportsPress)
+        }
+        return route(label:label,title:title,enabled:enabled,supportsPress:supportsPress)
+    }
+
     private static let roles: Set<String> = [
         kAXButtonRole, kAXCheckBoxRole, kAXRadioButtonRole, kAXPopUpButtonRole,
         kAXMenuButtonRole, kAXMenuItemRole, "AXLink"
@@ -40,56 +54,70 @@ enum ControlActivation {
             throw SailError("控件所属应用已改变，未发送点击。")
         }
         AXUIElementSetMessagingTimeout(element, 0.07)
-        let keys = [kAXRoleAttribute, kAXSubroleAttribute, "AXProtectedContent"] as CFArray
-        var response: CFArray?
-        guard AXUIElementCopyMultipleAttributeValues(element, keys, [], &response) == .success,
-              let row = response as? [AnyObject], row.count == 3 else { return nil }
-        guard (row[1] as? String) != kAXSecureTextFieldSubrole, (row[2] as? Bool) != true
-        else { throw SailError("不能操作受保护的控件。") }
-        return row[0] as? String
+        guard let view = AccessibilityProbe.profile(element,measureEditor:false) else { return nil }
+        guard !view.secure else { throw SailError("不能操作受保护的控件。") }
+        return view.role
+    }
+
+    private static func pressable(
+        label: String, at point: CGPoint, in focus: Focus
+    ) throws -> AXUIElement? {
+        let app = AXUIElementCreateApplication(focus.process)
+        AXUIElementSetMessagingTimeout(app, 0.07)
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &hit) == .success,
+              var control = hit, var role = try eligible(control, pid: focus.process) else { return nil }
+        // A label painted inside a button can be the hit-test result. Never
+        // follow an arbitrary ancestor chain looking for a clickable container.
+        if role == kAXStaticTextRole || role == kAXImageRole {
+            guard let parent = AccessibilityProbe.attribute(control, kAXParentAttribute),
+                  CFGetTypeID(parent) == AXUIElementGetTypeID() else { return nil }
+            control = parent as! AXUIElement
+            guard let container = try eligible(control, pid: focus.process) else { return nil }
+            role = container
+        }
+        guard roles.contains(role) else { return nil }
+        var values: CFArray?
+        let keys = [kAXEnabledAttribute,kAXTitleAttribute,kAXDescriptionAttribute,kAXPositionAttribute,kAXSizeAttribute]
+        guard AXUIElementCopyMultipleAttributeValues(control, keys as CFArray, [], &values) == .success,
+              let row = values as? [AnyObject], row.count == keys.count else { return nil }
+        let enabled = row[0] as? Bool
+        let title = row[1] as? String
+        let area = AccessibilityProbe.geometry(row[3],row[4])
+        var actions: CFArray?
+        let canPress = AXUIElementCopyActionNames(control, &actions) == .success &&
+            (actions as? [String])?.contains(kAXPressAction) == true
+        switch route(label:label,title:title,description:row[2] as? String,enabled:enabled,
+                     supportsPress:canPress,area:area,point:point) {
+        case .pointer: return nil
+        case .reject: throw SailError("控件名称或可用状态已改变，未发送点击。")
+        case .press: return control
+        }
+    }
+
+    // AX round trips can block on the other application's UI thread.
+    // Probe off the input actor. Never return an AX object to the caller.
+    static func matches(_ label:String, at point:CGPoint, in focus:Focus) async -> Bool {
+        let job = Task.detached(priority:.userInitiated) {
+            guard !Task.isCancelled else { return false }
+            return (try? pressable(label:label,at:point,in:focus)) != nil
+        }
+        return await withTaskCancellationHandler {
+            await job.value
+        } onCancel: { job.cancel() }
     }
 
     @MainActor static func perform(
         label: String, at point: CGPoint, in focus: Focus, beforeSend: () throws -> Void
     ) throws -> Bool {
-        let app = AXUIElementCreateApplication(focus.process)
-        AXUIElementSetMessagingTimeout(app, 0.07)
-        var hit: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &hit) == .success,
-              var control = hit, var role = try eligible(control, pid: focus.process) else { return false }
-        // A label painted inside a button can be the hit-test result. Never
-        // follow an arbitrary ancestor chain looking for a clickable container.
-        if role == kAXStaticTextRole || role == kAXImageRole {
-            guard let parent = AccessibilityProbe.attribute(control, kAXParentAttribute),
-                  CFGetTypeID(parent) == AXUIElementGetTypeID() else { return false }
-            control = parent as! AXUIElement
-            guard let container = try eligible(control, pid: focus.process) else { return false }
-            role = container
+        guard let control = try pressable(label:label,at:point,in:focus) else { return false }
+        try beforeSend()
+        // An AX timeout can mean that the target already received the
+        // operation. Never synthesize a second click in that case.
+        InputMoment.current?.note(.control)
+        guard AXUIElementPerformAction(control, kAXPressAction as CFString) == .success else {
+            throw SailError("无法确认控件是否响应，已停止重复点击。")
         }
-        guard roles.contains(role),
-              case .bounds(let area) = AccessibilityProbe.frame(of: control), area.contains(point) else {
-            return false
-        }
-        var values: CFArray?
-        let keys = [kAXEnabledAttribute, kAXTitleAttribute] as CFArray
-        guard AXUIElementCopyMultipleAttributeValues(control, keys, [], &values) == .success,
-              let row = values as? [AnyObject], row.count == 2 else { return false }
-        let enabled = row[0] as? Bool
-        let title = row[1] as? String
-        var actions: CFArray?
-        let canPress = AXUIElementCopyActionNames(control, &actions) == .success &&
-            (actions as? [String])?.contains(kAXPressAction) == true
-        switch route(label: label, title: title, enabled: enabled, supportsPress: canPress) {
-        case .pointer: return false
-        case .reject: throw SailError("控件名称或可用状态已改变，未发送点击。")
-        case .press:
-            try beforeSend()
-            // An AX timeout can mean that the target already received the
-            // operation. Never synthesize a second click in that case.
-            guard AXUIElementPerformAction(control, kAXPressAction as CFString) == .success else {
-                throw SailError("无法确认控件是否响应，已停止重复点击。")
-            }
-            return true
-        }
+        return true
     }
 }

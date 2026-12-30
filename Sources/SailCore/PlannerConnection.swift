@@ -1,7 +1,7 @@
 import Foundation
 
-/// One call owns one authenticated connection. Recycle local capacity, never
-/// the on-wire identity of a completed or cancelled operation.
+/// A call may rotate authenticated connections. Recycle local capacity,
+/// never the on-wire identity of a completed or cancelled operation.
 @MainActor protocol PlannerWire: AnyObject {
     func send(_ text: String) async throws
     func next() async throws -> String
@@ -80,6 +80,9 @@ import Foundation
     // share a byte budget of two maximum replies. There are no preallocated
     // lanes, and keeping a parent never consumes a sender's reservation.
     static let capacity = 16
+    // Responses WebSocket mode allows 32 distinct stream IDs over the
+    // lifetime of a connection. Finishing a turn only frees local capacity.
+    private static let distinctStreamLimit = 32
     // Start with room for a primary and a sibling in each of the visual
     // and quick queues. Only a completed, fully occupied window grows it.
     private static let initialWindow = 4
@@ -95,7 +98,7 @@ import Foundation
         let expires:Instant
     }
     struct Turn { let reply:ModelReply; let head:Head? }
-    enum Fault:Error { case exhausted, ambiguous, disconnected, notDispatched }
+    enum Fault:Error { case exhausted, ambiguous, disconnected, notDispatched, streamRejected }
     typealias Factory = @MainActor (URLRequest) -> any PlannerWire
     private typealias Events = AsyncThrowingStream<String, Error>
     private final class Active {
@@ -122,6 +125,7 @@ import Foundation
     private var probeGrace: Duration = .seconds(12)
     private var lanes = [String:Active]()
     private var writes = [String:Int]()
+    private var streamsRemaining = distinctStreamLimit
     private var window = initialWindow
     private var draining = [String:Instant]()
     private var heads = [Head]()
@@ -135,7 +139,7 @@ import Foundation
         writes.keys.reduce(lanes.count) { $0 + (lanes[$1] == nil ? 1 : 0) }
     }
     var ready:Bool {
-        wire != nil && !retiring(at: .now) && probeDeadline == nil
+        wire != nil && streamsRemaining > 0 && !retiring(at: .now) && probeDeadline == nil
             && count < Self.capacity && occupied < window
     }
     init(create: @escaping Factory = { PlannerSocket($0) }) {
@@ -182,6 +186,7 @@ import Foundation
         heads.removeAll()
         draining.removeAll()
         writes.removeAll()
+        streamsRemaining = Self.distinctStreamLimit
         window = Self.initialWindow
         let waiting = lanes
         lanes.removeAll()
@@ -221,7 +226,10 @@ import Foundation
         if let scope, !ResponseChannel.sameScope(scope, checked) {
             throw SailError("规划连接的地址或密钥发生变化。")
         }
-        if wire != nil, lanes.isEmpty, retiring(at: .now) || count >= Self.capacity || occupied >= window {
+        // A busy wire must finish its accepted work. Until it drains,
+        // new requests can use standalone input over HTTP instead.
+        if wire != nil, lanes.isEmpty,
+           streamsRemaining == 0 || retiring(at: .now) || count >= Self.capacity || occupied >= window {
             reset()
         }
         guard wire == nil else { return }
@@ -352,6 +360,8 @@ import Foundation
         guard bytes <= PlannerSocket.messageLimit,
               let event = try? JSONSerialization.jsonObject(with:Data(text.utf8)) as? [String:Any],
               let type = event["type"] as? String else { throw Fault.ambiguous }
+        let rejection = type == "error" ? ResponseChannel.Rejection(event, raw: text) : nil
+        if rejection?.requiresRotation == true { streamsRemaining = 0 }
         let lane: String
         if let key = event["stream_id"] as? String { lane = key }
         else if lanes.isEmpty { return }
@@ -374,6 +384,19 @@ import Foundation
         }
         slot.last = live
         slot.terminal = terminal
+        if let rejection {
+            // Only a rejection of this exact, never-started stream authorizes
+            // one standalone send. A late or unkeyed error cannot replay work.
+            if slot.received == 0, rejection.streamRefused, event["stream_id"] as? String == lane {
+                slot.feed.finish(throwing: Fault.streamRejected)
+            } else if slot.received == 0, let status = rejection.status, !rejection.requiresRotation,
+                      StatusFailure(status).rejectedBeforeGeneration {
+                slot.feed.finish(throwing: StatusFailure(status))
+            } else {
+                slot.feed.finish(throwing: rejection)
+            }
+            return
+        }
         slot.received += bytes
         slot.buffered += bytes
         let failure: SailError
@@ -400,6 +423,7 @@ import Foundation
                update:@escaping @MainActor (PlanProgress)->Void, steps:StepReceiver?=nil,
                prepared: PlannerEncoding.Request? = nil, timing: PlannerTiming? = nil) async throws -> Turn {
         try Task.checkCancellation()
+        let replacingFullWire = streamsRemaining == 0
         try open(request)
         guard let wire, let body = request.httpBody else { throw Fault.disconnected }
         guard admits(body.count) else { throw Fault.exhausted }
@@ -413,6 +437,9 @@ import Foundation
         let (stream, feed) = Events.makeStream(bufferingPolicy:.bufferingOldest(1024))
         let slot = Active(feed: feed)
         if lanes.isEmpty { live = .now }
+        // Reserve synchronously with the lane, before the sending task
+        // can suspend. A cancelled write may still reach the provider.
+        streamsRemaining -= 1
         lanes[lane] = slot
         writes[lane] = text.utf8.count
         schedule()
@@ -430,7 +457,7 @@ import Foundation
             }
             slot.sent = true
             slot.last = .now
-            timing?.start(.socket)
+            timing?.start(.socket, rotated: replacingFullWire)
             do {
                 try await wire.send(text)
                 if self?.identity == run { self?.writes[lane] = nil }
