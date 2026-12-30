@@ -23,6 +23,9 @@ import SailCore
         "飞书": "com.electron.lark", "钉钉会议": "com.alibaba.DingTalkMac", "qq": "com.tencent.qq",
         "word": "com.microsoft.Word", "excel": "com.microsoft.Excel", "ppt": "com.microsoft.Powerpoint",
         "keynote": "com.apple.iWork.Keynote", "pages": "com.apple.iWork.Pages", "numbers": "com.apple.iWork.Numbers",
+        // The current bundle can be displayed as ChatGPT. Resolve the
+        // product name by identity, never by suffix matching another app.
+        "codex": "com.openai.codex",
     ]
     private static let defaults: Set<String> = Set(aliases.compactMap { key, bundle in
         Boundary.restricted(bundle) ? nil : key
@@ -97,10 +100,6 @@ import SailCore
         try Task.checkCancellation()
         try await waitForFront(app)
         return app
-    }
-
-    static func search(_ query: BrowserSearch) async throws {
-        try await browse(query.destination(), with: query.browser)
     }
 
     static func browse(_ url: URL, with preferred: BrowserSearch.Browser) async throws {
@@ -196,6 +195,11 @@ import SailCore
         previous = SystemView.external
         reader.frameRate = captureFPS
         reader.adaptiveFrameRate = cadence.adaptiveCapture
+        reader.liveSource = { [weak self] display in
+            guard let self, sharedDisplay == display, focusRequest == nil, automaticOperation(),
+                  !driver.sustained, hardwareIsIdle else { return nil }
+            return mediaSource?.liveReader(on:display)
+        }
     }
 
     /// Ordering the dashboard out does not necessarily transfer activation.
@@ -389,11 +393,12 @@ import SailCore
         lastOpening = nil
         try Boundary(reserved: reserved).validate(item.action)
         if case .visit(let site) = item.action {
-            try await Applications.browse(site.url, with: .system)
+            guard let page = BrowserDestination(page:site.url) else { throw SailError("无法核对指定的网址。") }
+            try await browse(page,with:.system,in:verified)
             return
         }
         if case .webSearch(let query) = item.action {
-            try await Applications.search(query)
+            try await browse(BrowserDestination(search:query),with:query.browser,in:verified)
             return
         }
         if case .launch(let app) = item.action {
@@ -472,6 +477,22 @@ import SailCore
         let q = SystemView.mouse
         guard hypot(previousPosition.x - q.x, previousPosition.y - q.y) < 2 else {
             throw SailError("画面核对时检测到鼠标移动，本步已取消。")
+        }
+        if item.reuseLinkTab, case .click(let spot,.single) = effective,
+           recipient == expected.window, let bounds = verified.windowBounds,
+           automaticOperation(), !driver.sustained, driver.pressedCount == 0,
+           let target = BrowserTabs.link(at:monitor.position(spot),in:expected) {
+            let point = monitor.position(spot)
+            func stillHere() -> Bool {
+                let mouse = SystemView.mouse
+                return hypot(mouse.x - q.x,mouse.y - q.y) < 2 && !covered(point) &&
+                    tabWindowIsCurrent(verified,bounds:bounds)
+            }
+            if try await BrowserTabs.reuse(target,focus:expected,bounds:bounds,linkAt:point,ready:stillHere) {
+                return
+            }
+            try Task.checkCancellation()
+            guard stillHere() else { throw SailError("链接所在的窗口已切换，未沿用原位置。") }
         }
         // A browser's suggestions can temporarily become the leading
         // Quartz surface while AX still has the original editor. Retain
@@ -610,6 +631,26 @@ import SailCore
                 if count > 0 && count <= typedUnits.count { prefixUnits += typedUnits[count-1] }
                 progress(count)
             })
+        if item.verifySearchTab, case .key(let command) = effective, command.description == BrowserNavigation.newTab.shortcut {
+            // Wait only for this navigation, not a global screen change.
+            // A refused shortcut cannot fall through into typing on the old tab.
+            for delay in [0,22,55,100,175,250] {
+                if delay > 0 { try await Task.sleep(for:.milliseconds(delay)) }
+                try Task.checkCancellation()
+                let rows = SystemView.windows(browser:expected.process)
+                let (front,rect) = SystemView.current(visibleWindows:rows)
+                guard front.sameWindow(as:expected), !front.secure, rect == verified.windowBounds,
+                      hardwareIsIdle, automaticOperation() else { break }
+                if let prior = verified.browserTitleID, let now = SystemView.browserTitleID(of:front,in:rows),
+                   prior != now, front.textFocus != false {
+                    return
+                }
+                if let rect, BrowserTabs.vacant(front,bounds:rect) {
+                    return
+                }
+            }
+            throw SailError("未确认搜索标签页已打开，已保留原页面并停止后续输入。")
+        }
         if let destination = item.destinationWindow, effective == .otherWindow {
             // Never request a second AXRaise to compensate for a late frame.
             for delay in [0, 25, 50, 100, 150] {
@@ -622,6 +663,54 @@ import SailCore
             }
             throw SailError("未确认目标窗口已到前台，已停止后续输入。")
         }
+    }
+}
+
+extension MacSurface: BrowserTabRouting {
+    package func isEmptyBrowserTab(_ scene:Snapshot) -> Bool {
+        guard let bounds = scene.windowBounds, tabWindowIsCurrent(scene,bounds:bounds) else { return false }
+        return BrowserTabs.vacant(scene.focus,bounds:bounds)
+    }
+
+    private func tabWindowIsCurrent(_ scene:Snapshot, bounds:CGRect) -> Bool {
+        let focus = scene.focus
+        guard automaticOperation(), readyForInput(), hardwareIsIdle, !driver.sustained,
+              !IsSecureEventInputEnabled(), !focus.secure,
+              sharedDisplay == nil || sharedDisplay == scene.monitor,
+              let app = SystemView.external, app.processIdentifier == focus.process,
+              app.bundleIdentifier == focus.bundle, app.launchDate == focus.launched,
+              let row = SystemView.frontWindow(process:focus.process,windows:SystemView.windows())
+        else { return false }
+        return row.id == focus.window && row.bounds == bounds
+    }
+
+    package var frontSearchBrowser: BrowserSearch.Browser? {
+        guard let front = SystemView.external, !IsSecureEventInputEnabled(),
+              let browser = BrowserSearch.Browser.identified(by:front.bundleIdentifier ?? ""),
+              let window = SystemView.frontWindow(process:front.processIdentifier,windows:SystemView.windows()),
+              sharedDisplay?.bounds.intersects(window.bounds) != false else { return nil }
+        return browser
+    }
+
+    private func browse(_ destination:BrowserDestination, with browser:BrowserSearch.Browser,
+                        in scene:Snapshot) async throws {
+        let focus = scene.focus
+        if automaticOperation(), readyForInput(), !driver.sustained,
+           sharedDisplay == nil || sharedDisplay == scene.monitor,
+           let bounds = scene.windowBounds, bounds.intersects(scene.monitor.bounds),
+           BrowserNavigation.supports(focus.bundle), (browserIsFrontmost(browser) || destination.isDirectVisit),
+           SystemView.foreground?.processIdentifier == focus.process {
+            func current() -> Bool {
+                tabWindowIsCurrent(scene,bounds:bounds)
+            }
+            if try await BrowserTabs.reuse(destination,focus:focus,bounds:bounds,ready:current) {
+                return
+            }
+            try Task.checkCancellation()
+            guard current() else { throw SailError("浏览器窗口已切换，未打开新页面。") }
+        }
+        // Hand off a destination, never type a query into an occupied tab.
+        try await Applications.browse(destination.url,with:browser)
     }
 }
 

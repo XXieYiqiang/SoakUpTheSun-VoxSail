@@ -65,10 +65,7 @@ package enum BrowserNavigation: String, CaseIterable, Sendable {
     case address, find, newTab = "new_tab", newWindow = "new_window", close = "close_tab", next = "next_tab", previous = "previous_tab", back, forward
 
     package static func supports(_ bundle: String) -> Bool {
-        switch bundle.lowercased() {
-        case "com.apple.safari", "com.google.chrome", "com.microsoft.edgemac", "org.mozilla.firefox": true
-        default: false
-        }
+        BrowserSearch.Browser.identified(by:bundle) != nil
     }
 
     package var shortcut: String {

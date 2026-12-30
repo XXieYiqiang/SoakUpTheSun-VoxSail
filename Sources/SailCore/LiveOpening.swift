@@ -6,7 +6,9 @@ struct LiveOpening: Sendable {
     let prefix: String
     let name: String
 
-    private static let lead = #"(?:(?:ok|好的?|声帆|请|麻烦|你|能不能|帮忙|帮我|给我|先|现在的话|现在|直接|嗯|呃|那就|我让你|我说)[,， ]*){0,12}(?:打开|启动|切换到|切到|open\s+)\s*(?:一下|一个|我的|默认的|默认)?\s*"#
+    // A delta can start with the separator from the preceding breath.
+    // Consume it inside the matched prefix to preserve its exact offsets.
+    private static let lead = #"[,，、。;； ]{0,5}(?:(?:ok|好的?|声帆|请|麻烦|你|能不能|帮忙|帮我|给我|先|现在的话|现在|直接|嗯|呃|那就|我让你|我说|然后|接着|接下来|顺便)[,， ]*){0,12}(?:打开|启动|切换到|切到|open\s+)\s*(?:一下|一个|我的|默认的|默认)?\s*"#
     private static let links = #"(?:然后再|接下来|然后|并且|接着|之后|顺便|再|并)"#
     private static let breaks = CharacterSet(charactersIn: " ，,。！!、；;")
     private static let partialVerb = #"(?:搜|搜索|搜一|搜索一|搜索一下|搜一下|查|查找|查一下|点击|点开|输入|打开|选择)"#
@@ -26,7 +28,8 @@ struct LiveOpening: Sendable {
         guard !names.isEmpty, !words.contains(where:\.isNewline), words.count <= 600,
               !Boundary.sensitive(words), !LocalIntent.isAsideOrRefusal(words),
               !words.hasAny(["取消","算了","改成","改为","换成","不对","不要","别","如果","假设","比如","举例"]) else { return nil }
-        let first = words.captures(#"(.{2,}?)\s*[,，。；;]?\s*(?:然后|并且|接着|之后|接下来|顺便).*"#)?[1].trimmed ?? words.trimmed
+        if let app = match(words,names:names) { return (app,false) }
+        let first = words.trimmed.captures("(" + lead + #".{1,44}?)\s*[,，。；;]?\s*"# + links + ".*")?[1].trimmed ?? words.trimmed
         guard let app = match(first,names:names) else {
             // If both clauses arrived together, preserve the exact first
             // clause as the launch receipt. Do not infer an app from the

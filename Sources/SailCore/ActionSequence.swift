@@ -45,14 +45,19 @@ extension Snapshot {
     // Pixel-only preflight can reuse a word only if its entire box still
     // matches. The wider label search and whole-image checks have their own
     // bounds and must not use this small-box allowance.
-    private func unchangedWordPixels(from proposed: Snapshot, in areas: Patch...) -> Bool {
+    private func unchangedPixels(from proposed: Snapshot, pointerRegion: Bool = false, in areas: Patch...) -> Bool {
         guard let old = proposed.image, let image, old.width == image.width, old.height == image.height else {
             return false
         }
         return areas.allSatisfy { area in
-            guard let before = old.part(area), before.width <= 720, before.height <= 220,
+            // A pointer neighborhood can be tall on portrait or Retina
+            // captures. Keep the same allocation ceiling as a word box
+            // without treating every neighborhood as a horizontal word.
+            guard let before = old.part(area), before.width <= 720,
+                  before.height <= (pointerRegion ? 720 : 220), before.width * before.height <= 720 * 220,
+                  let after = image.part(area), after.width == before.width, after.height == before.height,
                   let bytes = before.rgbaBytes() else { return false }
-            return bytes == image.part(area)?.rgbaBytes()
+            return bytes == after.rgbaBytes()
         }
     }
 
@@ -80,7 +85,7 @@ extension Snapshot {
                   let word = old.words.first(where:{ $0.area.center == point && $0.text.trimmed == name }),
                   words.isEmpty || ClickAlignment.exactHit(name,in:self)?.action == item.action
             else { return false }
-            return unchangedWordPixels(from:old,in:word.area)
+            return unchangedPixels(from:old,in:word.area)
         default: return false
         }
     }
@@ -101,12 +106,31 @@ extension Snapshot {
         case .click(let point, .single) where point.valid:
             let area = Patch(around:point, width:max(0.16, 120 / monitor.bounds.width),
                              height:max(0.12, 80 / monitor.bounds.height))
-            return area.valid && unchangedWordPixels(from:old,in:area)
+            return area.valid && unchangedPixels(from:old,pointerRegion:true,in:area)
         case .text:
             guard stableEditor(for:item.action,since:old), case .bounds(let box) = focus.editorArea else { return false }
             let origin = monitor.normalized(box.origin)
             let area = Patch(origin.x,origin.y,box.width / monitor.bounds.width,box.height / monitor.bounds.height)
-            return area.valid && unchangedWordPixels(from:old,in:area)
+            return area.valid && unchangedPixels(from:old,in:area)
+        default: return false
+        }
+    }
+
+    /// Only a fully decoded, single pointer action has a local target that
+    /// can be proved unchanged while the surrounding view moves. An answer,
+    /// a draft still streaming or a sequence depends on the whole scene.
+    func matchesForecast(from old: Snapshot, completed: Proposal?) -> Bool {
+        guard canKeepCue(from:old), browserTitleID == old.browserTitleID,
+              otherWindow == old.otherWindow else { return false }
+        if !significantlyDiffers(from:old) { return true }
+        guard let completed, completed.after == .observe,
+              case .direct(let item) = completed.instructions.first,
+              !Boundary.sensitive(item.reason), let point = item.action.point, point.valid,
+              let bounds = windowBounds, bounds.contains(monitor.position(point)),
+              !BrowserNavigation.supports(focus.bundle) || browserTitleID != nil else { return false }
+        switch item.action {
+        case .click(_, .single), .hover:
+            return keepsRevisionTarget(completed,from:old) && !changed(near:point,from:old)
         default: return false
         }
     }
@@ -134,7 +158,7 @@ extension Snapshot {
         guard words.isEmpty, alternateReading == nil, let proposed, ReceiptTarget(proposed).matchesView(self),
               let left = proposed.controlWord(at: first), let right = proposed.controlWord(at: second),
               !left.area.rect(in: monitor.bounds).intersects(right.area.rect(in: monitor.bounds)) else { return true }
-        return !unchangedWordPixels(from: proposed, in: left.area, right.area)
+        return !unchangedPixels(from: proposed, in: left.area, right.area)
     }
 
     func controlWord(at point: Spot) -> WordBox? {
@@ -343,7 +367,7 @@ extension Snapshot {
             guard ReceiptTarget(proposed).matchesView(self), let original = proposed.controlWord(at: point) else { return nil }
             result = original.text.normalized
             if words.isEmpty {
-                guard unchangedWordPixels(from: proposed, in: original.area) else { return nil }
+                guard unchangedPixels(from: proposed, in: original.area) else { return nil }
             } else {
                 guard controlWord(at: point)?.text.normalized == result else { return nil }
             }

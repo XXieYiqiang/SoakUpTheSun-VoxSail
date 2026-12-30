@@ -38,6 +38,20 @@ struct DraftFields: Sendable {
         return completeValue(in:focus)
     }
 
+    /// A fresh, exact reading of the one complete field just filled can
+    /// outlive a blinking caret or a suggestion list. Never use a partial
+    /// edit or a different control as evidence for submitting a form.
+    func confirmsReturn(_ item: PlanItem, after input: SailAction?, from proposed: Snapshot,
+                        in current: Snapshot) -> Bool {
+        guard case .key(let key) = item.action, key.description == "return",
+              case .text(let value) = input, current.sameEditor(as: proposed),
+              owner == current.focus, onlyCompleteEntry(in: current.focus) == value,
+              current.alternateReading == nil,
+              current.focus.editorArea.containsDraft(value, on: current.monitor, words: current.words)
+        else { return false }
+        return true
+    }
+
     /// Re-read complete entries before submitting, even without a task switch.
     /// A short insertion in a nonempty editor is not the entire document.
     /// Multiple fields must be checked together, including those without focus.
@@ -122,7 +136,7 @@ struct LiveEntryReceipts: Sendable {
         addressFocus = nil
         freshAddress = nil
         switch action {
-        case .key(let chord) where chord.description == "command+l":
+        case .key(let chord) where chord.focusesBrowserAddress && BrowserNavigation.supports(scene.focus.bundle):
             addressFocus = (scene.monitor.id,scene.focus)
             source = .address
         case .click(let point,.single):

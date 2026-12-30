@@ -171,13 +171,19 @@ public struct Snapshot: @unchecked Sendable {
             && focus.textFocus == old.focus.textFocus
     }
 
-    /// A verified editor can receive text even while the rest of a webpage
-    /// animates. A field change, uncertain focus or moving editor never qualifies.
-    func stableEditor(for action: SailAction, since old: Snapshot) -> Bool {
+    /// Only a measured editor in the same window and on the same page can
+    /// establish a recipient independent of pixels elsewhere on the display.
+    func sameEditor(as old: Snapshot) -> Bool {
         guard canKeepCue(from: old), focus.textFocus == true,
               let field = focus.field, !field.isEmpty, case .bounds(let frame) = focus.editorArea,
+              browserTitleID == old.browserTitleID,
               focus.editorArea == old.focus.editorArea, !frame.isEmpty, monitor.bounds.contains(frame)
         else { return false }
+        return true
+    }
+
+    func stableEditor(for action: SailAction, since old: Snapshot) -> Bool {
+        guard sameEditor(as: old), case .bounds(let frame) = focus.editorArea else { return false }
         switch action {
         case .text: return true
         case .key(let key) where key.description == "command+a" || key.description == "return":

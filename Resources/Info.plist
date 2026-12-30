@@ -19,9 +19,9 @@
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.7.25</string>
+    <string>0.7.29</string>
     <key>CFBundleVersion</key>
-    <string>71</string>
+    <string>75</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSMultipleInstancesProhibited</key>

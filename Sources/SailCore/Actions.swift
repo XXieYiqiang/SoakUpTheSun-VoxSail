@@ -361,6 +361,9 @@ public struct PlanItem: Hashable, Sendable {
     public var needsPermission: Bool
     public var target: String?
     package var browserNavigation: BrowserNavigation?
+    /// Local delivery hints. Neither is accepted from the model's wire format.
+    package var reuseLinkTab = false
+    package var verifySearchTab = false
     package var destinationWindow: UInt32?
     /// Set only by the on-device resolver. A disappeared accessibility
     /// target must never turn into a coordinate-only tap.

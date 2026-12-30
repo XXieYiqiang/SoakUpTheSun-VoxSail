@@ -129,8 +129,14 @@ public struct DuplexConversation: Sendable {
     /// spelling, so later edits cannot reuse it.
     public func earlierClause(_ speech:LiveOperator, mode:DriveMode) -> OpeningDecision? {
         guard judged, mode == .automatic, acceptsUpdates, !hasAdmission, !finalSpelling,
-              lastRevision == 0, localCut == nil, let words = speech.scoredOpening,
-              speech.scoredRevision > 0, latestSpelling.hasPrefix(words),
+              lastRevision == 0, localCut == nil, let raw = speech.scoredOpening,
+              speech.scoredRevision > 0, !raw.hasAny(["?", "？"]) else { return nil }
+        // The stream retains the original offset. This side compares
+        // exactly the same display key that ingest(.heard) stored. A
+        // literal tail can preserve an initial separator on the full turn.
+        let key = Self.key(raw)
+        let words = latestSpelling.utf8.starts(with:key.utf8) ? key : raw.trimmed
+        guard !words.isEmpty, latestSpelling.utf8.starts(with:words.utf8),
               LiveRevision.ownsStep(words, in:latestSpelling) else { return nil }
         return OpeningDecision(name:"",turn:turn,generation:spellingGeneration,spelling:latestSpelling,
                                words:words,identity:identity,judgedRevision:speech.scoredRevision)

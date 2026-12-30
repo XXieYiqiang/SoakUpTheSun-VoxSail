@@ -83,11 +83,20 @@ public struct SpokenContinuation: Sendable {
     private var pending: Fragment?
     private var start: (turn:Int, pending:Fragment?)?
     public init() {}
+    /// A displaced conjunction can separate two commands. It carries no
+    /// target of its own. Never discard an app, location or quoted phrase.
+    static func transitionOnly(_ input:String) -> Bool {
+        guard input.count <= 48 else { return false }
+        let key = input.normalized.trimmingCharacters(in:.punctuationCharacters)
+        return key.captures(#"(?:好|好的|嗯|那|现在|接着|然后|接下来|下一步|下一件事|还有|再|[，,。]){1,9}(?:呢|就是|是)?"#) != nil &&
+            key.hasAny(["然后","接着","接下来","下一步","下一件事","还有"])
+    }
     /// A lead-in changes the displayed transcript, but by itself offers
     /// nothing to plan. An explicit answer to a pending question is different.
     public static func preamble(_ input:String) -> Bool {
         let key = input.normalized.trimmingCharacters(in:.punctuationCharacters)
         guard !key.isEmpty, key.count <= 48 else { return false }
+        if transitionOnly(input) { return true }
         return key.captures(#"(?:ok|好的?|嗯|那个|那|现在|就|请|你|帮我|帮忙|给我|麻烦|能不能|可以帮我|先|然后|再|接着|接下来|还有|并且|顺便|我想|我需要|我想要|请问|[，,。]){1,12}"#) != nil
     }
 
@@ -100,8 +109,11 @@ public struct SpokenContinuation: Sendable {
     /// retain a standalone phrase, never a completed action ending in a location.
     public static func scopeOnly(_ words:String) -> Bool {
         let key = words.normalized.trimmingCharacters(in:.punctuationCharacters)
-        guard key.count <= 72, key.hasAny(["在","从"]),
-              let location = key.captures(#"(?:ok|好|现在|请|然后|接着|接下来|再|就|你|帮我|给我|先|[,，]){0,8}(?:在|从)([^,，。；;！？!?]{1,48}?)(?:里面|里边|里头|当中|中|里|内|上面|上)(?:去|再|先|帮我)?"#)?[1]
+        guard key.count <= 72, key.hasAny(["在","从"]) else { return false }
+        let body = afterLead(key)
+        if body == "在" || body == "从" { return true }
+        if body.captures(#"(?:在|从)[a-z][a-z0-9.]{1,32}"#) != nil { return true }
+        guard let location = body.captures(#"(?:在|从)([^,，。；;！？!?]{1,48}?)(?:里面|里边|里头|当中|中|里|内|上面|上)(?:去|再|先|帮|帮我)?"#)?[1]
         else { return false }
         return !location.hasAny(actions)
     }
@@ -331,11 +343,14 @@ public struct SpokenContinuation: Sendable {
               SpeechAct(words) == .request, !LiveRevision.isCorrection(words), !Boundary.sensitive(words),
               !LiveRevision.literal(words), !words.hasAny(["先别","不要","取消","暂停","停止"])
         else { return nil }
+        // A fresh imperative after a pause starts its own turn. A bare
+        // connective must not make a stale verb its object ("关掉再关").
+        if key == "再" || key == "又" || key == "另外" || key == "还要" { return nil }
         if scopeOnly(prefix),
            key.captures(#"(?:请|你|帮我|再|先|去){0,4}(?:搜|查|找|看|筛选|定位|选中|选择|标出|圈出|指出|对比|比较|检查|显示|列出).*"#) != nil {
             return prefix + words
         }
-        guard key.captures(#"(?:ok|好|那|请|你|先|麻烦|再|现在|给我){0,8}(?:打开|搜索|搜一下|启动|切换|发送|删除|输入|点击|点开|帮我|然后|接着|换个|关闭|看一下|查一下|找到|圈出|对比|比较|选择|查看|确认|同意|继续|返回|不用|别|不对).*"#) == nil
+        guard key.captures(#"(?:ok|好|那|请|你|先|麻烦|再|现在|给我){0,8}(?:打开|搜索|搜一下|启动|切换|发送|删除|输入|点击|点开|帮我|然后|接着|换个|关闭|关掉|再关|看一下|查一下|找到|圈出|对比|比较|选择|查看|确认|同意|继续|返回|不用|别|不对).*"#) == nil
         else { return nil }
         if key.hasPrefix("看"), prefix.normalized.hasSuffix("看") { return nil }
         return prefix + words

@@ -130,7 +130,7 @@ import Foundation
         let prior = launchedBrowser.flatMap {
             searchOwner === model && $0.screen == policy.displayID && $0.until >= uptime() ? $0.app : nil
         }
-        return LiveCommand.resolve(words, in:window, previous:prior, provider:policy.searchProvider,
+        return LiveCommand.opening(words, in:window, previous:prior, provider:policy.searchProvider,
                                    afterOpening:false) != nil
     }
     public func endConversation() {
@@ -312,7 +312,7 @@ import Foundation
     /// Only focus the browser. The normal worker verifies the window and
     /// records this action before the next request can enter any text.
     public func focusLiveSearch(_ words: String, policy limits: NavigationPolicy, planner model: ModelPlanner,
-                                continuing id: UUID?, hasWindow: Bool = true) -> Bool {
+                                continuing id: UUID?, hasWindow: Bool = true, existingBrowserOnly:Bool = false) -> Bool {
         guard limits.continuousLive, limits.runsDirectly, model.isPrivateSession,
               let desk = surface as? BrowserChecking, let chord = try? Chord("cmd+l"),
               (try? limits.boundary.validate(.key(chord))) != nil else { return false }
@@ -335,10 +335,15 @@ import Foundation
         }
         guard SpokenContinuation.opensSearchField(words) else { return false }
         if let id, trip?.id == id, id == openTurn, trip?.searchFocus != nil { return true }
-        guard !phase.active, !spokenContext.hasTargets else { return false }
+        guard !phase.active, checkpoint == nil, returning == nil, !awaitingSpeechRevision else { return false }
+        // A shelved task has no current input target. A fresh, unqualified
+        // search can focus a verified browser without reviving the shelf.
+        // Never use that exemption to launch an app or resume a checkpoint.
+        let hasShelf = spokenContext.hasTargets
+        guard !hasShelf || (trip == nil && phase == .stopped && id == nil) else { return false }
         var config = limits
         if let names = desk.desktopLaunchNames {
-            guard names.contains("浏览器") else { return false }
+            guard !existingBrowserOnly, !hasShelf, names.contains("浏览器") else { return false }
             config.focusBrowser = .system
         } else {
             // A browser can stay frontmost after its last window is closed.
@@ -376,6 +381,7 @@ import Foundation
     }
     public func finishSpeaking() {
         resolveSpeech()
+        speechFlights?.endObservationJoin()
         openTurn = nil
         listeningAfterLaunch?.cancel()
         listeningAfterLaunch = nil
@@ -683,7 +689,9 @@ import Foundation
         // request can still be growing while the browser is opening.
         let browserTools = !policy.continuousLive && policy.localIntents && !policy.preferPlanner && !rehearsal && voiceEntry == nil &&
             policy.mode != .coach && (planner as? ModelPlanner)?.isPrivateSession == true
-        let clause = browserTools || policy.liveCommand != nil ? BrowserClause(words) : nil
+        let protectedSearch = !policy.continuousLive && policy.runsDirectly && policy.localIntents &&
+            !policy.preferPlanner && !rehearsal && voiceEntry == nil && surface is any BrowserTabRouting
+        let clause = browserTools || protectedSearch || policy.liveCommand != nil ? BrowserClause(words) : nil
         let previous: BrowserSearch.Browser?
         if let launchedBrowser, searchOwner === planner, launchedBrowser.screen == policy.displayID,
            launchedBrowser.until >= uptime(), clause != nil, clause?.browser == nil,
@@ -726,6 +734,17 @@ import Foundation
             let parsed = try voiceEntry?.steps ?? (useCommands && site == nil ? Commands.parse(words) : nil)
             if let site {
                 pending = [.doAction(.visit(site))]
+            } else if protectedSearch, let clause, clause.acceptsWebQuery(policy.searchProvider),
+                      let request = clause.request(using:previous ?? (surface as? any BrowserTabRouting)?.frontSearchBrowser,
+                                                   provider:policy.searchProvider),
+                      let item = LocalIntent.search(request).instruction {
+                // Never expand a browser search into a launch followed by
+                // selecting and overwriting the user's current address.
+                try policy.boundary.validate(.webSearch(request))
+                if clause.genericBrowser, let id = trip?.id, (surface as? BrowserChecking)?.browserIsFrontmost(request.browser) == true {
+                    inheritedBrowser = (id,request.browser)
+                }
+                pending = [item]
             } else if let browser = policy.focusBrowser, policy.continuousLive, policy.runsDirectly,
                SpokenContinuation.opensSearchField(words) {
                 self.policy.focusBrowser = nil
@@ -1982,23 +2001,20 @@ extension Navigator {
         // OCR is already running for the planner on this very snapshot.
         // A named button may win the race only after an independent,
         // read-only accessibility check. Neither producer owns the mouse.
-        let namedControl: String? = {
+        let controlFrame: ClickAlignment.PressFrame? = {
             guard live, policy.runsDirectly, policy.localIntents, policy.cadence.pipeline,
                   !policy.preferPlanner, !rehearsal, !hintsOnly, !retrying, !planRecovery.isRecovering,
                   (planner as? ModelPlanner)?.isPrivateSession == true,
-                  overlap == nil, destination == nil, reading != nil, needsIntent,
+                  overlap == nil, destination == nil, let reading, needsIntent,
                   !relativeTarget, !trip.inspectionOnly, !trip.checkingPosition,
                   !source.focus.isDesktop, source.windowBounds != nil, source.alternateReading == nil,
                   !readOnlyReturn, !localReturn, policy.visualOpening == nil,
                   !awaitingPartial, !awaitingScreenAfterInput, interruptedAction == nil, held == nil,
                   typing == nil, draftCompletion == nil, spokenForm == nil, returning == nil,
-                  !surface.inputIsHeld, admittedSpeech(for:trip.id) != nil
+                  !surface.inputIsHeld, let turn = admittedSpeech(for:trip.id),
+                  let check = reader as? any NamedControlChecking
             else { return nil }
-            if trip.steps.isEmpty { return ClickAlignment.exactControl(trip.goal) }
-            guard let continuation = ClickAlignment.followingLaunch(trip),
-                  let check = reader as? any NamedControlChecking,
-                  check.ownsLaunch(continuation.app,in:source) else { return nil }
-            return continuation.button
+            return .init(scene:source, labels:reading, checker:check, turn:turn)
         }()
         let visible: @MainActor (StepStream?) -> @MainActor (PlanProgress) -> Void = { lane in
             { [weak lane] progress in
@@ -2013,17 +2029,8 @@ extension Navigator {
                 }
                 return try await planner.propose(request,preview:visible(lane))
             }
-            if let namedControl, let reading, let check = reader as? any NamedControlChecking {
-                return try await FirstAction.choose(stream:lane,shortcut:{
-                    let boxes = try await reading.value
-                    try Task.checkCancellation()
-                    let observed = source.withLabels(boxes)
-                    guard let item = ClickAlignment.exactHit(namedControl,in:observed),
-                          let name = item.target, let p = item.action.point,
-                          await check.supportsPress(name,at:p,in:observed),
-                          !Task.isCancelled else { return nil }
-                    return .tool(.direct(item))
-                },visual:visual)
+            if let controlFrame {
+                return try await controlFrame.choose(for:trip,turn:controlFrame.turn,stream:lane,visual:visual)
             }
             guard let model = overlap else { return .visual(try await visual()) }
             if let menu, !menu.entries.isEmpty {
@@ -2049,6 +2056,7 @@ extension Navigator {
             },visual:visual)
         }
         let choice: FirstAction.Choice
+        var chosenGoal = trip.goal
         var continuingPrefix = false
         if live, policy.runsDirectly, policy.cadence.pipeline, let model = planner as? ModelPlanner,
            model.isPrivateSession, source.image != nil, !trip.inspectionOnly, !trip.checkingPosition,
@@ -2080,10 +2088,16 @@ extension Navigator {
                 fresh.stepStream = lane
                 // Keep the foreground budget callback. It distinguishes active streams from forecasts.
                 let updated = fresh
-                if let lane {
-                    return .visual(try await lane.start { try await model.predict(updated,preview:visible(lane)) })
+                let visual: @MainActor @Sendable () async throws -> Proposal = {
+                    if let lane {
+                        return try await lane.start { try await model.predict(updated,preview:visible(lane)) }
+                    }
+                    return try await model.predict(updated,preview:visible(nil))
                 }
-                return .visual(try await model.predict(updated,preview:visible(lane)))
+                if let controlFrame {
+                    return try await controlFrame.choose(for:updated.trip,turn:update.turn,stream:lane,visual:visual)
+                }
+                return .visual(try await visual())
             }
             speechFlights = flights
             defer { if speechFlights === flights { speechFlights = nil } }
@@ -2118,12 +2132,14 @@ extension Navigator {
                     context.trip.planFirst = update.planFirst
                 }
             }
+            chosenGoal = winner.request.goal
             choice = winner.choice
         } else {
             choice = try await original(.init(goal:trip.goal,think:trip.planFirst),stream)
         }
         try check(token)
         if addition?.worker == token && !continuingPrefix { throw CancellationError() }
+        var controlPrefix: String?
         switch choice {
             case .overlay(let action, let only):
                 releaseStream()
@@ -2148,6 +2164,11 @@ extension Navigator {
             case .tool(.direct(let button)) where button.requiresNativePress:
                 stream?.cancel()
                 stream = nil
+                var owner = trip
+                owner.goal = chosenGoal
+                guard let press = ClickAlignment.openingPress(owner),
+                      press.button.normalized == button.target?.normalized else { throw CancellationError() }
+                controlPrefix = press.spokenThrough
                 // Follow the regular proposal, preflight and single-delivery
                 // path. The control is verified again immediately before AXPress.
                 response = Proposal([.direct(button)],after:.observe)
@@ -2309,7 +2330,9 @@ extension Navigator {
             if case .direct(let item) = $0 { return !item.action.changesDesktop }
             return false
         }) { stalled += 1 }
-        if policy.continuousLive { self.trip?.speechCoverage.accepted(context.trip.goal,steps:context.trip.steps.count) }
+        if policy.continuousLive {
+            self.trip?.speechCoverage.accepted(controlPrefix ?? context.trip.goal, steps:context.trip.steps.count)
+        }
         self.trip?.planFirst = response.preservePlanning && context.trip.planFirst
         if context.returnView != nil { verifyAfterReturn?.returnView = nil }
         self.trip?.execution = response.privateReply.map { ExecutionReport(reply:$0, count:response.instructions.count) }
@@ -2457,7 +2480,7 @@ extension Navigator {
         }
         let state = status(source)
         guard state != .unavailable,
-              let command = LiveCommand.resolve(source, in:window, previous:previous,
+              let command = LiveCommand.opening(source, in:window, previous:previous,
                                                 provider:policy.searchProvider, afterOpening:!current.steps.isEmpty),
               case .direct(let item) = command.instruction else { return false }
         if !command.canDispatch(state, unresolved: unresolvedSpeech == current.id) {
@@ -2483,8 +2506,8 @@ extension Navigator {
         model.abandonDrafts()
         liveOperation = (current.id,current.goal,source,command)
         pending = [command.instruction]
-        fromModel = false
-        next = .complete
+        fromModel = command.completedSearchClause != nil
+        next = fromModel ? .observe : .complete
         return true
     }
 
@@ -2871,6 +2894,26 @@ extension Navigator {
                 finalMessage = ""
                 continue
             }
+            if policy.runsDirectly, !rehearsal, !hintsOnly, !readOnlyReturn, !localReturn,
+               verifyAfterReturn == nil, typing == nil, spokenForm == nil, draftCompletion == nil,
+               held == nil, !surface.inputIsHeld, liveOperation == nil,
+               let browser = surface as? any BrowserTabRouting {
+                // The reversible focus shortcut was sent before we knew
+                // the query. A later visual plan may start directly with
+                // typing, omitting the address shortcut altogether.
+                if fromModel, case .text = item.action, lastInput == nil,
+                   let prior = inheritedBrowser, prior.task == current.id,
+                   (1...2).contains(current.steps.count), browser.browserIsFrontmost(prior.app) {
+                    var address = PlanItem(.key(try Chord(BrowserNavigation.address.shortcut)))
+                    try address.routeBrowserInput(goal:current.goal, in:scene, on:browser, after:nil, preparing:false)
+                    if address.verifySearchTab {
+                        pending.insert(.direct(address),at:0)
+                        continue
+                    }
+                }
+                try item.routeBrowserInput(goal:current.goal, in:scene, on:browser, after:lastInput,
+                                           preparing:!fromModel && current.searchFocus != nil)
+            }
             try policy.boundary.validate(item.action)
             let action = item.action
             if action.changesDesktop {
@@ -3013,7 +3056,8 @@ extension Navigator {
     /// reading. Re-read only the whole field we filled, never a fragment of
     /// an existing document. Recheck the same recipient before dispatch.
     private func reviewDraftConflict(
-        _ item: PlanItem, proposed: Snapshot, at first: Snapshot, goal: String, token: UUID
+        _ item: PlanItem, proposed: Snapshot, at first: Snapshot, goal: String, token: UUID,
+        reviewSingleEntry: Bool
     ) async throws -> Snapshot {
         let rejected = SailError("表单中有已写入的栏位无法核对，未继续提交。")
         guard typing == nil, draftCompletion == nil, verifyAfterReturn == nil,
@@ -3022,8 +3066,19 @@ extension Navigator {
             !first.focus.editorArea.containsDraft(text, on: first.monitor, words: first.words),
             let reader = surface as? any TextCursorChecking
         else { throw rejected }
+        let bareReturn: Bool
+        if case .key(let key) = item.action { bareReturn = key.description == "return" }
+        else { bareReturn = false }
+        func verifyReadingTarget(_ input: Snapshot, since reference: Snapshot) throws {
+            // This grants only a closer look. Both readings, the text
+            // cursor and the ordinary delivery preflight must still agree.
+            let stable = bareReturn && reviewSingleEntry && previousFields.onlyCompleteEntry(in: source) == text
+                && lastInput == .text(text) && input.focus == source && input.alternateReading == nil
+                && input.stableEditor(for:item.action, since:reference)
+            try policy.boundary.verify(item, proposed:reference, current:input, automaticEntry:stable)
+        }
         func checked(_ input: Snapshot) async throws -> Snapshot {
-            try policy.boundary.verify(item, proposed: proposed, current: input)
+            try verifyReadingTarget(input, since:proposed)
             if case .click(let p, .single) = item.action {
                 guard let label = FinalLabel.requested(goal),
                     let word = FinalLabel.exact(label, in: input),
@@ -3051,7 +3106,7 @@ extension Navigator {
         transition(.verifying, "重新核对原稿和目标")
         try await waitForInput(token)
         let fresh = try await observe(.words, token)
-        try policy.boundary.verify(item, proposed: preview, current: fresh)
+        try verifyReadingTarget(fresh, since:preview)
         return try await checked(fresh)
     }
 
@@ -3178,6 +3233,15 @@ extension Navigator {
         try spokenForm?.validate(
             item, remaining: pending.count, in: updated, on: surface, anchor: deliveryFocus, entries: previousFields,
             stationary: stationary)
+        func directInput() -> Bool {
+            policy.runsDirectly && typing == nil && spokenForm == nil && verifyAfterReturn == nil
+                && !localReturn && !checkPrint && !readOnlyReturn && policy.visualOpening == nil
+                && held == nil && !surface.inputIsHeld && decision == .allow
+        }
+        func canReviewEntry(_ frame: Snapshot) -> Bool {
+            directInput() && recheckForm && draftCompletion == nil && !item.needsPermission
+                && interruptedAction == nil && deliveryScreen == frame.monitor.id && deliveryFocus == frame.focus
+        }
         if recheckForm {
             do {
                 try previousFields.verifyAll(in: updated)
@@ -3207,12 +3271,13 @@ extension Navigator {
                     basis = nil
                     pointer = nil
                     next = .observe
-                    feedback = "已按 ⌘L 并输入文字，但无法核对地址栏，未按回车。重新查看当前画面和完整要求。不要重复输入或盲按回车。若已有明确匹配的搜索建议可选取，否则重新定位。"
+                    feedback = "已在浏览器输入文字，但无法核对地址栏，未按回车。重新查看当前画面和完整要求。不要重复输入或盲按回车。若已有明确匹配的搜索建议可选取，否则重新定位。"
                     retries += 1
                     timing?.end(.blocked)
                     return false
                 }
-                updated = try await reviewDraftConflict(item, proposed: scene, at: updated, goal: goal, token: token)
+                updated = try await reviewDraftConflict(item, proposed:scene, at:updated, goal:goal, token:token,
+                                                        reviewSingleEntry:canReviewEntry(updated))
                 try check(token)
             }
         }
@@ -3238,10 +3303,12 @@ extension Navigator {
             }
         }
         do {
-            let entry = policy.runsDirectly && !recheckForm && typing == nil && spokenForm == nil
-                && verifyAfterReturn == nil && !localReturn && !checkPrint && !readOnlyReturn
-                && policy.visualOpening == nil && held == nil && !surface.inputIsHeld && decision == .allow
-            try policy.boundary.verify(item, proposed: scene, current: updated, automaticEntry: entry)
+            // verifyAll has already checked every field on the new frame.
+            // Let only a complete single editor, filled by the immediately
+            // preceding input, speak for itself when the background moves.
+            try policy.boundary.verify(item, proposed: scene, current: updated,
+                                       automaticEntry: directInput() && !recheckForm,
+                                       reviewedEntry: canReviewEntry(updated) ? (previousFields, lastInput) : nil)
         } catch let stale as SailError {
             // A new plan on another tab cannot inherit permission to close this one.
             guard !item.closesBrowserTab(in: scene.focus.bundle) else { throw stale }
@@ -3359,6 +3426,7 @@ extension Navigator {
         // if a handoff happens in the middle of the keyboard sequence.
         let resumingWindow = verifyAfterReturn != nil
         verifyAfterReturn = nil
+        var searchClause: String?
         if let operation = liveOperation, operation.task == trip?.id {
             liveOperation = nil
             if addition != nil {
@@ -3373,6 +3441,10 @@ extension Navigator {
             else {
                 awaitingPartial = false
                 throw SailError("语音或目标窗口已变化，未执行旧操作。")
+            }
+            if let clause = operation.command.completedSearchClause,
+               let prior = operation.goal.range(of:operation.source,options:[.literal,.anchored,.backwards]) {
+                searchClause = String(operation.goal[..<prior.lowerBound]) + clause
             }
         }
         if !fromModel, let browser = trip?.searchFocus, case .key(let chord) = action,
@@ -3533,6 +3605,12 @@ extension Navigator {
             let seen: String
             if case .launch = action, current.steps.isEmpty, let opening = current.liveOpening,
                current.goal.hasPrefix(opening.prefix) { seen = opening.prefix }
+            else if case .webSearch = action, let searchClause {
+                seen = searchClause
+                self.trip?.speechCoverage.accepted(searchClause, steps:current.steps.count)
+            }
+            else if item.requiresNativePress, let press = ClickAlignment.openingPress(current),
+                    press.button.normalized == item.target?.normalized { seen = press.spokenThrough }
             else { seen = current.goal }
             let launched:String?
             if case .launch(let name) = action { launched = name } else { launched = nil }
@@ -3611,7 +3689,7 @@ extension Navigator {
         record(description, symbol: action.icon, detail: outcome, streamed:streamed,beforeQuiet:beforeQuiet,delivery:.desktop)
         try check(token)
         if policy.continuousLive, case .text = action, case .key(let chord) = lastInput,
-           chord.description == "command+l", completedTyping == nil, startingEmpty {
+           chord.focusesBrowserAddress, BrowserNavigation.supports(updated.focus.bundle), completedTyping == nil, startingEmpty {
             let step = trip?.steps.last?.id
             trip?.addressEntryStep = step
         }
@@ -3627,7 +3705,9 @@ extension Navigator {
             windowBookmark = nil
             basis = nil
             if fromModel {
-                feedback = "应用已启动，依据新窗口重新规划。"
+                if case .webSearch = action {
+                    feedback = "搜索请求已处理。依据当前结果页完成未做的后续要求，不要重复搜索或另开相同页面。"
+                } else { feedback = "应用已启动，依据新窗口重新规划。" }
                 pending = Array(pending.prefix(1))
                 next = .observe
             }
@@ -5218,7 +5298,8 @@ extension Navigator {
                     LiveOpening.leadingApp(goal,names:policy.liveApplicationNames) != nil ||
                     (surface as? BrowserChecking)?.desktopLaunchNames.map { LiveOpening.desktop(goal,names:$0) != nil } == true)
             if let speechFlights, !canLaunch, !speechFlights.latest.goal.utf8.elementsEqual(goal.utf8),
-               speechFlights.append(goal,think:planFirst,turn:turn) { return true }
+               speechFlights.append(goal,think:planFirst,turn:turn,
+                                    speaking:speakingForTask?(expected) == true) { return true }
             speechFlights?.cancel()
             service.supersedePlan()
         }

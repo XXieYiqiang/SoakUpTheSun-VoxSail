@@ -51,6 +51,17 @@ public struct LiveRevision: Sendable {
 
     private static let separators = CharacterSet.whitespacesAndNewlines.union(SpeechLexicon.edge)
 
+    /// Keep the byte offset of the microphone spelling. Removing both
+    /// ends here makes the first clause cease to be a prefix whenever the
+    /// provider emits whitespace or punctuation with its first token.
+    static func rawHead(_ text:Substring) -> String {
+        var head = text
+        while let last = head.last, last.isWhitespace || SpeechLexicon.separators.contains(last) {
+            head = head.dropLast()
+        }
+        return String(head)
+    }
+
     // A packet may end inside a conjunction. This alone establishes no
     // boundary and never permits dispatch.
     static func waitingForLink(after head: String, in words: String) -> Bool {
@@ -69,12 +80,27 @@ public struct LiveRevision: Sendable {
         let syntax = SpeechSyntax(words)
         guard let end = syntax.firstLink, !syntax.negative, !syntax.replacement,
               !syntax.reported, !syntax.incompleteQuote, syntax.brake == nil else { return nil }
-        let head = String(words[..<end]).trimmingCharacters(in:separators)
+        let head = rawHead(words[..<end])
         guard !head.isEmpty, !LiveOpening.unfinished(head), !SpokenContinuation.needsObject(head),
               !SpokenContinuation.preamble(head), !literal(head), !Boundary.sensitive(words),
               !LocalIntent.isAsideOrRefusal(words), !words.hasAny(["？", "?", "假设", "如果", "比如", "例如"]),
               continues(words, after:head), ConversationCue.recognize(head) == nil else { return nil }
         return head
+    }
+
+    /// A pause can precede an explanation or a correction. When the tail
+    /// hasn't been assessed, require a real connector or a second command
+    /// head. A comma by itself is not evidence for early dispatch.
+    static func permitsLateOpening(_ prefix:String, in words:String) -> Bool {
+        guard continues(words,after:prefix), !words.hasAny(["?","？"]),
+              !LocalIntent.isAsideOrRefusal(words), !Boundary.sensitive(words) else { return false }
+        if let head = separatedStep(in:words) {
+            return head.utf8.elementsEqual(rawHead(prefix[...]).utf8)
+        }
+        guard case .added(let tail) = compare(words,after:prefix),
+              SpeechAct(tail) == .request,
+              SpeechLexicon.command.begins(SpokenContinuation.afterLead(tail)) else { return false }
+        return true
     }
 
     static func ownsStep(_ prefix: String, in words: String) -> Bool {
@@ -84,7 +110,7 @@ public struct LiveRevision: Sendable {
         case .replaced: return false
         case .unchanged:
             guard let head = separatedStep(in:words) else { return false }
-            return prefix.trimmingCharacters(in:separators).utf8.elementsEqual(head.utf8)
+            return rawHead(prefix[...]).utf8.elementsEqual(head.utf8)
         }
     }
 

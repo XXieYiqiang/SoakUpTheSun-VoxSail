@@ -39,6 +39,17 @@ extension BrowserChecking {
     public var desktopLaunchNames: Set<String>? { nil }
 }
 
+/// Opt in only when the platform can send a web search to the selected
+/// browser without entering text into whichever editor happens to have focus.
+@MainActor package protocol BrowserTabRouting: BrowserChecking {
+    var frontSearchBrowser: BrowserSearch.Browser? { get }
+    func isEmptyBrowserTab(_ scene:Snapshot) -> Bool
+}
+
+extension BrowserTabRouting {
+    package func isEmptyBrowserTab(_ scene:Snapshot) -> Bool { false }
+}
+
 extension BrowserSearch.Browser {
     static func exactName(_ name: String) -> Self? {
         switch name.normalized {
@@ -57,6 +68,7 @@ extension BrowserSearch.Browser {
 /// A nil browser means the user left the location implicit.
 struct BrowserClause {
     let browser: BrowserSearch.Browser?
+    let genericBrowser: Bool
     let query: String
     private static let preface = #"(?:ok|好的?|请|麻烦|你|帮我|帮忙|给我|先|现在|直接|赶紧|快点|去|[,，]|\s){0,14}"#
     private static let link = #"(?:然后再?|并且|接着|接下来|顺便|再|并|之后)"#
@@ -84,9 +96,11 @@ struct BrowserClause {
         if let m = text.captures(Self.preface + Self.scope + tail),
            let browser = BrowserSearch.Browser.exactName(m[1]) {
             self.browser = browser
+            genericBrowser = m[1].normalized == "浏览器"
             value = m[2]
         } else if let m = text.captures(tail) ?? text.captures(Self.preface + Self.link + Self.preface + Self.search) {
             browser = nil
+            genericBrowser = true
             value = m[1]
         } else { return nil }
         let term = value.trimmed.unquoted
@@ -103,7 +117,19 @@ struct BrowserClause {
     }
 
     func request(using previous: BrowserSearch.Browser?, provider: BrowserSearch.Provider) -> BrowserSearch? {
-        guard let browser = browser ?? previous else { return nil }
+        guard let browser = (genericBrowser ? previous : nil) ?? browser ?? previous else { return nil }
         return try? BrowserSearch(query:query, browser:browser, provider:provider)
+    }
+
+    /// Live and typed searches must agree on the boundary of the query.
+    /// A second action, a page-scoped field or a correction still needs the
+    /// planner. Never send that extra speech as part of a provider query.
+    func acceptsWebQuery(_ provider: BrowserSearch.Provider) -> Bool {
+        let term = query.normalized
+        return !term.hasAny(["站内", "页内", "网页里", "网页中", "页面中", "应用里", "里面", "搜索栏",
+                             "并把", "并将", "并在", "并找", "再把", "再将", "再在", "再找", "再看",
+                             "帮我", "帮忙", "找到", "选择", "标记", "圈出", "切换", "改一下", "还是算了",
+                             "新标签", "标签页", "当前页", "新窗口", "原页面", "地址栏"]) &&
+            !BrowserSearch.Provider.allCases.contains(where: { $0 != provider && $0.named(in:term) })
     }
 }

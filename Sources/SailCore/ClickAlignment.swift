@@ -14,6 +14,75 @@ extension NamedControlChecking {
 /// A small correction on the exact same OCR frame, before a preview is
 /// verified. Screen content never supplies a new command or a second tap.
 enum ClickAlignment {
+    struct OpeningPress {
+        let button: String
+        let app: String?
+        let spokenThrough: String
+    }
+
+    /// Letters can arrive after the first request has left. Share only the
+    /// observation within that admission, never its choice of button.
+    @MainActor struct PressFrame {
+        let scene: Snapshot
+        let labels: Task<[WordBox], Error>
+        let checker: any NamedControlChecking
+        let turn: Int
+
+        func choose(for task: Trip, turn: Int?, stream: StepStream?,
+                    visual: @escaping @MainActor @Sendable () async throws -> Proposal) async throws -> FirstAction.Choice {
+            guard turn == self.turn, !ScreenReference.needsScreen(task.goal),
+                  let press = ClickAlignment.openingPress(task),
+                  press.app.map({ checker.ownsLaunch($0,in:scene) }) ?? true
+            else { return .visual(try await visual()) }
+            return try await FirstAction.choose(stream:stream,shortcut:{
+                let boxes = try await labels.value
+                try Task.checkCancellation()
+                let observed = scene.withLabels(boxes)
+                guard let item = ClickAlignment.exactHit(press.button,in:observed),
+                      let name = item.target, let p = item.action.point,
+                      await checker.supportsPress(name,at:p,in:observed),
+                      !Task.isCancelled else { return nil }
+                return .tool(.direct(item))
+            },visual:visual)
+        }
+    }
+
+    /// Only the first independent, fully named press can race vision. A
+    /// following clause stays in the trip and is planned on the next view.
+    /// No text following a correction, condition or quoted command is cut off.
+    static func openingPress(_ trip: Trip) -> OpeningPress? {
+        func single(_ part: Trip) -> OpeningPress? {
+            if part.steps.isEmpty {
+                guard let label = exactControl(part.goal) else { return nil }
+                return OpeningPress(button:label, app:nil, spokenThrough:part.goal)
+            }
+            guard let next = followingLaunch(part) else { return nil }
+            return OpeningPress(button:next.button, app:next.app, spokenThrough:part.goal)
+        }
+        if let only = single(trip) { return only }
+        let goal = trip.goal
+        guard goal.count <= 360, trip.steps.count <= 1, !Boundary.sensitive(goal),
+              !LiveRevision.literal(goal), !LocalIntent.isAsideOrRefusal(goal),
+              !goal.hasAny(["或者","还是","假如","要是","先别","不要","除非","再决定"]),
+              !ConversationCue.cutsLiveInput(goal), !ConversationCue.hasReplacement(goal) else { return nil }
+        var body = goal
+        if !trip.steps.isEmpty {
+            guard let launch = trip.liveOpening, goal.hasPrefix(launch.prefix) else { return nil }
+            let rest = String(goal.dropFirst(launch.prefix.count))
+            body = LiveRevision.linkedClause(rest) ?? rest
+        }
+        guard let first = LiveRevision.separatedStep(in:body),
+              case .added(let next) = LiveRevision.compare(body, after:first),
+              !LiveRevision.hasFollowup(next), !LiveRevision.isCorrection(next),
+              let start = goal.range(of:body,options:[.literal,.backwards])?.lowerBound else { return nil }
+        let more = SpeechDecision.Reading(next,context:.init())
+        guard more.meaning == .request, more.canRevisit, !more.refining else { return nil }
+        var opening = trip
+        opening.goal = String(goal[..<start]) + first
+        guard goal.utf8.starts(with:opening.goal.utf8) else { return nil }
+        return single(opening)
+    }
+
     /// A pause can delimit the next command without a conjunction. Parse
     /// only a single, complete named press, never arbitrary trailing text.
     /// A reiterated launch with no object may separate the two clauses.
@@ -58,7 +127,7 @@ enum ClickAlignment {
 
     static func exactControl(_ text:String) -> String? {
         guard text.utf8.count <= 220, !text.contains(where:\.isNewline),
-              !text.hasAny(["?","？","如果","比如","再","还是","不是","刚才","试试","能不能","不要","是不是",
+              !text.hasAny(["?","？","如果","比如","再","还是","或者","不是","刚才","试试","能不能","不要","是不是",
                             "找出","下一个","换个","双击","右键","按住","拖动","点击了","点中了","重新"]),
               let name = spokenName(text), !ScreenReference.isPosition(name),
               !name.hasAny(["当前","屏幕","图标","那个","这个","右上","左上","底部","一下","其中","最近","可能","第"]),

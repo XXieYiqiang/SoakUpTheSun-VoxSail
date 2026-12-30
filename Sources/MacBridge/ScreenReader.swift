@@ -253,6 +253,17 @@ struct ScreenScope:Equatable {
     func renews(_ prior:Self) -> Bool {
         self == prior && apps.allSatisfy { $0.launched != nil } && covered == Set(apps.map(\.id))
     }
+
+    func permitsTransfer(to monitor:Monitor, protected:Set<Process>, age:TimeInterval) -> Bool {
+        id == monitor.id && frame == monitor.bounds && scale.isFinite && scale > 0 &&
+            (0..<2.5).contains(age) && apps == protected &&
+            apps.allSatisfy { $0.launched != nil } && covered == Set(protected.map(\.id))
+    }
+
+    static func dimensions(_ frame:CGRect, scale pixels:Float) -> (width:Int,height:Int) {
+        let scale = min(Double(pixels),2880 / max(frame.width,frame.height))
+        return (Int((frame.width * scale).rounded()),Int((frame.height * scale).rounded()))
+    }
 }
 
 @MainActor final class ScreenReader {
@@ -281,6 +292,37 @@ struct ScreenScope:Equatable {
         speechStarted = max(speechStarted ?? 0,planningBoundary)
     }
     private let pump = FramePump()
+    // The live reader owns its stream. An executor can borrow only the
+    // current raw screen pixels. It still performs its own window checks.
+    var liveSource: (@MainActor (Monitor) -> ScreenReader?)?
+    private func matchesStream(_ scope:ScreenScope, on display:Monitor, focus:Focus, title:Int?) -> Bool {
+        guard media, let filter, filter.scope == scope, captureFocus == focus, captureTitle == title,
+              !focus.isDesktop, focus.window != 0, !focus.secure, !Boundary.restricted(focus.bundle),
+              title != nil || !BrowserNavigation.supports(focus.bundle) else { return false }
+        return scope.permitsTransfer(to:display,protected:Self.exclusions(),
+                                     age:ProcessInfo.processInfo.systemUptime - filter.time)
+    }
+
+    // A live, validated filter already describes the display and all
+    // excluded processes. Consult it before asking WindowServer to
+    // enumerate the same applications again. Neither reader adopts the
+    // other's pump, cached OCR, or filter lifetime.
+    private func borrowPixels(on display:Monitor, focus:Focus, title:Int?, after minimum:TimeInterval) async -> CGImage? {
+        guard let source = liveSource?(display), source !== self, let scope = source.filter?.scope,
+              source.matchesStream(scope,on:display,focus:focus,title:title) else { return nil }
+        if let local = filter, local.scope.id == display.id,
+           ProcessInfo.processInfo.systemUptime - local.time < 2.5,
+           !scope.renews(local.scope) { return nil }
+        let generation = source.epoch, owner = epoch
+        let boundary = max(minimum,source.earliestPixels ?? 0)
+        let size = ScreenScope.dimensions(display.bounds,scale:scope.scale)
+        guard let pixels = await source.pump.borrow(after:boundary,width:size.width,height:size.height),
+              epoch == owner, captureFocus == focus, captureTitle == title, !strict,
+              source === liveSource?(display), generation == source.epoch,
+              source.matchesStream(scope,on:display,focus:focus,title:title),
+              boundary >= (earliestPixels ?? 0), boundary >= (source.earliestPixels ?? 0) else { return nil }
+        return pixels
+    }
     func activeBurstRate(for display: UInt32) -> Int? {
         adaptiveFrameRate && frameRate > 0 ? pump.activeBurstRate(for: display) : nil
     }
@@ -462,23 +504,37 @@ struct ScreenScope:Equatable {
             speechStarted = nil
             return candidate.frame
         }
-        let f = try await excludingSelf(monitor)
-        try verifyLifetime()
-        let config = SCStreamConfiguration()
-        let scale = min(Double(f.pointPixelScale), 2880 / max(monitor.bounds.width, monitor.bounds.height))
-        config.width = Int((monitor.bounds.width * scale).rounded())
-        config.height = Int((monitor.bounds.height * scale).rounded())
-        config.showsCursor = false
-        config.capturesAudio = false
-        config.scalesToFit = true
+        var shared: CGImage?
+        if !media, adaptive, frameRate > 0, !checking, retry == nil, need == .image,
+           monitor.id == displayID, allowDesktop, !changedPage {
+            shared = await borrowPixels(on:monitor,focus:front,title:initialTitle,
+                                        after:max(earliestFrame ?? 0,liveCheck ? requestedAt : 0))
+            try verifyLifetime()
+        }
+        let filterForCapture:SCContentFilter?
+        if shared == nil {
+            filterForCapture = try await excludingSelf(monitor)
+            try verifyLifetime()
+        } else { filterForCapture = nil }
         let shot: CGImage
         do {
-            if frameRate > 0 {
-                shot = try await pump.read(f, config:config, fps:frameRate, verify:liveCheck, after:earliestFrame,
-                                           adaptiveDisplay: adaptiveFrameRate ? monitor.id : nil)
-            } else {
-                shot = try await SCScreenshotManager.captureImage(contentFilter: f, configuration: config)
-            }
+            if let shared {
+                shot = shared
+            } else if let f = filterForCapture {
+                let size = ScreenScope.dimensions(monitor.bounds,scale:f.pointPixelScale)
+                let config = SCStreamConfiguration()
+                config.width = size.width
+                config.height = size.height
+                config.showsCursor = false
+                config.capturesAudio = false
+                config.scalesToFit = true
+                if frameRate > 0 {
+                    shot = try await pump.read(f, config:config, fps:frameRate, verify:liveCheck, after:earliestPixels,
+                                               adaptiveDisplay: adaptiveFrameRate ? monitor.id : nil)
+                } else {
+                    shot = try await SCScreenshotManager.captureImage(contentFilter: f, configuration: config)
+                }
+            } else { throw CancellationError() }
             try verifyLifetime()
             if speechBoundary == speechStarted { speechStarted = nil }
         } catch is CancellationError { throw CancellationError() } catch {

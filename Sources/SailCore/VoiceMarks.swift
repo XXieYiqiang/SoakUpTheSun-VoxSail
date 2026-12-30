@@ -16,6 +16,14 @@ public struct VoiceMarkRequest: Equatable, Sendable {
         if VoiceMarkRequest(words) != nil { return true }
         if let cue = ConversationCue.recognize(words), cue == .dismiss || cue == .recall { return true }
         let key = words.normalized
+        // A request can name the old drawing before the verb. Offer the
+        // immutable menu only. Selection, lifetime and display are checked
+        // against the original revision when the tool actually returns.
+        if key.hasAny(["标注","标记","圈","框","下划线","箭头","高亮","画的","画过","划的","画线","标的","标过","那条线","标签文字"]),
+           !key.hasAny(["不要","别再","不用","假设","如果","举例","比如"]),
+           (key.hasAny(["放回","拿回","变回","画回","加回","调回","换回","复原","调出来","找出来","再画一次","再画一遍"]) ||
+            (key.hasAny(["上次","刚刚","刚才","之前","原来","先前","先头","上一","那一","那个","那条"]) &&
+             key.hasAny(["回来","回去","再画","再标","重新出现","显示出来"]))) { return true }
         return key.hasAny(["擦","抹","清掉","清除","去掉","清空","去除","取消","删除","删掉","移除",
                            "隐藏","消失","收起","拿掉","撤掉","撤销","恢复","还原","找回","重现","重看",
                            "再显示","再看","重新显示","显示刚","显示原","显示上","重新标","重新画",

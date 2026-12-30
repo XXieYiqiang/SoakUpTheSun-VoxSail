@@ -70,6 +70,12 @@ final class VideoMailbox: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
         let captured: TimeInterval
         var buffer: CVPixelBuffer
         var idle: Bool
+
+        // A transport tick can be fresh while its pixels are old. Compare
+        // display time only, including after a tab change or input event.
+        func representsNewPixels(after boundary:TimeInterval, now:TimeInterval) -> Bool {
+            captured > 0 && captured > boundary && captured <= now && now - captured <= 0.125
+        }
     }
     func sample(after:TimeInterval? = nil) throws -> Sample? {
         lock.lock()
@@ -155,6 +161,22 @@ struct CapturePacing {
         guard copiedImage === image, let copiedAt, copiedAt > 0, let receiver,
               let current = try? receiver.sample(), current.captured == copiedAt else { return nil }
         return copiedAt
+    }
+
+    // Read from the running video feed without changing its cadence,
+    // last-sent witness, expiry or encoder queue. Never wait for a frame.
+    func borrow(after boundary:TimeInterval, width:Int, height:Int) async -> CGImage? {
+        guard let receiver, let sample = try? receiver.sample(),
+              sample.representsNewPixels(after:boundary,now:ProcessInfo.processInfo.systemUptime),
+              CVPixelBufferGetWidth(sample.buffer) == width, CVPixelBufferGetHeight(sample.buffer) == height
+        else { return nil }
+        let ticket = token
+        let copy = await Task.detached(priority:.userInitiated) { VideoMailbox.copy(sample.buffer) }.value
+        guard !Task.isCancelled, token == ticket, self.receiver === receiver,
+              let current = try? receiver.sample(), current.captured == sample.captured,
+              current.representsNewPixels(after:boundary,now:ProcessInfo.processInfo.systemUptime)
+        else { return nil }
+        return copy
     }
     private var stream: SCStream?
     private var receiver: VideoMailbox?

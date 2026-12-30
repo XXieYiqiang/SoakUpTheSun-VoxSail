@@ -318,6 +318,20 @@ extension Proposal {
             turn == other.turn && think == other.think && goal.utf8.elementsEqual(other.goal.utf8)
         }
 
+        // Only changes scheduling. A spelling never inherits permission,
+        // a target or a response from the shorter observation.
+        func extendsObservation(_ previous:Request) -> Bool {
+            guard let turn, previous.turn == turn, previous.think == think,
+                  previous.goal.count <= 180, goal.utf8.starts(with:previous.goal.utf8),
+                  !LiveRevision.literal(goal), !goal.contains(where:\.isNewline),
+                  previous.goal.hasAny(["查看","看看","看一下","找一下","查找","对比","比较","找出","标出","圈出","检查","定位"]),
+                  !goal.hasAny(["关闭","打开","点击","按下","选择","删除","修改","切换","输入","搜索","保存","发送","提交","移动","滚动","拖动"])
+            else { return false }
+            let growth = String(goal.dropFirst(previous.goal.count)).trimmed
+            return (1...2).contains(growth.count) && growth.allSatisfy(\.isLetter) &&
+                !SpeechLexicon.command.begins(growth) && !SpeechLexicon.link.begins(growth)
+        }
+
         // Admission can represent an additional spoken turn either as an
         // appended clause or as a second goal. Treat both the same when
         // reserving a channel and when accepting its response.
@@ -342,6 +356,7 @@ extension Proposal {
     private var deferred: Request?
     private var deferredSince: ContinuousClock.Instant?
     private var flushJob: Task<Void,Never>?
+    private var joiningObservation = false
     private let seed: StepStream?
     private let reserve: @MainActor () throws -> Void
     private let revised: Work
@@ -369,7 +384,7 @@ extension Proposal {
         } onCancel: { Task { @MainActor in self.cancel() } }
     }
 
-    func append(_ goal:String, think:Bool, turn:Int? = nil) -> Bool {
+    func append(_ goal:String, think:Bool, turn:Int? = nil, speaking:Bool = false) -> Bool {
         guard reply != nil else { return false }
         let request = Request(goal: goal, think: think, turn: turn)
         if let previous = latest.turn, let turn, turn < previous { return false }
@@ -386,13 +401,21 @@ extension Proposal {
         // clause can race it. Deltas completing one name, number or other
         // argument replace a single pending request *before* reservation.
         // A continuous speaker can still make progress without trailing silence.
+        let wasJoining = joiningObservation
+        joiningObservation = false
         if case .added = LiveRevision.compare(goal,after:earlier.goal) {
+            flush()
+        } else if wasJoining || (turn != nil && earlier.turn != turn) {
+            // A second accepted extension closes the pair. A separate
+            // turn must never inherit the preceding speaker's delay.
             flush()
         } else {
             let now = ContinuousClock.now
             let first = deferredSince ?? now
             deferredSince = first
-            let due = min(first.advanced(by:.milliseconds(480)),now.advanced(by:.milliseconds(150)))
+            joiningObservation = speaking && !jobs.isEmpty && request.extendsObservation(earlier)
+            let maximum = first.advanced(by:.milliseconds(480))
+            let due = joiningObservation ? maximum : min(maximum,now.advanced(by:.milliseconds(150)))
             flushJob = Task { [weak self] in
                 do { try await Task.sleep(until:due,clock:.continuous) } catch { return }
                 guard !Task.isCancelled, let self else { return }
@@ -403,8 +426,20 @@ extension Proposal {
         return true
     }
 
+    // End the short word-pair window as soon as its reason disappears.
+    // A cancelled timer may still resume, so its cancellation check above
+    // is also needed when the same speaker starts a new pair immediately.
+    func endObservationJoin() {
+        guard joiningObservation else { return }
+        joiningObservation = false
+        flushJob?.cancel()
+        flushJob = nil
+        flush()
+    }
+
     private func flush() {
         guard reply != nil, let request = deferred, flushJob == nil else { return }
+        joiningObservation = false
         // The consumer has not issued any action yet. A producer that cannot
         // supply a valid opening for this committed spelling cannot win.
         // Retire it before reserving the replacement (also for non-streaming
@@ -498,7 +533,7 @@ extension Proposal {
             guard case .success(let value) = result,
                   let first = independentOpening(value,from:request.goal,stream:stream) else {
                 stream?.cancel()
-                flush()
+                if jobs.isEmpty && joiningObservation { endObservationJoin() } else { flush() }
                 return
             }
             self.reply = nil
@@ -520,6 +555,7 @@ extension Proposal {
 
     func cancel() {
         started = true
+        joiningObservation = false
         flushJob?.cancel()
         flushJob = nil
         deferredSince = nil

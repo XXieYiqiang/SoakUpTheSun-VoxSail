@@ -119,6 +119,7 @@ public enum DuplexStatus: Sendable {
     private var conversation: DuplexConversation?
     public private(set) var screenQuestion: DuplexConversation.ScreenQuestion?
     public var focusSearch: ((String) -> Bool)?
+    public var searchFocusNeedsWindow: Bool { stream?.hasSearchLead == true }
     public private(set) var admittedOpening: VisualOpening?
     private func clearVisualDraft() {
         screenQuestion = nil
@@ -128,10 +129,14 @@ public enum DuplexStatus: Sendable {
     public var onChange: (() -> Void)?
     private let read = ScreenReader(media:true)
 
+    func liveReader(on display:Monitor) -> ScreenReader? {
+        guard state == .sharing, operating, sessionReady, watching, !failedPeer, monitor == display else { return nil }
+        return read
+    }
+
     func planningSample(on display:Monitor) -> PlanningSample? {
-        guard state == .sharing, operating, sessionReady, watching, !failedPeer,
-              monitor == display, let latestFrame, latestFrame.monitor == display else { return nil }
-        return read.offer(latestFrame)
+        guard let latestFrame, latestFrame.monitor == display else { return nil }
+        return liveReader(on:display)?.offer(latestFrame)
     }
     private var peer: MediaPeer?
     private struct ChannelOptions {
@@ -165,7 +170,8 @@ public enum DuplexStatus: Sendable {
     #if DEBUG
     // An in-memory session uses the real ingress, timers and callbacks.
     // No peer, capture, audio engine, credential or user interface is created.
-    package func replaySession(on display:Monitor, planner:ModelPlanner, policy:ListeningPolicy) throws {
+    package func replaySession(on display:Monitor, planner:ModelPlanner, policy:ListeningPolicy,
+                               currentProtocol:Bool = false, frame:Snapshot? = nil) throws {
         precondition(!active && peer == nil && capture == nil)
         generation = UUID()
         monitor = display
@@ -174,7 +180,8 @@ public enum DuplexStatus: Sendable {
         linkedTasks = true
         captionsOnly = true
         conversation = DuplexConversation(policy,rapid:true,judged:true)
-        stream = LiveOperator(id:"offline")
+        stream = LiveOperator(id:"offline", currentProtocol:currentProtocol)
+        latestFrame = frame
         watching = true
         state = .sharing
         try replayPacket(Data(#"{"type":"session.started","session":{"id":"offline","store":false}}"#.utf8))
@@ -730,13 +737,30 @@ public enum DuplexStatus: Sendable {
                 .admitted(n, revision, text, transcript: true, correcting: ConversationCue.hasReplacement(text)),
                 plan: think, timing: ms)
         case .prepare(let n, let words):
+            // The prefix has its own source revision. Failure to claim it
+            // cannot fall through into a forecast or approval of the tail.
+            if let current = stream, let first = current.scoredOpening {
+                if first.utf8.elementsEqual(words.utf8), current.repairOwner == nil {
+                    _ = claimScoredOpening(n)
+                }
+                return
+            }
             if stream?.hasAssessment == true { localInputStatus?(.assessed,n) }
             if let scores = stream?.scores { localScores?(scores) }
             guard n == speechTurn, conversation?.acceptsUpdates == true else { return }
             guard stream?.leadingContext.isEmpty != false, stream?.repairOwner == nil, !SpokenContinuation.preamble(words),
                   !SpokenContinuation.scopeOnly(words) else { return }
+            // A query without its argument can only move focus. It cannot
+            // reach the tool, annotation or visual preview branches below.
+            if stream?.hasSearchLead == true {
+                guard hearing, watching, quietOperation?() == true,
+                      conversation?.hasAdmission == false, let frame = latestFrame,
+                      !frame.focus.isDesktop, frame.focus.window != 0 else { return }
+                let started = focusSearch?(words) == true
+                if started { recordFocusedSearch(stream?.focusedLead(for:n,words:words)) }
+                return
+            }
             if recordFocusedSearch(stream?.refreshFocusedSearch(for:n,words:words)) { return }
-            if claimScoredOpening(n) { return }
             guard hearing else { return }
             let eligible = (watching || waitingForWindow) && stream?.canOfferOpening == true && quietOperation?() == true
             if eligible, focusSearch?(words) == true {
@@ -892,6 +916,18 @@ public enum DuplexStatus: Sendable {
         lastReceipt = entry.progressSummary
         sendProgress(lastReceipt)
     }
+    package func detachParkedTask(_ id:UUID) {
+        guard operating, linkedTasks, lastTask?.0 == id, lastTask?.2 == .paused else { return }
+        // Keep the old receipts for an explicit return. Do not close an
+        // utterance that may already belong to the next instruction.
+        lastTask = nil
+        selectionOwner = nil
+        stream?.cancelObservation()
+        syncSpeechContext()
+        lastReceipt = "上个任务已暂存，当前没有执行中的任务。已发出的操作不重放。"
+        sendProgress(lastReceipt)
+    }
+
     package var pendingSpeechReview: Bool { localReview != nil || awaitingDecision }
     @discardableResult public func retireIdleTurn(for task:UUID? = nil) -> Bool {
         guard operating, state == .sharing, linkedTasks, !hearing, !pendingSpeechReview,

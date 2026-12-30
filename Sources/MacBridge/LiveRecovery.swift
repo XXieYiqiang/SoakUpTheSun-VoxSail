@@ -258,9 +258,27 @@ struct LivePCMQueue {
     }
     /// Deliver a whole capture callback promptly. Never pad a short
     /// callback, split a sample, or exceed the existing media bridge limit.
-    mutating func batch() -> Data? {
+    mutating func batch(includingTail:Bool = false) -> Data? {
         guard var data = take() else { return nil }
-        if count > 0, let second = take() { data.append(second) }
+        let canFinish = includingTail && !needsSilence && !dropped
+        let limit = LiveAudioPackets.packetSize
+        // A 101–119 ms callback does not fit in one message. Sending
+        // 80 ms first would leave less than a whole packet, which cannot
+        // wake the sender. Leave one full packet for the next send instead.
+        if count > 0, !canFinish || count >= 2 || data.count + pcm.count <= limit,
+           let second = take() { data.append(second) }
+        if canFinish, !pcm.isEmpty {
+            let room = limit - data.count
+            let extra = pcm.count <= room ? pcm.count : min(room, pcm.count - Self.bytes)
+            guard extra > 0 else { return data }
+            let tail = pcm.prefix(extra)
+            if tail.contains(where:{ $0 != 0 }) {
+                sentVoice = true
+                quietFrames = 0
+            }
+            data.append(tail)
+            pcm.removeFirst(extra)
+        }
         return data
     }
     private mutating func advance() {
@@ -390,7 +408,8 @@ struct LiveMediaPace {
     func nextPacket(from queue: inout LivePCMQueue, operating: Bool, at now: TimeInterval? = nil) -> Data? {
         let aged = now.map { $0 - queue.oldestSample(at:$0) >= Double(LivePCMQueue.packetMilliseconds) / 1000 } ?? false
         let paired = !operating || queue.count > 3 || ((aged || bridgeBehind) && queue.count >= 2)
-        return paired ? queue.batch() : queue.take()
+        if paired || (aged && operating) { return queue.batch(includingTail:operating && aged) }
+        return queue.take()
     }
 
     mutating func queued(milliseconds:Int, now:TimeInterval, liveBridgeMS:Int? = nil) {

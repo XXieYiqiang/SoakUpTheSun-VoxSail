@@ -181,9 +181,7 @@ struct TypingContinuation: Sendable, Equatable {
         // label from user intent, the submitted text, or the earlier window.
         var words = scene.words
         if let index = indices.first { words[index] = first } else { words.append(first) }
-        var confirmed = Snapshot(
-            monitor: scene.monitor, monitors: scene.monitors, focus: focus, image: scene.image,
-            sample: scene.sample, words: words, mouse: scene.mouse, taken: scene.taken, windowBounds: scene.windowBounds)
+        var confirmed = scene.withLabels(words)
         confirmed.alternateReading = disputed
         confirmed.shortFieldVerified = true
         return confirmed
@@ -273,9 +271,7 @@ enum DraftReading {
         else { return scene }
         var words = scene.words
         words[index] = agreed
-        let reread = Snapshot(
-            monitor: scene.monitor, monitors: scene.monitors, focus: scene.focus, image: scene.image,
-            sample: scene.sample, words: words, mouse: scene.mouse, taken: scene.taken, windowBounds: scene.windowBounds)
+        let reread = scene.withLabels(words)
         if (3...24).contains(agreed.text.count), TypingContinuation.allHan(agreed.text),
             let printed = surface as? any ShortDraftReading,
             try await printed.seesDifferentPrint(in: reread, reported: agreed) {

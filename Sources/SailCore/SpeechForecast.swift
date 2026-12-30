@@ -450,6 +450,8 @@ public enum SpeechPreparation: Sendable {
 
     private func eligible(_ candidate: Candidate, for current: PlanningContext, planner: ModelPlanner?) -> Bool {
         let trip = current.trip, scene = current.scene
+        let local = trip.mode == .automatic && !trip.planFirst && !candidate.relative
+            ? candidate.generation.completed : nil
         guard !Task.isCancelled, ownerTask == nil || ownerTask == trip.id,
               openingID == current.visualOpening?.request, current.stepStream?.superseded != true,
               candidate.current(for:ForecastGoal.key(trip.goal)), candidate.policy.mode == trip.mode,
@@ -464,14 +466,13 @@ public enum SpeechPreparation: Sendable {
               current.feedback.isEmpty || (candidate.relative && current.feedback == ForecastGoal.positionHint),
               candidate.relative == ScreenReference.needsScreen(trip.goal),
               let before = candidate.scene, scene.taken >= before.taken, scene.image != nil,
-              scene.canKeepCue(from:before), scene.browserTitleID == before.browserTitleID,
-              scene.otherWindow == before.otherWindow, !scene.significantlyDiffers(from:before)
+              scene.matchesForecast(from:before,completed:local)
         else { return false }
         // Recording this very capture does not supply a prior observation.
         // Older pages and parked tasks do add context absent from a draft.
         guard current.pages.allSatisfy({ $0.task == trip.id && $0.time == scene.taken && $0.step == 0 }) else { return false }
         if let planner {
-            guard admittedRevision == planner.memory.revision, planner.forecastStillCurrent(scene),
+            guard admittedRevision == planner.memory.revision, planner.forecastStillCurrent(scene,completed:local),
                   candidate.native == planner.canOfferMarkTools else { return false }
         }
         if let opening = current.visualOpening {
@@ -561,7 +562,11 @@ public enum SpeechPreparation: Sendable {
         // actions already issued or cause a second planning request.
         guard !Task.isCancelled, !job.isCancelled, var result else { return nil }
         if let planner, current.stepStream?.items.isEmpty != false {
-            guard planner.forecastStillCurrent(current.scene) else { throw UpdatedWindow(planFirst:false) }
+            let local = current.trip.mode == .automatic && !current.trip.planFirst && !candidate.relative
+                ? result : nil
+            guard planner.forecastStillCurrent(current.scene,completed:local) else {
+                throw UpdatedWindow(planFirst:false)
+            }
             guard admittedRevision == planner.memory.revision else { return nil }
         }
         // The provisional question offered the model a way to wait.

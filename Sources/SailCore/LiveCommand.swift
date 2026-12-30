@@ -7,6 +7,30 @@ package struct LiveCommand {
     package enum State { case unavailable, listening, revising, separated, ready }
     let instruction: Instruction
     let requiredBrowser: BrowserSearch.Browser?
+    private(set) var completedSearchClause: String? = nil
+
+    /// Permit a complete leading query with an independently actionable
+    /// second clause. The admission still belongs to the entire utterance.
+    @MainActor static func opening(_ words:String, in window:BrowserChecking,
+                                   previous:BrowserSearch.Browser?, provider:BrowserSearch.Provider,
+                                   afterOpening:Bool) -> Self? {
+        if let single = resolve(words,in:window,previous:previous,provider:provider,afterOpening:afterOpening) {
+            return single
+        }
+        guard window is any BrowserTabRouting, words.count <= 500, !LiveRevision.literal(words),
+              let first = LiveRevision.separatedStep(in:words),
+              case .added(let tail) = LiveRevision.compare(words,after:first),
+              !LiveRevision.isCorrection(tail), !ConversationCue.hasReplacement(tail),
+              !tail.hasAny(["改成","改为","换成","换为","不对","不用","别","不要","如果","假如","还是","或者"]),
+              !tail.hasAny(["?","？","在哪","怎么","能不能","可不可以","是不是","有没有","为什么"]),
+              !["吗","么","呢"].contains(where:tail.normalized.hasSuffix),
+              var cmd = resolve(first,in:window,previous:previous,provider:provider,afterOpening:afterOpening),
+              case .direct(let item) = cmd.instruction, case .webSearch = item.action else { return nil }
+        let more = SpeechDecision.Reading(tail,context:.init())
+        guard more.meaning == .request, more.canRevisit, !more.refining else { return nil }
+        cmd.completedSearchClause = first
+        return cmd
+    }
 
     private static let tabs: [String:BrowserNavigation] = [
         "新建标签页": .newTab, "打开新标签页": .newTab, "新建一个标签页": .newTab,
@@ -59,6 +83,7 @@ package struct LiveCommand {
         case .listening, .separated:
             guard case .direct(let step) = instruction else { return false }
             switch step.action {
+            case .webSearch: return completedSearchClause != nil && !unresolved
             case .scroll: return true
             case .key:
                 guard let operation = step.browserNavigation else { return false }
@@ -82,19 +107,19 @@ package struct LiveCommand {
             // Only the configured provider may receive a literal query.
             // Preserve page scope, quoted text and further instructions for
             // the visual planner, even when a browser was just launched.
-            let term = clause.query.normalized
-            guard !term.hasAny(["站内", "页内", "网页里", "网页中", "页面中", "应用里", "里面", "搜索栏",
-                                "并把", "并将", "并在", "并找", "再把", "再将", "再在", "再找", "再看",
-                                "帮我", "帮忙", "找到", "选择", "标记", "圈出", "切换", "改一下", "还是算了"]),
-                  !BrowserSearch.Provider.allCases.contains(where: { $0 != provider && $0.named(in:term) })
-            else { return nil }
+            guard clause.acceptsWebQuery(provider) else { return nil }
             let inherited = previous.flatMap { window.browserIsFrontmost($0) ? $0 : nil }
-            if afterOpening, inherited == nil || (clause.browser != nil && clause.browser != inherited) { return nil }
+            if afterOpening, inherited == nil || (!clause.genericBrowser && clause.browser != inherited) { return nil }
             let desktop = clause.browser == nil && previous == nil && window.desktopLaunchNames?.contains("浏览器") == true
-            let implied: BrowserSearch.Browser? = desktop ? .system : inherited
+            let visible: BrowserSearch.Browser?
+            if previous == nil, clause.genericBrowser, !desktop, !afterOpening,
+               let front = (window as? any BrowserTabRouting)?.frontSearchBrowser, window.browserIsFrontmost(front) {
+                visible = front
+            } else { visible = nil }
+            let implied: BrowserSearch.Browser? = desktop ? .system : inherited ?? visible
             guard let request = clause.request(using:implied,provider:provider),
                   let instruction = LocalIntent.search(request).instruction else { return nil }
-            return Self(instruction:instruction, requiredBrowser:clause.browser == nil || afterOpening ? inherited : nil)
+            return Self(instruction:instruction, requiredBrowser:clause.genericBrowser || afterOpening ? inherited ?? visible : nil)
         }
         guard !afterOpening else { return nil }
         let target = windowRequest(words)

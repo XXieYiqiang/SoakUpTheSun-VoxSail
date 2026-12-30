@@ -1299,7 +1299,7 @@ extension Studio {
               !continuation.hasPendingScope(turn:call.speechTurn),
               voiceContext?.canFinishTurn(in:nav.spokenContext,lastTrip:nav.trip?.id) == true,
               nav.focusLiveSearch(words,policy:privatePolicy,planner:planner,continuing:liveRevision?.trip,
-                                  hasWindow:hasWindow),
+                                  hasWindow:hasWindow, existingBrowserOnly:call.searchFocusNeedsWindow),
               let id = nav.trip?.id else { return false }
         linkedTask = id
         linkedSpeech = (call.speechTurn, words)
@@ -1787,7 +1787,19 @@ extension Studio {
     }
 
     private func feedbackForConversation() {
-        guard call.operating, let linkedTask, linkedTask == nav.trip?.id else { return }
+        guard call.operating, let linkedTask else { return }
+        guard linkedTask == nav.trip?.id else {
+            // Parking publishes a paused receipt followed by a stopped
+            // navigator with no trip. Only the parked task loses ownership.
+            // A real pause, a takeover, or a full shelf still has a trip.
+            if nav.trip == nil, nav.phase == .stopped,
+               nav.parked.contains(where:{ $0.id == linkedTask }) {
+                if liveRevision?.trip == linkedTask { liveRevision = nil }
+                self.linkedTask = nil
+                call.detachParkedTask(linkedTask)
+            }
+            return
+        }
         voiceLog.progress(nav.phase, revising: nav.awaitingSpeechRevision,
                           listening: nav.listeningForContinuation, task:linkedTask)
         if let trip = nav.trip, let planner = call.sessionPlanner,

@@ -161,6 +161,11 @@ public struct Boundary: Sendable {
 
     /// The approval belongs to the old scene. Changes never transfer the approval to a new target.
     public func verify(_ item: PlanItem, proposed: Snapshot, current: Snapshot, automaticEntry: Bool = false) throws {
+        try verify(item, proposed: proposed, current: current, automaticEntry: automaticEntry, reviewedEntry: nil)
+    }
+
+    func verify(_ item: PlanItem, proposed: Snapshot, current: Snapshot, automaticEntry: Bool,
+                reviewedEntry: (fields: DraftFields, input: SailAction?)?) throws {
         try validate(item.action)
         if item.action.opensApplication { return }
         guard !current.focus.secure, !Self.restricted(current.focus.bundle) else { throw SailError("请亲自处理受保护的输入区域。") }
@@ -191,7 +196,18 @@ public struct Boundary: Sendable {
         } else if current.focus.field != proposed.focus.field {
             throw SailError("输入焦点已经改变，本步已取消。")
         } else if !current.acceptsInput(item, since: proposed, automaticEntry: automaticEntry) {
-            throw SailError("画面发生了变化，请重新核对当前窗口。")
+            if let reviewedEntry, reviewedEntry.fields.confirmsReturn(
+                item, after: reviewedEntry.input, from: proposed, in: current) { return }
+            if current.browserTitleID != proposed.browserTitleID {
+                throw SailError("当前标签页已变化，未向新页面发送按键或文字。")
+            }
+            if !current.canKeepCue(from: proposed) || current.focus.editorArea != proposed.focus.editorArea {
+                throw SailError("窗口位置或输入目标已改变，未沿用旧操作。")
+            }
+            if case .key(let key) = item.action, key.key == "return" {
+                throw SailError("没能核对当前输入内容或提交目标，未按回车。")
+            }
+            throw SailError("当前操作的目标已变化，未沿用旧操作。")
         }
     }
 }
@@ -217,8 +233,8 @@ extension PlanItem {
 
 extension Snapshot {
     /// Called both when advancing a sequence and immediately before dispatch.
-    /// Only window navigation can rely on a stable recipient instead of stable
-    /// page pixels. Coordinates and editor contents have independent checks.
+    /// Keep the focus, tab and local target checks independent of motion
+    /// elsewhere on the screen. Coordinates have their own checks above.
     func acceptsInput(_ item: PlanItem, since old: Snapshot, automaticEntry: Bool) -> Bool {
         let browser = item.isBrowserShortcut(in: focus.bundle)
         if browser {
@@ -228,6 +244,8 @@ extension Snapshot {
                 return false
             }
         }
+        if browserTitleID != old.browserTitleID, (automaticEntry || (browserTitleID != nil && old.browserTitleID != nil)),
+           (focus.textFocus == true || old.focus.textFocus == true) && !browser { return false }
         if automaticEntry, stableEditor(for: item.action, since: old) { return true }
         if !significantlyDiffers(from: old) { return true }
         guard automaticEntry, !item.needsPermission, !Boundary.sensitive(item.reason),
@@ -237,6 +255,15 @@ extension Snapshot {
               let bounds = windowBounds, bounds.intersects(monitor.bounds),
               let sample, let previous = old.sample, sample.width == previous.width,
               sample.height == previous.height else { return false }
+        // Count only motion in the actual keyboard recipient. For example
+        // a playing video in an adjacent window cannot invalidate a key.
+        if case .key = item.action, !browser, browserTitleID == old.browserTitleID,
+           monitor.bounds.contains(bounds), !bounds.isEmpty, bounds != monitor.bounds {
+            let origin = monitor.normalized(bounds.origin)
+            let area = Patch(origin.x, origin.y, bounds.width / monitor.bounds.width,
+                             bounds.height / monitor.bounds.height)
+            if area.valid && sample.difference(from: previous, area: area) == 0 { return true }
+        }
         switch item.action {
         case .otherWindow:
             guard let peer = item.destinationWindow, peer != 0, peer != focus.window else { return false }
@@ -255,6 +282,11 @@ extension Snapshot {
             case "home", "end", "pageup", "pagedown": return focus.textFocus == false
             default: return false
             }
+        case .scroll(_, nil):
+            guard let mouse, mouse == old.mouse, mouse.valid,
+                  bounds.contains(monitor.position(mouse)), browserTitleID == old.browserTitleID
+            else { return false }
+            return localChange(near: mouse, from: old) == false
         default: return false
         }
     }

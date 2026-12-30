@@ -71,7 +71,10 @@ public struct LiveOperator {
         } else if previous.task != task || (previous.step != step && pending?.relation != .request) {
             cancelHandoff()
         }
-        if previous != speech.progress || !automatic || reviewing { splitLink = nil }
+        if previous != speech.progress || !automatic || reviewing {
+            splitLink = nil
+            prefixDecision = nil
+        }
         if previous.task != task || !automatic || reviewing || [.failed,.stopped,.paused].contains(phase) {
             repairLink = nil
             resumeSpelling?.repair = nil
@@ -97,7 +100,7 @@ public struct LiveOperator {
             case .focus: return nil
             case .whole:
                 if LiveRevision.waitingForLink(after:words,in:current) { return .partialLink }
-                expected = words.trimmed.trimmingCharacters(in: SpeechLexicon.edge).trimmed
+                expected = LiveRevision.rawHead(words[...])
             case .opening(let first): expected = first
             }
             guard let head = LiveRevision.separatedStep(in:current),
@@ -476,6 +479,18 @@ public struct LiveOperator {
             (speech.canOfferOpening || (focusRevision != nil && focusRevision == speech.id))
     }
 
+    // A collecting verdict has no general admission key. Keep a single
+    // token until the browser accepts focus or another event arrives.
+    package var hasSearchLead: Bool {
+        ready && !closed && !quiet && committed.isEmpty &&
+            focusRevision != nil && focusRevision == speech.collectingID
+    }
+
+    package mutating func focusedLead(for number:Int, words text:String) -> Effect {
+        guard hasSearchLead, turn == number, words.utf8.elementsEqual(text.utf8) else { return .none }
+        return admitted(think:false,proactive:activeDecisionAt)
+    }
+
     /// A longer spelling of the same search lead settles the pending
     /// revision. No second shortcut is needed, even after the trip ends.
     package mutating func refreshFocusedSearch(for number: Int, words text: String) -> Effect {
@@ -722,12 +737,14 @@ public struct LiveOperator {
             }
         }
         guard admittedPrefix == nil, committed.isEmpty, leadingContext.isEmpty else { return .none }
-        if same { speech.closeSpelling() }
-        directed = first
-        addressedDraft = true
-        activeDecisionAt = anchor.heard
+        if same {
+            speech.closeSpelling()
+            directed = first
+            addressedDraft = true
+            activeDecisionAt = anchor.heard
+        }
         prefixDecision = (first, anchor.revision, plan, anchor.heard)
-        return .prepare(turn,words)
+        return .prepare(turn,first)
     }
 
     private func handoffAllowance(for key: SpeechKey?, at now: ContinuousClock.Instant) -> Duration {
@@ -763,7 +780,6 @@ public struct LiveOperator {
             if pending?.anchor?.revision == prior.revision { cancelHandoff() }
             if splitLink?.revision == prior.revision { splitLink = nil }
             guard let result else { return .none }
-            vocabulary = result.vocabulary
             return preparePrefix(prefix, revision:prior.revision, decision:result, heard:prior.heard)
         }
         if let result { vocabulary = result.vocabulary }
@@ -797,6 +813,12 @@ public struct LiveOperator {
             directed = words
             addressedDraft = true
             if pending?.anchor?.continuation(in:words) == nil { cancelHandoff() }
+            if automaticAfterPause, !quiet, committed.isEmpty, admittedPrefix == nil,
+               leadingContext.isEmpty, repairLink == nil, let result,
+               let key = speech.searchLead(words,signal:result) {
+                focusRevision = key
+                return .prepare(turn,words)
+            }
             if automaticAfterPause && quiet && argumentHead != nil {
                 return reconsiderSpeech(for:turn,paused:true)
             }
@@ -813,7 +835,7 @@ public struct LiveOperator {
                 prefixDecision = (first, revision, plan, lastInput ?? now)
                 speech.closeSpelling()
                 cancelHandoff()
-                return .prepare(turn,words)
+                return .prepare(turn,first)
             }
             return admitted(think: plan)
         case .prepare:
@@ -836,7 +858,7 @@ public struct LiveOperator {
     // the tail, change its effort or replace an active trigger.
     private mutating func preparePrefix(_ earlier: String, revision: Int,
                                         decision: LiveDecision.Speech, heard: ContinuousClock.Instant) -> Effect {
-        guard SpeechDecision.directed(decision), decision.stage != .unfinished, !earlier.isEmpty,
+        guard revision > scoredRevision, SpeechDecision.directed(decision), decision.stage != .unfinished, !earlier.isEmpty,
               earlier.count > committed.count, speech.collecting || earlier.count > directed.count,
               !LocalIntent.isAsideOrRefusal(words), !Boundary.sensitive(words) else { return .none }
         if LiveRevision.waitingForLink(after:earlier,in:words) {
@@ -848,16 +870,14 @@ public struct LiveOperator {
             }
             return .none
         }
-        guard LiveRevision.ownsStep(earlier, in:words) else { return .none }
-        if !speech.collecting { directed = earlier }
-        addressedDraft = true
-        let incomplete = LiveRevision.compare(words,after:earlier) == .unchanged
-        if admittedPrefix == nil && !LiveOpening.unfinished(earlier)
-            && speech.canClaimPrefix(earlier, signal: decision, reversibleOnly:incomplete || speech.collecting)
-            && ConversationCue.recognize(earlier) == nil {
-            prefixDecision = (earlier, revision, decision.planFirst, heard)
-        }
-        return .prepare(turn, words)
+        guard admittedPrefix == nil, committed.isEmpty, leadingContext.isEmpty,
+              !LiveOpening.unfinished(earlier), ConversationCue.recognize(earlier) == nil,
+              LiveRevision.permitsLateOpening(earlier,in:words),
+              speech.canClaimPrefix(earlier, signal:decision, reversibleOnly:true) else { return .none }
+        // A late result cannot direct the active draft or change its score.
+        // Pass just the judged spelling to the opener, never to a tail preview.
+        prefixDecision = (earlier, revision, decision.planFirst, heard)
+        return .prepare(turn,earlier)
     }
 
     private mutating func resolveSplitLink(at now: ContinuousClock.Instant) {
@@ -870,7 +890,7 @@ public struct LiveOperator {
             return
         }
         guard let head = LiveRevision.separatedStep(in:words),
-              head.utf8.elementsEqual(candidate.head.trimmed.utf8),
+              head.utf8.elementsEqual(LiveRevision.rawHead(candidate.head[...]).utf8),
               speech.canClaimPrefix(head, signal:candidate.decision,reversibleOnly:true) else { return }
         if candidate.decision == nil { activeDecisionAt = candidate.heard }
         prefixDecision = (head, candidate.revision, candidate.plan, candidate.heard)
@@ -1022,9 +1042,10 @@ public struct LiveOperator {
                 revision = 0
                 words = scope ?? ""
                 if retain {
-                    if SpokenContinuation.needsObject(previous) { carry = previous }
+                    if !SpokenContinuation.transitionOnly(previous), SpokenContinuation.needsObject(previous) { carry = previous }
                     let earlier = carry.isEmpty ? [context,previous] : [context]
-                    leadingContext = String(earlier.filter { !$0.isEmpty }.joined(separator:" ").suffix(Self.speechLimit))
+                    leadingContext = String(earlier.filter { !$0.isEmpty && !SpokenContinuation.transitionOnly($0) }
+                        .joined(separator:" ").suffix(Self.speechLimit))
                 }
             } else if let resumeSpelling {
                 if let cue = resumeSpelling.repair, let owner = resumeSpelling.task, let mediaGap, mediaGap <= 300,

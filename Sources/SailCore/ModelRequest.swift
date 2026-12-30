@@ -552,10 +552,9 @@ struct UpdatedWindow: Error {
     }
     /// A private frame can arrive between admission and the final proposal.
     /// A similar-looking tab or another field cannot inherit a draft.
-    func forecastStillCurrent(_ scene: Snapshot) -> Bool {
+    func forecastStillCurrent(_ scene: Snapshot, completed: Proposal? = nil) -> Bool {
         guard let frame = latestView, frame.taken > scene.taken else { return true }
-        return frame.canKeepCue(from: scene) && frame.browserTitleID == scene.browserTitleID &&
-            frame.otherWindow == scene.otherWindow && stillCurrent(scene)
+        return frame.matchesForecast(from: scene, completed: completed)
     }
     /// Release the previous plan's slot when an admitted supplement
     /// arrives. This does not affect speech association or executing input.

@@ -145,10 +145,25 @@ struct SpeechDecision {
     // Keep grammar alone when audience evidence on a fragment is weak.
     // This cannot retain a target, decision key or permission to act.
     static func grammaticalPrefix(_ signal:LiveDecision.Speech?, text:String) -> Bool {
-        guard let signal, signal.vocabulary == .current, signal.stage != .background,
-              signal.scores.addressed >= 0.4, signal.scores.addressed < audienceFloor,
-              text.count <= 64, !Boundary.sensitive(text), SpeechAct(text) == .request,
+        guard let signal, signal.vocabulary == .current, text.count <= 64,
+              !Boundary.sensitive(text), !LiveRevision.literal(text), !LocalIntent.isAsideOrRefusal(text),
               !text.hasAny(["?", "？","如果","假设","例如","比如","可能"]) else { return false }
+        let key = text.normalized.trimmingCharacters(in:SpeechLexicon.edge)
+        // Speech is scored in small packets. An isolated connector or an
+        // unfinished verb has no independent action. Keep just its spelling
+        // for the next packet. A background noun must never supply a target.
+        if signal.stage == .background {
+            return signal.scores.addressed >= audienceFloor &&
+                ["再","然","然后","还有","接着","接下","接下来","并且","顺便"].contains(key)
+        }
+        guard signal.scores.addressed < audienceFloor else { return false }
+        if signal.stage == .unfinished,
+           SpokenContinuation.preamble(key) || SpokenContinuation.slot(key) != nil ||
+           ["然","接下","帮","请你帮","打","启","切","搜","查","找","点","圈","标","选","看","再"].contains(key) ||
+           SpokenContinuation.afterLead(key).captures(#"(?:打开|启动|切到|切换到|查看|搜索|查找|选择|圈出|点击|点开)(?:一下)?(?:我的|一个|默认的|这个|那个|第)?"#) != nil {
+            return true
+        }
+        guard signal.scores.addressed >= 0.4, SpeechAct(text) == .request else { return false }
         return SpokenContinuation.preamble(text) || SpokenContinuation.incompleteHead(text)
     }
 
@@ -202,13 +217,27 @@ struct SpeechDecision {
         return paused || source.sentenceEnd || reading.closedClause
     }
 
-    private func assessment(_ signal: LiveDecision.Speech, _ reading: Reading, source: Source) -> Outcome {
+    private func assessment(_ signal: LiveDecision.Speech, _ reading: Reading, source: Source, text:String) -> Outcome {
         guard reading.belongs(to: context, since: source.context), !reading.forbidden,
               !(signal.legacyWait && reading.sensitive) else { return .decline }
         if signal.stage == .unfinished { return .collect }
         if source.extending, let owner = source.context.task,
            context.task != owner || context.step < source.context.step { return .decline }
         if reading.needsObject || reading.preamble || (reading.refining && !source.sentenceEnd) { return .prepare }
+        // A complete application name has independent local corroboration.
+        // Do not extend this to arbitrary desktop coordinates or guess the
+        // rest of an app name. A new clause is adjudicated on its own.
+        if signal.vocabulary == .current, signal.stage == .ready, !signal.planFirst,
+           signal.scores.addressed >= 0.8, signal.scores.actionable > 0,
+           signal.scores.actionable < Self.openingFloor, !source.extending, !unstable,
+           !reading.continuation, reading.scope == .reversible, reading.canRevisit,
+           context.stillOwns(source.context), context.step == source.context.step,
+           let match = LiveOpening.match(text, names:context.applicationNames),
+           match.prefix == text.trimmed,
+           source.context.applicationNames.contains(match.name.normalized),
+           !context.applicationNames.contains(where:{ $0 != match.name.normalized && $0.hasPrefix(match.name.normalized) }) {
+            return .admit(plan:false)
+        }
         // A later receipt can change what a pronoun refers to. A weak
         // continuation may not move a target from one step to another.
         if reading.continuation || source.extending, source.context.task != nil,
@@ -277,6 +306,10 @@ struct SpeechDecision {
     }
 
     var id: Key? { source?.id }
+    var collectingID: Key? {
+        guard case .collecting(let fragment) = state else { return nil }
+        return fragment.id
+    }
     var progress: Progress { Progress(task:context.task,step:context.step) }
 
     /// A delegation has no transcript identifier. Require a usable subject
@@ -355,6 +388,21 @@ struct SpeechDecision {
         return reading.canRevisit || reading.scope == .reversible
     }
 
+    /// The query can still be missing when both directed speech and the
+    /// operation are already clear. This capability is only for moving
+    /// focus in a browser. It never authorizes planning or a query.
+    func searchLead(_ words: String, signal: LiveDecision.Speech) -> Key? {
+        guard case .collecting(let source) = state, source.fragmentDirected,
+              signal.stage == .unfinished, signal.vocabulary == .current,
+              signal.scores.addressed >= 0.8, signal.scores.actionable >= 0.8,
+              context.stillOwns(source.context), context.step == source.context.step,
+              !context.phase.active, !source.context.phase.active, !source.extending,
+              !unstable, !words.hasAny(["？","?","“","”","「","」"]),
+              SpokenContinuation.opensSearchField(words), !LocalIntent.isAsideOrRefusal(words),
+              !LiveRevision.literal(words) else { return nil }
+        return source.id
+    }
+
     var canReviewEarly: Bool {
         guard case .directed(let source, let signal, let reading) = state,
               signal.vocabulary == .legacy || !signal.planFirst, corroborated(signal,reading,source) else { return false }
@@ -403,7 +451,7 @@ struct SpeechDecision {
         let reading = Reading(text, context: context)
         guard !reversibleOnly || reading.scope == .reversible else { return false }
         if let signal {
-            guard case .admit = assessment(signal, reading, source: source) else { return false }
+            guard case .admit = assessment(signal, reading, source: source, text:text) else { return false }
         }
         return reading.canRevisit && stable(source, reading, paused: false)
     }
@@ -438,7 +486,7 @@ struct SpeechDecision {
             guard case .pending(let source) = state else { return .none }
             guard let signal, Self.directed(signal), !text.trimmed.isEmpty else { return .decline }
             let reading = Reading(text, context: context)
-            let result = assessment(signal, reading, source: source)
+            let result = assessment(signal, reading, source: source, text:text)
             if case .collect = result {
                 var fragment = source
                 fragment.fragmentDirected = signal.vocabulary == .current
