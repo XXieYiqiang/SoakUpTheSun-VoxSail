@@ -110,6 +110,7 @@ struct DragMotion {
 /// Keyboard and mouse releases are constructed and stored before their corresponding downs.
 /// Cancellation can flush the stack synchronously, even while a drag or long press is asleep.
 @MainActor final class InputDriver {
+    struct PendingText: Error {}
     typealias NativeInput = @MainActor (() throws -> Void) throws -> Bool
     private let source = CGEventSource(stateID: .privateState)
     private var releases = [CGEvent]()
@@ -230,7 +231,19 @@ struct DragMotion {
             for (i, character) in text.enumerated() {
                 // Never split a composed character. Give takeover and focus
                 // changes a chance to invalidate the lease before the next one.
-                if i > 0 { try check() }
+                if i > 0 {
+                    // The browser may expose the previous selection for a
+                    // frame. Recheck the lease and focus, never resend a key.
+                    for attempt in 0...3 {
+                        do {
+                            try check()
+                            break
+                        } catch is PendingText {
+                            guard attempt < 3 else { throw SailError("浏览器还未确认之前的输入，已停止填写地址栏。") }
+                            try await Task.sleep(for: .milliseconds(8 << attempt))
+                        }
+                    }
+                }
                 let u = Array(String(character).utf16)
                 guard u.count <= 20 else { throw SailError("这个字符包含过长的 Unicode 组合，已停止输入。") }
                 let on = try keyEvent(0, pressed: true)

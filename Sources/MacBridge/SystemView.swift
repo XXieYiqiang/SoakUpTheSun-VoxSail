@@ -153,19 +153,25 @@ extension NSScreen {
     }
 
     static func current(measureEditor: Bool = false, desktopOn display: UInt32? = nil,
-                        visibleWindows: [VisibleWindow]? = nil) -> (Focus, CGRect?) {
+                        visibleWindows: [VisibleWindow]? = nil, address: BrowserAddress? = nil) -> (Focus, CGRect?) {
         let front = foreground
         let pid = front?.processIdentifier ?? -1
         let visible = frontWindow(process: pid, windows: visibleWindows ?? windows())
+        let locatingAddress = address.map { $0.units == nil && $0.focus.window != visible?.id } ?? false
         let element = AccessibilityProbe.focused(
             process: pid,
-            measureEditor: measureEditor && !IsSecureEventInputEnabled()
+            measureEditor: (measureEditor || locatingAddress) && !IsSecureEventInputEnabled()
                 && !Boundary.restricted(front?.bundleIdentifier ?? ""))
-        let focus = Focus(
+        var focus = Focus(
             application: front?.localizedName ?? "当前应用", bundle: front?.bundleIdentifier ?? "",
             process: pid, window: visible?.id ?? 0, field: element?.identifier,
             secure: IsSecureEventInputEnabled() || element?.secure == true, textFocus: element?.textRole,
             editorArea: element?.area ?? .unavailable, launched: front?.launchDate)
+        if let address, let visibleWindows, focus.window != address.focus.window,
+           display == nil || display == address.monitor.id, address.resolve(focus, in: visibleWindows) {
+            focus.window = address.focus.window
+            return (focus, address.window)
+        }
         if let display {
             let away = visible.map { !CGDisplayBounds(display).intersects($0.bounds) } == true
             var witness = focus
@@ -395,31 +401,69 @@ extension AccessibilityProbe {
 extension AccessibilityProbe {
     // Query counts and selection geometry only, never AXValue or AXSelectedText.
     static func insertionAtEnd(ofUTF16 size: Int, expected: Focus) -> Bool {
-        guard size >= 0, expected.process > 0, expected.field != nil, expected.textFocus == true,
+        guard size >= 0, let selection = selection(expected: expected) else { return false }
+        return selection.atEnd(of: size)
+    }
+
+    struct Selection: Equatable {
+        let total: Int
+        let range: NSRange
+
+        func atEnd(of count: Int) -> Bool {
+            total == count && range.location == count && range.length == 0
+        }
+    }
+
+    private static func focusedEditor(expected: Focus, addressBar: Bool) -> AXUIElement? {
+        guard expected.process > 0, expected.field != nil, expected.textFocus == true,
             !expected.secure, !Boundary.restricted(expected.bundle), AXIsProcessTrusted(),
             !IsSecureEventInputEnabled()
-        else { return false }
+        else { return nil }
         let process = AXUIElementCreateApplication(expected.process)
         AXUIElementSetMessagingTimeout(process, 0.12)
         guard let raw = attribute(process, kAXFocusedUIElementAttribute),
             CFGetTypeID(raw) == AXUIElementGetTypeID()
-        else { return false }
+        else { return nil }
         let field = raw as! AXUIElement
         AXUIElementSetMessagingTimeout(field, 0.12)
         guard !secure(field), let role = attribute(field, kAXRoleAttribute) as? String,
-            [kAXTextAreaRole, kAXTextFieldRole].contains(role),
+            role == kAXTextFieldRole || role == (addressBar ? kAXComboBoxRole : kAXTextAreaRole),
             expected.field == "\(role)-\(CFHash(field))"
-        else { return false }
+        else { return nil }
+        return field
+    }
+
+    static func selection(expected: Focus, addressBar: Bool = false) -> Selection? {
+        guard let field = focusedEditor(expected: expected, addressBar: addressBar) else { return nil }
         let keys = [kAXNumberOfCharactersAttribute, kAXSelectedTextRangeAttribute] as CFArray
         var list: CFArray?
         guard AXUIElementCopyMultipleAttributeValues(field, keys, [], &list) == .success,
             let values = list as? [AnyObject], values.count == 2, let total = values[0] as? NSNumber,
-            total.intValue == size,
             CFGetTypeID(values[1]) == AXValueGetTypeID()
-        else { return false }
+        else { return nil }
         var range = CFRange()
-        guard AXValueGetValue(values[1] as! AXValue, .cfRange, &range) else { return false }
-        return range.location == size && range.length == 0
+        guard AXValueGetValue(values[1] as! AXValue, .cfRange, &range),
+              range.location >= 0, range.length >= 0, range.location <= total.intValue,
+              range.length <= total.intValue - range.location else { return nil }
+        return Selection(total: total.intValue, range: NSRange(location: range.location, length: range.length))
+    }
+
+    // Even after Command-L a web page may have reclaimed focus. A click
+    // also needs a positive toolbar match, never just a field near the top.
+    static func browserField(_ focus: Focus, afterShortcut: Bool) -> Bool {
+        guard var element = focusedEditor(expected: focus, addressBar: true) else { return false }
+        var toolbar = false
+        for _ in 0..<12 {
+            guard let parent = attribute(element, kAXParentAttribute),
+                  CFGetTypeID(parent) == AXUIElementGetTypeID() else { return false }
+            element = parent as! AXUIElement
+            AXUIElementSetMessagingTimeout(element, 0.08)
+            guard let role = attribute(element, kAXRoleAttribute) as? String else { return false }
+            if role == "AXWebArea" || role == kAXSheetRole { return false }
+            if role == kAXToolbarRole { toolbar = true }
+            if role == kAXWindowRole { return toolbar || afterShortcut }
+        }
+        return false
     }
 }
 

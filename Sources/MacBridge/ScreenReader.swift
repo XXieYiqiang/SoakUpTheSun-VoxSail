@@ -227,6 +227,7 @@ struct FrameSignature: Equatable, Sendable {
     var frameRate = 0
     var adaptiveFrameRate = false
     var strict = false
+    var address: BrowserAddress?
     var speechStarted:TimeInterval?
     private let pump = FramePump()
     func activeBurstRate(for display: UInt32) -> Int? {
@@ -243,6 +244,7 @@ struct FrameSignature: Equatable, Sendable {
 
     func clear() {
         generation &+= 1
+        address = nil
         pump.clear()
         captureFocus = nil
         captureTitle = nil
@@ -355,13 +357,13 @@ struct FrameSignature: Equatable, Sendable {
         try Task.checkCancellation()
         let monitors = SystemView.monitors()
         let browser: pid_t?
-        if adaptive, need != .metadata, let app = SystemView.external,
+        if (adaptive && need != .metadata) || address != nil, let app = SystemView.external,
            BrowserNavigation.supports(app.bundleIdentifier ?? "") {
             browser = app.processIdentifier
         } else { browser = nil }
         let initialWindows = browser.map { SystemView.windows(browser: $0) }
         let (front, rect) = SystemView.current(measureEditor: need != .metadata, desktopOn: allowDesktop ? displayID : nil,
-                                               visibleWindows: initialWindows)
+                                               visibleWindows: initialWindows, address: address)
         let initialTitle = initialWindows.flatMap { SystemView.browserTitleID(of: front, in: $0) }
         if let retry, !front.sameWindow(as: retry) { throw SailError("窗口仍在切换，已放弃旧画面。") }
         let mouse = SystemView.mouse
@@ -421,7 +423,7 @@ struct FrameSignature: Equatable, Sendable {
         try check(ticket)
         let windows = SystemView.windows(browser: browser)
         let (after, newRect) = SystemView.current(measureEditor: true, desktopOn: allowDesktop ? displayID : nil,
-                                                  visibleWindows: windows)
+                                                  visibleWindows: windows, address: address)
         let sameDisplays = monitors == SystemView.monitors()
         switch Self.reconcile(front, after, original: rect, current: newRect, need: need,
                               adaptive: adaptive, sameDisplays: sameDisplays) {

@@ -186,12 +186,14 @@ import SailCore
     /// Restore only a visible, ordinary window on the chosen display, and
     /// only while VoxSail still owns the foreground. Don't launch any app.
     public func beginSharing(_ screen: Monitor, returningFocus: Bool) {
+        reader.address = nil
         sharedDisplay = screen
         focusRequest = nil
         if returningFocus { yieldDashboard(on: screen) }
     }
 
     public func endSharing() {
+        reader.address = nil
         sharedDisplay = nil
         focusRequest = nil
     }
@@ -311,6 +313,8 @@ import SailCore
     public func perform(_ item: PlanItem, verified: Snapshot, progress: @escaping @MainActor (Int) -> Void) async throws
     {
         try Boundary(reserved: reserved).validate(item.action)
+        let previousAddress = reader.address
+        reader.address = nil
         if case .visit(let site) = item.action {
             try await Applications.browse(site.url, with: .system)
             return
@@ -390,18 +394,32 @@ import SailCore
         guard hypot(previousPosition.x - q.x, previousPosition.y - q.y) < 2 else {
             throw SailError("画面核对时检测到鼠标移动，本步已取消。")
         }
-        // A browser's suggestions can temporarily become the leading
-        // Quartz surface while AX still has the original editor. Retain
-        // only the window identity and the count of the submitted prefix.
-        let editorWindow: AccessibilityProbe.WindowWitness?
+        // An address may also be entered outside a shared call. Only use the
+        // special handling for a new whole-field URL, never a resumed draft.
+        let address: BrowserAddress?
+        if case .key(let chord) = effective, chord.key == "return", let previousAddress, previousAddress.units != nil {
+            guard previousAddress.monitor == monitor, previousAddress.focus.sameWindow(as: expected),
+                  previousAddress.focus.field == expected.field else {
+                throw SailError("浏览器或地址栏焦点已变化，未按回车。")
+            }
+            address = previousAddress
+        } else if case .text(let value) = effective, !driver.sustained,
+                  sharedDisplay == nil || sharedDisplay == monitor {
+            address = try BrowserAddress.begin(value, in: verified, previous: previousAddress)
+        } else {
+            address = nil
+        }
+        var editorWindow: AccessibilityProbe.WindowWitness?
         var prefixUnits = 0
         var typedUnits: [Int] = []
-        if case .text(let value) = effective, automaticOperation(), sharedDisplay == monitor,
-           expected.field != nil, expected.textFocus == true, expected.window != 0,
-           let rect = verified.windowBounds, let owner = SystemView.foreground {
-            editorWindow = AccessibilityProbe.WindowWitness(focus:expected,bounds:rect,owner:owner)
-            if editorWindow != nil { typedUnits = value.map { String($0).utf16.count } }
-        } else { editorWindow = nil }
+        if case .text(let value) = effective {
+            if address == nil, automaticOperation(), sharedDisplay == monitor,
+               expected.field != nil, expected.textFocus == true, expected.window != 0,
+               let rect = verified.windowBounds, let owner = SystemView.foreground {
+                editorWindow = AccessibilityProbe.WindowWitness(focus: expected, bounds: rect, owner: owner)
+            }
+            if address != nil || editorWindow != nil { typedUnits = value.map { String($0).utf16.count } }
+        }
         let native: InputDriver.NativeInput?
         if effective == .otherWindow {
             guard let destination = item.destinationWindow, destination == verified.otherWindow,
@@ -441,6 +459,9 @@ import SailCore
                 else {
                     throw SailError("焦点、权限或屏幕已改变，本次输入已停止。")
                 }
+                // Return may already have navigated away by the key-up
+                // check, even when the initial AX query took over 80 ms.
+                if address != nil, case .key = effective, driver.pressedCount > 0 { return }
                 if let desktopTarget, let spot = effective.point {
                     let p = monitor.position(spot)
                     let current = SystemView.current(desktopOn: monitor.id).0
@@ -484,7 +505,7 @@ import SailCore
                 if case .key = item.action { beforeKey = !lastCheck.isFinite } else { beforeKey = false }
                 lastCheck = now
                 let title = beforeKey && item.isBrowserShortcut(in: expected.bundle) ? verified.browserTitleID : nil
-                let rows = title.map { _ in SystemView.windows(browser: expected.process) }
+                let rows = title != nil || address != nil ? SystemView.windows(browser: expected.process) : nil
                 let (focus, rect) = SystemView.current(visibleWindows: rows)
                 guard !focus.secure else { throw SailError("已切入受保护输入框，停止输入。") }
                 if beforeKey {
@@ -497,7 +518,14 @@ import SailCore
                         }
                     }
                 }
-                if !focus.sameWindow(as:expected) {
+                if let address, let rows {
+                    guard hardwareIsIdle, sharedDisplay == nil || sharedDisplay == monitor
+                    else { throw SailError("键鼠或共享屏幕已变化，已停止地址栏输入。") }
+                    try address.check(beforeKey ? .submit : .typing(after: prefixUnits), current: focus, in: rows,
+                                      selection: AccessibilityProbe.selection(expected: expected, addressBar: true))
+                    guard SystemView.external?.processIdentifier == expected.process, !IsSecureEventInputEnabled()
+                    else { throw SailError("地址栏焦点已切换。") }
+                } else if !focus.sameWindow(as:expected) {
                     // Never redirect, retype the prefix or resume a submitted action.
                     guard case .text = effective, prefixUnits > 0, let editorWindow,
                           sharedDisplay == monitor, automaticOperation(), hardwareIsIdle,
@@ -522,6 +550,11 @@ import SailCore
                 if count > 0 && count <= typedUnits.count { prefixUnits += typedUnits[count-1] }
                 progress(count)
             })
+        if case .text = effective {
+            reader.address = address
+        } else if case .key(let key) = effective, key.description == BrowserNavigation.address.shortcut {
+            reader.address = BrowserAddress.capture(verified)
+        }
         if let destination = item.destinationWindow, effective == .otherWindow {
             // Never request a second AXRaise to compensate for a late frame.
             for delay in [0, 25, 50, 100, 150] {
@@ -643,10 +676,16 @@ extension MacSurface: ShortRangeChecking {
         try await TextVision.inspectEditor(in: scene, verifiedUTF16: length)
     }
     public func insertionAtEnd(ofUTF16 count: Int, in focus: Focus) -> Bool {
-        guard focus.process != SystemView.thisPID,
-            SystemView.foreground?.processIdentifier == focus.process,
-            AccessibilityProbe.insertionAtEnd(ofUTF16: count, expected: focus)
+        guard focus.process != SystemView.thisPID, SystemView.foreground?.processIdentifier == focus.process
         else { return false }
+        if let address = reader.address, address.units == count, address.focus.sameWindow(as: focus),
+           address.focus.field == focus.field {
+            let rows = SystemView.windows(browser: focus.process)
+            let (now, _) = SystemView.current(visibleWindows: rows)
+            return (try? address.check(.submit, current: now, in: rows,
+                                       selection: AccessibilityProbe.selection(expected: focus, addressBar: true))) != nil
+        }
+        guard AccessibilityProbe.insertionAtEnd(ofUTF16: count, expected: focus) else { return false }
         let (now, _) = SystemView.current()
         return !now.secure && now.sameWindow(as: focus) && now.field == focus.field
     }
