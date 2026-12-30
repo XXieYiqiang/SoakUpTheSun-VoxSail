@@ -59,15 +59,11 @@ struct CommandBox: View {
                 Spacer()
                 Button("取消") { voice.cancel() }.buttonStyle(.plain)
             } else {
-                ZStack(alignment:.topLeading) {
-                    if studio.draft.isEmpty {
-                        Text(studio.nav.phase == .question ? "补充说明…" : "输入指令…")
-                            .font(.system(size:15)).foregroundStyle(Color.subtle).allowsHitTesting(false)
-                    }
-                    CommandEditor(text:$studio.draft,ticket:studio.focusTicket,size:15,
-                                  onCancel:floating ? { studio.toggleComposer() } : nil) { studio.submit() }
-                }.frame(maxWidth:.infinity)
-                 .frame(height:studio.draft.contains("\n") || studio.draft.count > (floating ? 17 : 28) ? 66 : 21)
+                CommandEditor(text: $studio.draft, ticket: studio.focusTicket,
+                              placeholder: studio.nav.phase == .question ? "补充说明…" : "输入指令…",
+                              size: 15, onCancel: floating ? { studio.toggleComposer() } : nil) { studio.submit() }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: studio.draft.contains("\n") || studio.draft.count > (floating ? 17 : 28) ? 66 : 21)
             }
             if studio.preparing {
                 CircleButton(symbol:"stop.fill",title:"停止准备",size:32) { studio.stop() }

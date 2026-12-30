@@ -3,6 +3,35 @@ import SwiftUI
 final class LineEditor: NSTextView {
     var send: (() -> Void)?
     var dismiss: (() -> Void)?
+    var placeholder = "" {
+        didSet {
+            guard oldValue != placeholder else { return }
+            setAccessibilityPlaceholderValue(placeholder)
+            needsDisplay = true
+        }
+    }
+
+    // IME pre-edit text is visible before the SwiftUI draft changes.
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard string.isEmpty, !hasMarkedText(), let font else { return }
+        (placeholder as NSString).draw(at: textContainerOrigin, withAttributes: [
+            .font: font, .foregroundColor: NSColor(Color.subtle)
+        ])
+    }
+
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        let wasEmpty = self.string.isEmpty
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+        // AppKit can invalidate only the new glyphs, leaving the rest of the hint.
+        if wasEmpty || self.string.isEmpty { needsDisplay = true }
+    }
+
+    override func unmarkText() {
+        super.unmarkText()
+        if string.isEmpty { needsDisplay = true }
+    }
+
     override func keyDown(with event: NSEvent) {
         if !hasMarkedText() {
             if (event.keyCode == 36 || event.keyCode == 76) && !event.modifierFlags.contains(.shift) {
@@ -24,6 +53,7 @@ final class LineEditor: NSTextView {
 struct CommandEditor: NSViewRepresentable {
     @Binding var text: String
     var ticket: Int
+    var placeholder: String
     var size: CGFloat = 17
     var onCancel: (() -> Void)?
     var send: () -> Void
@@ -32,7 +62,9 @@ struct CommandEditor: NSViewRepresentable {
         var lastTicket = Int.min
         init(_ owner: CommandEditor) { self.owner = owner }
         func textDidChange(_ note: Notification) {
-            if let view = note.object as? NSTextView { owner.text = view.string }
+            guard let view = note.object as? NSTextView else { return }
+            if owner.text.isEmpty != view.string.isEmpty { view.needsDisplay = true }
+            owner.text = view.string
         }
     }
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -74,10 +106,12 @@ struct CommandEditor: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         context.coordinator.owner = self
         guard let editor = scroll.documentView as? LineEditor else { return }
+        editor.placeholder = placeholder
         editor.send = send
         editor.dismiss = onCancel
         if editor.string != text && !editor.hasMarkedText() {
             editor.string = text
+            editor.needsDisplay = true
             editor.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
             editor.scrollToEndOfDocument(nil)
         }

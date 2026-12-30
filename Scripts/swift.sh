@@ -9,6 +9,10 @@ shift
 # Standalone Command Line Tools ship Swift Testing outside the SDK.
 # SwiftPM already configures both frameworks when using full Xcode.
 if [[ "$subcommand" == test ]]; then
+    # AppKit startup can block the main actor past the frame tests' deadlines.
+    if [[ "${VOXSAIL_TEST_UI:-0}" == 1 ]]; then
+        set -- --no-parallel "$@"
+    fi
     developer="$(xcode-select -p)"
     support="$developer/Library/Developer"
     if [[ -d "$support/Frameworks/Testing.framework" && ! -d "$support/Frameworks/XCTest.framework" ]]; then

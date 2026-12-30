@@ -15,7 +15,8 @@ let package = Package(
         .target(name: "MacBridge", dependencies: ["SailCore"]),
         .executableTarget(name: "VoxSail", dependencies: ["SailCore", "MacBridge"]),
         .executableTarget(name: "VoxSailTarget"),
-        .testTarget(name: "SailCoreTests", dependencies: ["SailCore", "MacBridge"])
+        .testTarget(name: "SailCoreTests", dependencies: ["SailCore", "MacBridge"]),
+        .testTarget(name: "VoxSailTests", dependencies: ["VoxSail"])
     ],
     swiftLanguageModes: [.v5]
 )
