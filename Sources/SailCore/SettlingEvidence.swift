@@ -12,6 +12,13 @@ struct SettlingEvidence {
             switch item.action {
             case .text: return .type
             case .key(let key) where key.description == "return": return .submit
+            case .key(let key) where key.focusesBrowserAddress || key.description == "command+f":
+                // The next shortcut needs a recipient, not a quiet page.
+                switch action {
+                case .launch, .otherWindow, .click(_, .single): return .observe
+                case .key(let previous) where previous.description == "command+n": return .observe
+                default: return .other
+                }
             case .click, .hover:
                 guard let chain, case .visible = NextStepWait.select(after: action, next: next, chain: chain)
                 else { return .other }
@@ -21,6 +28,37 @@ struct SettlingEvidence {
         }
     }
     private enum Effect { case focus(Spot?), input(Int), click(Spot), page }
+
+    /// Two distinct post-input observations can establish an activation or
+    /// focus change before background animation settles. This only ends the
+    /// wait; crossing a window still discards the original queued controls.
+    static func localEffect(_ action:SailAction, needs:Need, before:Snapshot,
+                            prior:Snapshot, now:Snapshot) -> String? {
+        guard prior.taken > before.taken, now.taken > prior.taken,
+              now.monitor == before.monitor, now.monitors == before.monitors,
+              now.canKeepCue(from:prior), now.browserTitleID == prior.browserTitleID,
+              !now.focus.isDesktop, now.focus.window != 0, now.focus.process > 0,
+              let box = now.windowBounds, !box.isEmpty, box.intersects(now.monitor.bounds)
+        else { return nil }
+        if needs == .observe, !now.focus.sameWindow(as:before.focus) {
+            switch action {
+            case .launch, .otherWindow, .click(_, .single): return "activation"
+            case .key(let chord) where chord.description == "command+n" || chord.description == "command+grave":
+                return "activation"
+            default: return nil
+            }
+        }
+        guard needs == .observe || needs == .type, now.sameEditor(as:prior),
+              now.focus.sameWindow(as:before.focus), now.windowBounds == before.windowBounds,
+              now.focus.field != before.focus.field || before.focus.textFocus != true,
+              case .bounds(let field) = now.focus.editorArea else { return nil }
+        switch action {
+        case .click(let point,.single) where field.contains(now.monitor.position(point)): return "focused"
+        case .key(let key) where BrowserNavigation.supports(now.focus.bundle)
+            && (key.focusesBrowserAddress || key.description == "command+f"): return "focused"
+        default: return nil
+        }
+    }
     private let effect: Effect
     private let next: Need
     private let quiet: TimeInterval

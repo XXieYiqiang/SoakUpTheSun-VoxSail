@@ -107,6 +107,14 @@ struct DragMotion {
     }
 }
 
+/// Ephemeral presentation events. These never carry a plan, screen content,
+/// typed text or an instruction back into the input path.
+package enum CursorFeedback {
+    case moved(CGPoint), pressed(CGPoint), scrolled(CGPoint), activated(CGPoint)
+
+    package static func postedByDriver(_ event: CGEvent) -> Bool { EventMark.isOurOwn(event) }
+}
+
 /// Keyboard and mouse releases are constructed and stored before their corresponding downs.
 /// Cancellation can flush the stack synchronously, even while a drag or long press is asleep.
 @MainActor final class InputDriver {
@@ -114,6 +122,7 @@ struct DragMotion {
     private let source = CGEventSource(stateID: .privateState)
     private var releases = [CGEvent]()
     private let emit: (CGEvent) -> Void
+    var cursorFeedback: ((CursorFeedback) -> Void)?
     private var lease: UUID?
     private(set) var retained: HeldInput?
     private var extending = false
@@ -149,6 +158,13 @@ struct DragMotion {
             }
         }
         emit(e)
+        guard let cursorFeedback else { return }
+        switch e.type {
+        case .mouseMoved, .leftMouseDragged, .rightMouseDragged: cursorFeedback(.moved(e.location))
+        case .leftMouseDown, .rightMouseDown: cursorFeedback(.pressed(e.location))
+        case .scrollWheel: cursorFeedback(.scrolled(e.location))
+        default: break
+        }
     }
     private func down(_ event: CGEvent, release: CGEvent) {
         releases.append(release)
@@ -186,7 +202,8 @@ struct DragMotion {
 
     func apply(
         _ action: SailAction, on display: Monitor, speed: Pace,
-        native: NativeInput? = nil,
+        native: NativeInput? = nil, keepCursor: Bool = false,
+        beforeFirstPress: (@MainActor (CGPoint) throws -> Void)? = nil,
         guardInput: @escaping @MainActor () throws -> Void,
         progress: @escaping @MainActor (Int) -> Void
     ) async throws {
@@ -227,7 +244,7 @@ struct DragMotion {
             try ensurePosition(origin)
         }
         let point: (Spot) -> CGPoint = { display.position($0) }
-        if action.point != nil || isScroll(action) { restore = readPosition() }
+        if !keepCursor && (action.point != nil || isScroll(action)) { restore = readPosition() }
         switch action {
         case .key(let combo):
             try keyDown(combo)
@@ -238,7 +255,20 @@ struct DragMotion {
             for (i, character) in text.enumerated() {
                 // Never split a composed character. Give takeover and focus
                 // changes a chance to invalidate the lease before the next one.
-                if i > 0 { try check() }
+                if i > 0 {
+                    var delayIndex = 0
+                    let settle = [12, 28, 55, 85]
+                    while true {
+                        do { try check(); break }
+                        catch EditorDelay.pending {
+                            guard delayIndex < settle.count else {
+                                throw SailError("未能确认原输入框和插入点，已保留输入进度。")
+                            }
+                            try await Task.sleep(for:.milliseconds(settle[delayIndex]))
+                            delayIndex += 1
+                        }
+                    }
+                }
                 let u = Array(String(character).utf16)
                 guard u.count <= 20 else { throw SailError("这个字符包含过长的 Unicode 组合，已停止输入。") }
                 let on = try keyEvent(0, pressed: true)
@@ -261,6 +291,11 @@ struct DragMotion {
             let short = speed != .gentle
             try move(p)
             try await delay(short ? (speed == .brisk ? 5 : 8) : 34)
+            if let beforeFirstPress {
+                try ensurePosition(p)
+                try beforeFirstPress(p)
+                try check()
+            }
             try ensurePosition(p)
             try mouseDown(p, kind: kind, sequence: 1)
             try await Task.sleep(for: .milliseconds(short ? (speed == .brisk ? 9 : 13) : 35))

@@ -31,6 +31,9 @@ enum Event {
     Failed,
     Rejected,
     NoRoute,
+    IceGap,
+    PeerGap,
+    ChannelLost,
 }
 
 const CONNECTED: u8 = 1;

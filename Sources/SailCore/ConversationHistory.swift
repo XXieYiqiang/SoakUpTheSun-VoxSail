@@ -42,12 +42,25 @@ public struct ConversationHistory: Sendable {
         let kind: String
         var revisesTargetOf: UUID?
     }
+    struct LookupEvidence:Sendable, Equatable {
+        let turn:Int
+        let admitted:String
+        let term:String
+        let supportedSuffix:Int?
+        let time:TimeInterval
+    }
     public struct Snapshot: Encodable, Sendable, Equatable {
         let tasks: [Entry]
         let device: String?
         let dialogue: [Line]
         let currentTask: UUID?
         let silenceMilliseconds: Int?
+        // Routing-only fields must never be serialized with unrelated history.
+        enum CodingKeys:String,CodingKey { case tasks, device, dialogue, currentTask, silenceMilliseconds }
+        var lookup:LookupEvidence?
+        var disputedTarget:NameAgreement.Label?
+        var disputedNameTurn: Int? = nil
+        var earlierName: String? = nil
         var recentTurns: [String] { dialogue.filter { $0.role == .user }.map(\.text) }
         var empty: Bool { tasks.isEmpty && device == nil && dialogue.isEmpty && silenceMilliseconds == nil }
         /// The utterance timer can divide a name or number. Supply a
@@ -84,6 +97,8 @@ public struct ConversationHistory: Sendable {
     private var journal = ConversationJournal()
     private var lastInput: TimeInterval?
     private var staged: (turn:Int, text:String, at:TimeInterval)?
+    var lookup:LookupEvidence?
+    var nameCheck: (turn:Int, target:NameAgreement.Label, earlier:String?, time:TimeInterval)?
     private var repair: (turn:Int, previous:UUID, at:TimeInterval)?
     private var device: (String, TimeInterval)?
     public var revision: UInt64 { journal.version }
@@ -176,8 +191,9 @@ public struct ConversationHistory: Sendable {
     static func entry(_ trip: Trip, status: String, active: Bool = false) -> Entry {
         let sensitive = privateContent(trip.goal)
         let request = active ? 192 : 360
+        let focus = trip.openGoal
         return Entry(task: trip.id, name: sensitive ? redacted : clip(trip.title, 64),
-                     request: sensitive ? redacted : ConversationExcerpt.request(trip.goal, limit: request),
+                     request: sensitive ? redacted : ConversationExcerpt.request(focus, limit: request),
                      phase: trip.phase.rawValue, count: trip.steps.count,
                      result: sensitive ? redacted : clip(trip.result.isEmpty ? status : trip.result, active ? 112 : 224),
                      notes: sensitive ? [] : facts(active ? Array(trip.notes.suffix(1)) : trip.notes),
@@ -197,8 +213,21 @@ public struct ConversationHistory: Sendable {
     private func view(_ entries: [Entry], owner: UUID?, dialogue: [Line], now: TimeInterval) -> Snapshot {
         let gap = lastInput.flatMap { (0..<Self.lifetime).contains(now - $0) ? Int((now - $0) * 1000) : nil }
         let currentDevice = device.flatMap { (0..<75).contains(now - $0.1) ? $0.0 : nil }
-        return Snapshot(tasks: entries, device: currentDevice, dialogue: dialogue,
-                        currentTask: owner, silenceMilliseconds: gap)
+        var result = Snapshot(tasks: entries, device: currentDevice, dialogue: dialogue,
+                              currentTask: owner, silenceMilliseconds: gap)
+        if let lookup, (0...15).contains(now-lookup.time), let owner,
+           let latest = dialogue.last(where:{ $0.role == .user && $0.kind == "request" }),
+           latest.task == owner, latest.turn == lookup.turn, latest.text.trimmed == lookup.admitted {
+            result.lookup = lookup
+        }
+        if let check = nameCheck, (0...15).contains(now-check.time) {
+            result.disputedNameTurn = check.turn
+            result.disputedTarget = check.target
+            if let name = check.earlier, dialogue.contains(where:{ $0.role == .user && $0.text.contains(name) }) {
+                result.earlierName = name
+            }
+        }
+        return result
     }
 
     public func snapshot(excluding current: UUID? = nil, focusing goal: String? = nil,
@@ -254,7 +283,11 @@ extension ConversationHistory.Entry {
         return (task,count,state)
     }
     public var progressSummary: String {
-        var parts = ["执行回执（仅为事实） \(phase) · \(count) 步", String(name.prefix(32))]
+        var parts = ["执行回执（仅为事实） \(phase) · \(count) 步"]
+        let latest = RequestContinuity.latest(request)
+        if !latest.isEmpty, latest != ConversationHistory.redacted {
+            parts.append("本轮 " + ConversationExcerpt.request(latest,limit:42))
+        } else if !name.isEmpty { parts.append(String(name.prefix(32))) }
         if let execution {
             let unknown = execution.states.enumerated().compactMap { $0.element == .uncertain ? String($0.offset + 1) : nil }
             if !unknown.isEmpty { parts.append("第\(unknown.joined(separator:"、"))项结果未知") }

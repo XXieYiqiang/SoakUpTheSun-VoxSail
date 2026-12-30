@@ -10,7 +10,7 @@ import Foundation
     static func tracking(_ action: SailAction) -> InputMoment? {
         switch action {
         case .hold(.modifier,_), .sustain(.modifier): return nil
-        case .click, .modifiedClick, .key, .text, .scroll, .drag, .hold, .sustain: return InputMoment()
+        case .click, .modifiedClick, .key, .text, .scroll, .drag, .hold, .sustain, .manageWorkspace: return InputMoment()
         default: return nil
         }
     }
@@ -41,6 +41,8 @@ struct SpeechDispatch {
     }
     var receipt: NavigationReceipt?
     var tabChange: ObservedTabChange?
+    // Identity only. The complete value, if any, remains in DraftFields.
+    var writtenField: (screen:UInt32, page:Int?, focus:Focus)?
     struct FollowUp {
         let dispatch: UUID
         let turn: Int

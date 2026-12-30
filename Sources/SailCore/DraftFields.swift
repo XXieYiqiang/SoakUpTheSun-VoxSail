@@ -1,5 +1,15 @@
 import Foundation
 
+// This attestation is valid only on the current snapshot, for an entire
+// editor we just populated. No editor value travels back to the caller.
+package enum EntryEvidence: String {
+    case exact, unavailable, different, selection, completion, changed
+}
+
+@MainActor package protocol OwnEntryChecking: WorkSurface {
+    func checkOwnEntry(_ expected: String, in focus: Focus) -> EntryEvidence
+}
+
 /// Text written by this task to other controls of the same window. A final
 /// submit may include all of them even though only one has keyboard focus.
 /// No accessibility value or screen image is retained.
@@ -67,13 +77,19 @@ struct DraftFields: Sendable {
         default: return false
         }
     }
+    func readingFailure(in scene: Snapshot) -> String? {
+        guard let owner, owner.sameWindow(as:scene.focus) else { return "window" }
+        guard !scene.focus.secure, scene.focus.textFocus == true else { return "focus" }
+        guard let id = owner.field, id == scene.focus.field, let active = fields[id] else { return "identity" }
+        guard scene.focus.editorArea != .unavailable else { return "geometry" }
+        guard scene.focus.editorArea.containsDraft(active.value, on:scene.monitor, words:scene.words) else {
+            return scene.words.isEmpty ? "emptyOCR" : "fieldOCR"
+        }
+        return matchesOthers(on:scene, origin:owner) ? nil : "otherFields"
+    }
+
     func verifyAll(in scene: Snapshot) throws {
-        guard let owner, owner.sameWindow(as: scene.focus), let id = owner.field,
-            id == scene.focus.field, scene.focus.textFocus == true, !scene.focus.secure,
-            let active = fields[id],
-            scene.focus.editorArea.containsDraft(active.value, on: scene.monitor, words: scene.words),
-            matchesOthers(on: scene, origin: owner)
-        else {
+        if readingFailure(in:scene) != nil {
             throw SailError("表单中有已写入的栏位无法核对，未继续提交。")
         }
     }

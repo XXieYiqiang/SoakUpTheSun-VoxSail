@@ -28,14 +28,23 @@ struct PlannerDelta {
     private var goal = ""
     static let instructions = """
 
-    续接同一任务。continued 给出各数组已提供的前缀条数，本轮从其后接读。其余数组以本轮为准。缺少 goal 时沿用原目标，goalAdded 为新增原话。按最新画面定位，按回执判断进度。
+    续接同一任务。continued 给出各数组已提供的前缀条数，本轮从其后接读。taskAges 按原顺序更新已省略历史任务的距今秒数。其余数组以本轮为准。缺少 goal 时沿用原目标，goalAdded 为新增原话。按最新画面定位，按回执判断进度。
     """
     init(_ packet:[String:Any] = [:]) {
         goal = packet["goal"] as? String ?? ""
         for (key,array) in Self.arrays(packet) { lists[key] = Prefix(array) }
         if let history = packet["conversation"] as? Map, let dialogue = history["dialogue"] as? [Any] {
             lists["dialogue"] = Prefix(dialogue)
+            if let tasks = history["tasks"] as? [Map] {
+                lists["tasks"] = Prefix(Self.facts(tasks))
+            }
         }
+    }
+
+    // Age is the only volatile field. A reordering, new outcome, revised
+    // wording, or expired receipt forces a replacement of the task list.
+    private static func facts(_ tasks:[Map]) -> [Map] {
+        tasks.map { $0.filter { $0.key != "ageSeconds" } }
     }
     private static func arrays(_ message:Map) -> [(String,[Any])] {
         ["actions","notes"].compactMap { name in (message[name] as? [Any]).map { (name,$0) } }
@@ -57,6 +66,15 @@ struct PlannerDelta {
         for (key,array) in Self.arrays(message) { message[key] = omit(key,array) }
         if var conversation = message["conversation"] as? Map, let dialogue = conversation["dialogue"] as? [Any] {
             conversation["dialogue"] = omit("dialogue",dialogue)
+            if let tasks = conversation["tasks"] as? [Map], let prior = lists["tasks"],
+               prior.count == tasks.count, prior.matches(Self.facts(tasks)) {
+                let ages = tasks.compactMap { $0["ageSeconds"] as? Int }
+                if ages.count == tasks.count {
+                    kept["tasks"] = prior.count
+                    conversation["tasks"] = [Map]()
+                    conversation["taskAges"] = ages
+                }
+            }
             message["conversation"] = conversation
         }
         message["goal"] = nil

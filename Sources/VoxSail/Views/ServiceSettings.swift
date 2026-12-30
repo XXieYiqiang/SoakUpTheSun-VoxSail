@@ -129,7 +129,7 @@ struct ServiceSettings: View {
                     }
                 }
                 if limits.streaming {
-                    OptionLine("无进展时备用请求", "自动模式按本次通话的响应速度等待 2.5 到 5 秒。最多补发一次，同一画面可能发送两次，分别计费。") {
+                    OptionLine("无进展时备用请求", "自动模式通常等待 2.5 到 5 秒。长连接发出后一直无响应时，最早约 1.85 秒启用备用。最多补发一次，同一画面可能发送两次，分别计费。") {
                         Picker("备用请求",selection:$limits.tuning.liveBackup) {
                             Text("关闭").tag(ModelTuning.Backup.fixed(0))
                             Text("自动").tag(ModelTuning.Backup.automatic)

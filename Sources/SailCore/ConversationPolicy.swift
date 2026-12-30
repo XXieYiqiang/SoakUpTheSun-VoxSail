@@ -81,8 +81,11 @@ enum ConversationExcerpt {
 struct ConversationFocus {
     private let query: String
     private let subject: String?
+    let refersBack: Bool
 
     init(_ goal: String?) {
+        let latest = RequestContinuity.latest(goal ?? "")
+        refersBack = RequestContinuity.referencesResult(latest) || SpokenContinuation.usesSelection(latest)
         let text = String((goal ?? "").suffix(256)).trimmed
         query = text
         if let start = text.firstIndex(where: { QuoteScanner.pairs[$0] != nil }),

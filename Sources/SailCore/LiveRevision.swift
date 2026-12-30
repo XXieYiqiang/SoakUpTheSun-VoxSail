@@ -36,6 +36,7 @@ public struct LiveRevision: Sendable {
     static func trailingOnly(_ value: String, after prefix: String) -> Bool {
         guard !prefix.isEmpty, value.hasPrefix(prefix), !literal(prefix) else { return false }
         return SpeechLexicon.trailingSpeech(value.dropFirst(prefix.count), after: prefix)
+            || SpokenContinuation.finishesPredicate(value, after:prefix)
     }
 
     /// An expanding utterance can keep its running task. Explicit reversals,
@@ -170,6 +171,15 @@ public struct LiveRevision: Sendable {
             return .unchanged
         }
         if Self.isCorrection(extra) || isNewDirective(extra) { return .replaced }
+        if SpeechEnvelope.courtesy(extra,head:prior) { return .unchanged }
+        // A last spoken particle can have its own scoring event. It does
+        // not replace an operation in flight. Keep literal payloads exact.
+        if ["吧","呀","啊","嘛"].contains(extra), !Self.literal(prior),
+           !prior.hasAny(["搜","查询","查找","输入","填写","写","发送","命名","叫做","名为","「","“","‘","《","【","\"","'"]),
+           !Boundary.sensitive(prior), !SpokenContinuation.needsObject(prior),
+           SpokenContinuation.afterLead(prior).hasPrefix("把") || SpeechLexicon.command.begins(SpokenContinuation.afterLead(prior)) {
+            return .unchanged
+        }
         if ScreenReference.repeatsDrawingVerb(words,after:spoken) { return .unchanged }
         if spokenSelectionEcho(extra,after:prior) { return .unchanged }
         if leftover.first.map({ "，,".contains($0) }) == true,
@@ -240,6 +250,7 @@ public struct LiveRevision: Sendable {
 struct SpeechCoverage: Sendable {
     private var read = ""
     private(set) var acted = ""
+    var observedNavigation: String?
     private(set) var launched:String?
     private var atStep = 0
 
@@ -269,22 +280,33 @@ struct SpeechCoverage: Sendable {
         atStep = step
     }
 
-    func change(for goal:String) -> [String:Any]? {
+    func change(for goal:String, excluding prefix:String = "") -> [String:Any]? {
+        guard goal.utf8.starts(with:prefix.utf8) else { return nil }
+        let offset = prefix.count
         let previous = read.isEmpty ? acted : read
         guard !previous.isEmpty || draft != nil else { return nil }
         var result:[String:Any] = ["lastInputStep":atStep, "adoptedAtStep":adoptedStep,
-            "heardThrough":max(goal.count,draft?.length ?? 0), "admittedThrough":goal.count]
+            "heardThrough":max(goal.count,draft?.length ?? 0) - offset, "admittedThrough":goal.count - offset]
         func note(_ old:String, _ name:String) {
             guard !old.isEmpty else { return }
-            if goal.hasPrefix(old) {
-                result[name] = old.count
+            if goal.hasPrefix(old), old.count >= offset {
+                result[name] = old.count - offset
             } else {
                 result["revised"] = true
             }
         }
         note(read,"readThrough")
         note(acted,"inputThrough")
-        if previous != goal, goal.hasPrefix(previous) {
+        // Distinguish what a model has seen from what has actually been
+        // sent. The observed effect of the latter is reported separately.
+        if !acted.isEmpty, goal.hasPrefix(acted), acted.count >= offset {
+            result["afterInput"] = String(goal.dropFirst(acted.count).prefix(480))
+        }
+        if let draft, draft.length > goal.count {
+            result["awaitingSpeech"] = true
+            result["turn"] = draft.turn
+        }
+        if previous.count >= offset, previous != goal, goal.hasPrefix(previous) {
             let tail = goal.dropFirst(previous.count)
             if tail.count <= 640 { result["added"] = String(tail) }
         }

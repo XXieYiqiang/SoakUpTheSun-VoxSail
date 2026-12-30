@@ -116,6 +116,7 @@ public struct Snapshot: @unchecked Sendable {
     package var otherWindow: UInt32?
     /// Ephemeral equality witness for browser navigation. Never sent to a planner.
     package var browserTitleID: Int?
+    package var verifiedTabSet: BrowserTabRoster?
     // Per-observation proof. A plain OCR or metadata snapshot cannot carry
     // over a short-fragment decision from a previous capture.
     var shortFieldVerified = false

@@ -73,14 +73,18 @@ import Foundation
     private var activeVisual = [ObjectIdentifier: PlannerTiming]()
     var slowVisualLink: Bool { visualLatency.constrained || !channel.health.usable() }
     var visualModel: String { prices.model }
+    var hedgeEnabled: Bool {
+        prices.tuning.liveBackup.enabled && meter.today.calls < prices.dailyLimit
+    }
     public var canHedge: Bool {
-        guard prices.tuning.liveBackup.enabled, meter.today.calls < prices.dailyLimit else { return false }
-        // Checked both when arming and when reserving. A queued primary,
+        guard hedgeEnabled else { return false }
+        // Check live competition only at reservation. A queued primary,
         // overlapping visual work or a tool prefix already in flight cannot
         // justify a second bill. The final usage reservation stays authoritative.
         guard let request = activeVisual.values.first else { return true }
         return activeVisual.count == 1 && request.awaitingOutput
     }
+    var automaticBackup: Bool { prices.tuning.liveBackup == .automatic }
     public var hedgeDelay: Duration {
         prices.tuning.liveBackup.delay(using: pace)
     }
@@ -142,6 +146,7 @@ import Foundation
     public func warmSession() {
         guard !warmed, attemptSocket, officialAPI else { return }
         warmed = true
+        channel.keepForCall = true
         do { try channel.open(ticket()) } catch { return }
         guard prices.tuning.warmQuick == true, meter.today.calls + 1 < prices.dailyLimit else { return }
         warm = Task { [weak self] in
@@ -155,12 +160,22 @@ import Foundation
             } catch { /* a warm-up must not fail the user's call */ }
         }
     }
+    // Overlap the transport handshake with media setup. Reopen a retired
+    // wire on speech onset. Neither path sends a model request.
+    func prepareSpeechTransport() {
+        guard officialAPI, !channel.ready, channel.count == 0,
+              activeVisual.isEmpty, attemptSocket, meter.today.calls < prices.dailyLimit else { return }
+        channel.keepForCall = true
+        try? channel.open(ticket())
+    }
+
     public func cancelPending() {
         pace = ResponsePace()
         visualLatency = ResponsePace()
         activeVisual.removeAll()
         warm?.cancel()
         warm = nil
+        channel.keepForCall = false
         channel.reset()
         branches.removeAll()
         quickRequests.cancelAll()
@@ -241,6 +256,9 @@ import Foundation
         let taskID = task.flatMap(UUID.init(uuidString:))
         timing.identify(task: taskID, turn: (link?["id"] as? String).flatMap(UUID.init(uuidString:)),
                         completed: link?["steps"] as? Int)
+        if link?["focusUpdated"] as? Bool == true {
+            LatencyTrace.record(.goalReduced,task:taskID,step:(link?["steps"] as? Int ?? 0)+1,kind:.visual)
+        }
         let screen = link?["screen"] as? String
         let linked = taskID != nil && screen != nil && link?["id"] is String
         let now = ContinuousClock.now
@@ -372,7 +390,8 @@ import Foundation
             let offered = view == .screen || view == .history ? requested.intersection(.all) : []
             menu = try PlannerTools.Route.visual(view, marks: body["editable_marks"] as? Bool == true,
                                                  workspace:offered, openingOnly:body["opening_only"] as? Bool == true,
-                                                 direct:body["direct_operation"] as? Bool == true).menu()
+                                                 direct:body["direct_operation"] as? Bool == true,
+                                                 redirect:body["alternate_route"] as? Bool == true).menu()
         } else {
             menu = nil
         }
@@ -401,14 +420,20 @@ import Foundation
             packet[officialAPI ? "max_completion_tokens" : "max_tokens"] = limit
             if officialAPI { packet["store"] = false }
         }
-        let socket = attemptSocket && ((taskID != nil && images > 0)
+        // A WebSocket and our ephemeral HTTPS client already use different
+        // transports. Reuse an idle HTTPS connection when the socket stalls.
+        // Retries and simultaneous HTTP attempts need an independent path.
+        let alternate = timing.alternate
+        let isolateHTTP = timing.isRetry || (alternate && (timing.primaryOnHTTP ||
+            activeVisual.values.contains { $0 !== timing && $0.usingHTTP }))
+        let socket = (!alternate || (timing.primaryOnHTTP && channel.ready)) && attemptSocket && ((taskID != nil && images > 0)
             || (link == nil && body["quick_tools"] as? Bool == true))
         let contextLimit = prices.tuning.contextLimit
         let imageEstimate = images * 4096
         let standalone = packet
         var ancestor:PlannerConnection.Head?
         var acceptedHead:PlannerConnection.Head?
-        if socket, channel.ready, !revised, let previous, let candidate = previous.head,
+        if socket, !alternate, channel.ready, !revised, let previous, let candidate = previous.head,
            !previous.omittedCalls, previous.calls.isEmpty || hasOutputs,
            var input = packet["input"] as? [Map] {
             // Only factor out immutable prefixes present in this exact
@@ -431,7 +456,7 @@ import Foundation
         defer {
             meter.finish(ticket, usage: usage)
         }
-        func fetchReply() async throws -> ModelReply {
+        @MainActor @Sendable func fetchReply() async throws -> ModelReply {
             try Task.checkCancellation()
             if socket {
                 do {
@@ -468,7 +493,8 @@ import Foundation
             try Task.checkCancellation()
             timing.start(.http)
             if let client = network as? PrivateTransport {
-                return try await client.fetch(outgoing, api: protocolType, update: update, steps: steps, timing: timing)
+                return try await client.fetch(outgoing, api: protocolType, update: update, steps: steps,
+                                              timing: timing, isolated:isolateHTTP)
             }
             if let steps {
                 return try await network.fetchSteps(outgoing, api: protocolType, update: update, receive: steps)
@@ -477,7 +503,12 @@ import Foundation
         }
         let reply: ModelReply
         do {
-            reply = try await fetchReply()
+            if linked, officialAPI, images > 0, network is PrivateTransport {
+                let interval = max(pace.interval, hedgeEnabled ? hedgeDelay : .zero)
+                reply = try await timing.boundSilence(interval:interval, effort:effort, planning:plan, fetchReply)
+            } else {
+                reply = try await fetchReply()
+            }
             if !reply.content.isEmpty { timing.firstResponse() }
         } catch let error as StatusFailure {
             if error.rejectedBeforeGeneration {

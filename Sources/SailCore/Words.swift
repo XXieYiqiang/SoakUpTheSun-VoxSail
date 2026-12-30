@@ -43,6 +43,20 @@ public enum ConversationCue: Equatable, Sendable {
         return true
     }
 
+    // A second burst can finish a correction even when the break itself
+    // was the last event in the previous turn. Do not reinterpret fragments.
+    package static func independentCorrection(_ words:String) -> Bool {
+        guard !words.hasAny(["接着","再","继续","然后","之前","还是","刚才","顺便","另外","也","还有","以及","如果","比如","假如","吗","?","？"]),
+              SpokenContinuation.objectPredicate(words) != nil,
+              !LocalIntent.isAsideOrRefusal(words), SpeechAct(words) == .request else { return false }
+        return true
+    }
+
+    package static func revisedRequest(_ raw:String) -> String? {
+        guard SpeechLexicon.mayInterrupt(raw[...]) else { return nil }
+        return SpeechSyntax(SpeechLexicon.controlSpelling(raw)).revisedRequest
+    }
+
     public static func hasReplacement(_ raw: String) -> Bool {
         guard SpeechLexicon.mayInterrupt(raw[...]), recognize(raw) == nil,
               SpeechSyntax(SpeechLexicon.controlSpelling(raw)).replacement else { return false }

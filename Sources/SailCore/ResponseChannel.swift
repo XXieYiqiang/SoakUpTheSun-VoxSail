@@ -198,6 +198,7 @@ import Foundation
                 try Task.checkCancellation()
                 guard current() else { throw CancellationError() }
             }
+            timing?.firstEvent()
             if !started, parentTokens != nil, ResponseChannel.missing(event) {
                 onMissing()
                 throw Problem.lostContext

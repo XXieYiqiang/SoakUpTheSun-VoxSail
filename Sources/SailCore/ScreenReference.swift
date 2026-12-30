@@ -96,7 +96,10 @@ public struct SpokenContinuation: Sendable {
     public static func preamble(_ input:String) -> Bool {
         let key = input.normalized.trimmingCharacters(in:.punctuationCharacters)
         guard !key.isEmpty, key.count <= 48 else { return false }
-        if transitionOnly(input) { return true }
+        if transitionOnly(input) || SpeechEnvelope.linking(input) { return true }
+        if key.hasAny(["呃","嗯","噢","哦"]), key.captures(#"(?:呃|嗯|哦|噢|对|那个|就是|你|帮|我|请|先|现在|[，,。]){1,16}"#) != nil {
+            return true
+        }
         return key.captures(#"(?:ok|好的?|嗯|那个|那|现在|就|请|你|帮我|帮忙|给我|麻烦|能不能|可以帮我|先|然后|再|接着|接下来|还有|并且|顺便|我想|我需要|我想要|请问|[，,。]){1,12}"#) != nil
     }
 
@@ -135,6 +138,10 @@ public struct SpokenContinuation: Sendable {
     static func afterLead(_ text:String) -> String {
         var key = text.normalized.trimmingCharacters(in:SpeechLexicon.edge)[...]
         for _ in 0..<16 {
+            if key.hasPrefix("对,") || key.hasPrefix("对，") || key.hasPrefix("对。") {
+                key = key.dropFirst(2)
+                continue
+            }
             guard let match = lead.match(key) else { break }
             key = key[match.word.endIndex...]
         }
@@ -142,8 +149,38 @@ public struct SpokenContinuation: Sendable {
     }
     private static let lead = SpeechIndex([(true,[
         "ok","好的","好","请","那","你","现在","然后","接着","接下来","再","帮我","给我","麻烦",
-        "先","去","就是","就","我说","我让你","请你","能不能","帮忙","呃","嗯","哦",",","，","。"
+        "先","去","就是","就","我说","我让你","请你","能不能","帮忙","呃","嗯","哦","噢","这样的话","那就",",","，","。"
     ])])
+
+    // In 把/将 constructions a final predicate completes the object.
+    // Keep matching independent of SpeechSyntax (it calls this parser).
+    static func objectPredicate(_ text:String) -> String? {
+        let head = afterLead(text)
+        guard head.first == "把" || head.first == "将", !LiveRevision.literal(text),
+              !head.hasAny(["不","别","禁止","无法","取消","停止","暂停","如果","比如","假设","是否","吗","？","?",
+                            "，",",","；",";","搜索","查找","改为","改成","输入"]) else { return nil }
+        var body = head.dropFirst()
+        while let last = body.last, "吧啦啊呀呢".contains(last) { body = body.dropLast() }
+        if body.hasSuffix("了"), !body.hasSuffix("关了") { body = body.dropLast() }
+        let verbs = ["圈出来","标出来","最大化","最小化","选出来","关掉","关上","关闭","关了","打开","隐藏","显示",
+                     "选中","圈出","标出","标记","放大","缩小","展开","收起","整理","合并","移开","全屏",
+                     "复制","静音","保存","清除","删掉","删除","清空","置顶","换掉","选上"]
+        guard let verb = verbs.first(where:body.hasSuffix) else { return nil }
+        let target = body.dropLast(verb.count)
+        guard target.contains(where: { $0.isLetter || $0.isNumber }),
+              !["都","全部","给我","一起","所有"].contains(String(target)) else { return nil }
+        return verb
+    }
+
+    // A late resultative suffix can finish an already admitted predicate.
+    // Require an unchanged target and a known equivalent, never arbitrary growth.
+    static func finishesPredicate(_ text:String, after prefix:String) -> Bool {
+        guard text.hasPrefix(prefix), text.count > prefix.count, text.count - prefix.count <= 6,
+              let verb = objectPredicate(text), let stem = verb.first, prefix.last == stem,
+              ["关掉","关闭","删掉","删除","选中","圈出","标出"].contains(verb),
+              text.dropFirst(prefix.count).hasPrefix(verb.dropFirst()) else { return false }
+        return text.dropFirst(prefix.count + verb.count - 1).allSatisfy { "吧啦啊呀呢了。！!，,".contains($0) }
+    }
 
     // A classification of a bare verb authorizes no object. A later, directed
     // argument for this same verb can fill the slot, never start another step.
@@ -158,14 +195,49 @@ public struct SpokenContinuation: Sendable {
         }
     }
 
+    // Test a single dependent clause. A leading object or direction alone
+    // is not an instruction. Leave quoted payloads and compound requests alone.
+    static func dependentLead(_ phrase:String) -> Bool {
+        guard phrase.count <= 100, !LiveRevision.literal(phrase) else { return false }
+        let head = afterLead(phrase)
+        guard !head.hasAny(["，",",","。","；",";","？","?","「","“"]) else { return false }
+        if head.captures(#"(?:往|向|到)(?:(?:这|那|里|外|上|下|左|右)(?:边|面|侧|头|里|儿)?)(?:去|再|帮我)?(?:搜|搜索|搜一|搜索一|搜索一下|搜一下|查找|输入|写入)?"#) != nil {
+            // A direction by itself may be a complete scrolling request.
+            return !["往上","往下","向上","向下","往左","往右","向左","向右"].contains(head)
+        }
+        if ["往","向","到"].contains(head) { return true }
+        guard head.hasPrefix("把") || head.hasPrefix("将") else { return false }
+        let object = String(head.dropFirst())
+        if object.isEmpty || object.captures(#"(?:这|那|这些|那些|所有|所有的|全部|全部的|这个|那个|第[一二三四五六七八九十0-9]*)"#) != nil { return true }
+        return ["都","全部","一起","给我","分别","统一","然后"].contains(where:object.hasSuffix)
+    }
+
+    // For an ambiguous object-first fragment wait for its predicate while
+    // speech is still growing. A scored, short but valid request may settle.
+    static func objectInProgress(_ phrase:String) -> Bool {
+        guard phrase.count <= 80, !LiveRevision.literal(phrase) else { return false }
+        let head = afterLead(phrase)
+        guard head.hasPrefix("把") || head.hasPrefix("将"),
+              !head.hasAny(["，",",","。","；",";","？","?","「","“"]),
+              objectPredicate(phrase) == nil else { return false }
+        let rest = String(head.dropFirst())
+        // Do not treat a single character inside a noun as the verb.
+        if rest.hasAny(actions) || rest.hasAny(SpeechLexicon.commands) { return false }
+        if rest.hasAny(["都","一起","全部","放大","缩小","全屏","最小化","最大化","置顶","合并","取消","隐藏","显示","整理"]) { return false }
+        return rest.captures(#".+(?:[换关开选调改移挪放拖拉删清点标圈画切翻传读念写导发给排了吧]|一下|起来|出来|下去|过去|掉)"#) == nil
+    }
+
     static func incompleteHead(_ phrase:String) -> Bool {
         let head = afterLead(phrase)
-        if objectProgress(phrase) == .missing { return true }
+        if dependentLead(phrase) || objectProgress(phrase) == .missing { return true }
         if head.hasSuffix("最") || head.hasSuffix("更") {
             guard !head.hasAny(["搜索","查询","输入","写入","发送","名字","叫做","名为","「","“"]) else { return false }
             if head.hasAny(["选择","选出","选一","挑一","挑选","比较","找出","找到","圈出","标出","筛选"]) { return true }
         }
         if pendingDestination(head) { return true }
+        // Leading acknowledgements and pauses cannot supply the object
+        // of an imperative. Classify the stripped head, retain raw speech.
+        if head.captures(#"(?:打开|启动|点开|切换到|选择|查看|搜索|搜查|查找|检索|找出|圈出|标出)(?:一下|一个|一些|新的|一个新的)?"#) != nil { return true }
         if ["一","然","接下","帮","我让","我","你","开","新","搜","查","点","点开","启动","新开","新建","选"].contains(head) { return true }
         if head.captures(#"(?:选|挑|选择|挑选|找|打开|点开|查看|切换到|点击)(?:一个|个|一条|一项|一个最|那个|这个)?(?:最+|更|新|新的|第|我的)"#) != nil { return true }
         // A trailing form of address is not a new instruction. A completed
@@ -346,6 +418,7 @@ public struct SpokenContinuation: Sendable {
         // A fresh imperative after a pause starts its own turn. A bare
         // connective must not make a stale verb its object ("关掉再关").
         if key == "再" || key == "又" || key == "另外" || key == "还要" { return nil }
+        if dependentLead(prefix), afterLead(words).hasPrefix("把") || afterLead(words).hasPrefix("将") { return nil }
         if scopeOnly(prefix),
            key.captures(#"(?:请|你|帮我|再|先|去){0,4}(?:搜|查|找|看|筛选|定位|选中|选择|标出|圈出|指出|对比|比较|检查|显示|列出).*"#) != nil {
             return prefix + words

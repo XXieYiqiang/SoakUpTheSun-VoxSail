@@ -48,7 +48,7 @@ enum RTCSignal: Sendable {
     case offer(String, partial: Bool)
     case route, secure, channel, accepted
     case message(Data)
-    case rejected, disconnected, noRoute
+    case rejected, disconnected, noRoute, iceGap, peerGap, channelLost
 }
 
 private let receiveRTC: VSReceive = { id, code, bytes, count in
@@ -67,6 +67,9 @@ private let receiveRTC: VSReceive = { id, code, bytes, count in
         signal = .message(Data(bytes:bytes,count:count))
     case VS_RTC_REJECTED: signal = .rejected
     case VS_RTC_NO_ROUTE: signal = .noRoute
+    case VS_RTC_ICE_GAP: signal = .iceGap
+    case VS_RTC_PEER_GAP: signal = .peerGap
+    case VS_RTC_CHANNEL_LOST: signal = .channelLost
     case VS_RTC_FAILED: signal = .disconnected
     default: return 0
     }

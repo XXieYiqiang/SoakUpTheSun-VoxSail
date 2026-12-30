@@ -66,8 +66,26 @@ extension Snapshot {
         return words.filter { $0.area.contains(point) || area.contains($0.area.center) }
     }
 
-    /// Only a passive reveal or a compulsory, independently verified AX
-    /// press may ignore moving background pixels. Never transfer a point
+    /// Menu titles sit above the window. A large square around one title
+    /// includes unrelated page content. This smaller witness is only valid
+    /// for a native menu press, never for a raw mouse event.
+    func stableMenuTitle(_ item:PlanItem, from old:Snapshot) -> Bool {
+        guard case .click(let point,.single) = item.action, point.valid, !item.needsPermission,
+              item.destinationWindow == nil, item.browserNavigation == nil, item.replyPin == nil,
+              !item.reuseLinkTab, !focus.isDesktop, focus.window != 0, canKeepCue(from:old),
+              browserTitleID == old.browserTitleID, let bounds = windowBounds,
+              monitor.bounds.width > 0, monitor.bounds.height > 0 else { return false }
+        let pos = monitor.position(point)
+        guard pos.y < bounds.minY, pos.y - monitor.bounds.minY < 44 else { return false }
+        let patch = Patch(around:point,width:36/monitor.bounds.width,height:14/monitor.bounds.height)
+        guard patch.valid, let cut = image?.part(patch), let tile = Luma(image:cut,maxSide:64),
+              let low = tile.pixels.min(), let high = tile.pixels.max(), Int(high)-Int(low) >= 36
+        else { return false }
+        return unchangedPixels(from:old,in:patch)
+    }
+
+    /// A context menu can also use a pixel-identical central patch on the
+    /// same named page. Never transfer a point
     /// across tabs, displays or a change of input owner.
     func tracksForegroundPoint(_ item:PlanItem, from old:Snapshot) -> Bool {
         guard !item.needsPermission, item.replyPin == nil, item.browserNavigation == nil,
@@ -79,6 +97,15 @@ extension Snapshot {
         switch item.action {
         case .hover:
             return item.target == nil
+        case .click(_, .secondary):
+            // Moving page content just below the tab strip must not veto
+            // a context click on unchanged text. Require actual detail.
+            let core = monitor.pointerArea(at:point,width:52)
+            guard BrowserNavigation.supports(focus.bundle), browserTitleID != nil,
+                  bounds.contains(core.rect(in:monitor.bounds)), let center = sample?.cropped(to:core),
+                  let low = center.pixels.min(), let high = center.pixels.max(),
+                  Int(high) - Int(low) >= 30 else { return false }
+            return unchangedPixels(from:old,pointerRegion:true,in:core)
         case .click(_, .single) where item.requiresNativePress:
             guard let name = item.target, let hit = ClickAlignment.exactHit(name,in:old),
                   hit.action == item.action, hit.target == name, alternateReading == nil,
@@ -97,11 +124,14 @@ extension Snapshot {
     func keepsRevisionTarget(_ plan:Proposal, from old:Snapshot) -> Bool {
         guard !plan.sequence, plan.instructions.count == 1,
               case .direct(let item) = plan.instructions[0],
-              item.target == nil, !item.needsPermission, item.replyPin == nil else { return false }
+              !item.needsPermission, item.replyPin == nil, item.destinationWindow == nil else { return false }
+        if case .key = item.action { return applicationRecipient(item,since:old) }
+        let focusing = StepContinuity.reusableFocus(plan.instructions[0])
+        guard item.target == nil || focusing else { return false }
         if case .hover = item.action { return tracksForegroundPoint(item,from:old) }
         guard canKeepCue(from:old), focus.window != 0, !focus.isDesktop, !old.focus.isDesktop,
               browserTitleID == old.browserTitleID, otherWindow == old.otherWindow,
-              let sample, let prior = old.sample, sample.difference(from:prior) < 0.03 else { return false }
+              let sample, let prior = old.sample, focusing || sample.difference(from:prior) < 0.03 else { return false }
         switch item.action {
         case .click(let point, .single) where point.valid:
             let area = Patch(around:point, width:max(0.16, 120 / monitor.bounds.width),

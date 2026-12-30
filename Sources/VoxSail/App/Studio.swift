@@ -54,6 +54,7 @@ import SailCore
     private var voiceContext: SpokenContext?
     private var voiceMarks: VoiceMarks?
     private var liveRevision: LiveRevision?
+    private var possibleReminder: (run:UUID, task:UUID, turn:Int, words:String)?
     private var admittedWords = ""
     let hotkeys = ShortcutManager()
     let human = HumanInput()
@@ -89,6 +90,10 @@ import SailCore
             }
             desk?.speed = preferences.pace
             if oldValue.flow != preferences.flow { desk?.cadence = preferences.flow }
+            if oldValue.showIndicators != preferences.showIndicators ||
+               oldValue.flow.pointerDiameter != preferences.flow.pointerDiameter {
+                uiRefresh?()
+            }
         }
     }
     @Published var destination: Destination = .live {
@@ -313,8 +318,25 @@ import SailCore
                 self.nav.heardMore(for:id, candidate:upcoming, turn:turn)
             }
             if case .admitted = signal, !self.call.awaitingDecision { self.nav.resolveSpeech() }
-            if case .quiet = signal, !self.call.awaitingDecision { self.nav.finishSpeaking() }
+            if case .quiet(let turn) = signal, !self.call.awaitingDecision {
+                // A shorter query may be deliberate. On silence route the
+                // exact admitted words again, after ScreenCall updates its draft.
+                if let held = self.possibleReminder, held.turn == turn {
+                    Task { @MainActor [weak self] in
+                        guard let self, let latest = possibleReminder, latest.run == held.run,
+                              latest.turn == turn, latest.task == held.task, latest.words == held.words,
+                              call.sessionID == held.run, call.speechTurn == turn, !call.hearing,
+                              !call.awaitingDecision, call.draft.trimmed == held.words.trimmed,
+                              linkedTask == held.task, nav.trip?.id == held.task, nav.running,
+                              nav.checkpoint == nil, nav.phase != .paused else { return }
+                        possibleReminder = nil
+                        localEvent(.reconsider(held.words))
+                        nav.finishSpeaking()
+                    }
+                } else { self.nav.finishSpeaking() }
+            }
             if case .speech(let turn) = signal {
+                self.possibleReminder = nil
                 self.nav.beganSpeaking(turn:turn,onset:self.call.speechOnset)
                 self.desk?.newSpeechTurn(onset:self.call.speechOnset)
                 self.nav.finishSpeaking()
@@ -1182,7 +1204,7 @@ extension Studio {
     }
 
     private func prepareSpeech(_ words:String, route:SpeechPreparation = .automatic) {
-        guard !words.isEmpty, !SpokenContinuation.preamble(words), !SpokenContinuation.scopeOnly(words),
+        guard !call.collectingArgument, !words.isEmpty, !SpokenContinuation.preamble(words), !SpokenContinuation.scopeOnly(words),
               let planner = call.sessionPlanner, let context = voiceContext,
               context.canFinishTurn(in:nav.spokenContext, lastTrip:nav.trip?.id) else { return }
         if !privatePolicy.continuousLive, context.hasTargets, route != .screen,
@@ -1195,15 +1217,19 @@ extension Studio {
             planner.discardPreviews()
             return
         }
+        var preview = privatePolicy
+        if preview.continuousLive, ScreenReference.needsScreen(words) {
+            preview.previewPositionHint = nav.positionHint(for:planner,display:preview.displayID)
+        }
         if route == .screen, let question = call.screenQuestion, !context.hasTargets,
            nav.ink.visible.isEmpty, !call.needsPlanning {
-            planner.prepareDraft(words,scene:call.latestFrame,policy:privatePolicy,route:route) { [weak self] opening in
+            planner.prepareDraft(words,scene:call.latestFrame,policy:preview,route:route) { [weak self] opening in
                 guard let self, context == nav.spokenContext, nav.ink.visible.isEmpty,
                       context.immediateRequest(opening.words)?.intent == .begin else { return }
                 call.stageVisual(opening,for:question)
             }
         } else {
-            planner.prepareDraft(words,scene:call.latestFrame,policy:privatePolicy,route:route)
+            planner.prepareDraft(words,scene:call.latestFrame,policy:preview,route:route)
         }
     }
 
@@ -1410,7 +1436,33 @@ extension Studio {
                 progressHint("正在听，准备下一步。")
             }
         case .reconsider(let heard, let correcting):
-            let raw = pendingWords(heard,commit:true,correcting:correcting)
+            possibleReminder = nil
+            if !correcting, let task = linkedTask, linkedSpeech?.turn != call.speechTurn,
+               !continuation.hasPendingScope(turn:call.speechTurn), !understanding, interpretation == nil {
+                let turn = call.speechTurn
+                switch nav.reminder(heard,task:task,turn:turn,matchesTurn:{ [weak call] in
+                    call?.commandState(for:heard,turn:turn) == .ready
+                }) {
+                case .sameRequest:
+                    nav.resolveSpeech()
+                    voiceLog.repeated()
+                    LatencyTrace.record(.revisionBatch,outcome:.unchanged,task:task,kind:.visual)
+                    call.report(.accepted)
+                    return
+                case .matchingPrefix where call.hearing:
+                    // Preserve the live request without permitting an old
+                    // action to run while the new object is still ambiguous.
+                    possibleReminder = (call.sessionID,task,call.speechTurn,heard)
+                    nav.heardMore(for:task,candidate:heard,turn:call.speechTurn)
+                    return
+                default: break
+                }
+            }
+            // Keep the full spelling for event correlation. Only the admitted
+            // replacement, never its withdrawn prefix, becomes planner input.
+            let replacement = correcting && privatePolicy.continuousLive && nav.phase != .question
+                ? ConversationCue.revisedRequest(heard) : nil
+            let raw = pendingWords(replacement ?? heard,commit:true,correcting:correcting)
             if privatePolicy.continuousLive, nav.phase != .question, !correcting, SpokenContinuation.preamble(raw) {
                 return
             }
@@ -1458,6 +1510,22 @@ extension Studio {
             clearOffer()
             admittedWords = words
             if handleDevice(words, duringCall:true) { return }
+            if privatePolicy.continuousLive, !scoped, let id = continuingTask,
+               nav.awaitingReplacement(turn:call.speechTurn),
+               (replacement != nil || ConversationCue.independentCorrection(words)),
+               voiceContext?.canFinishTurn(in:nav.spokenContext, lastTrip:id) == true,
+               nav.spokenContext.explicit(words) == nil, let model = call.sessionPlanner {
+                do {
+                    try nav.updatePrivate(words,for:id,policy:privatePolicy,planner:model,
+                                          turn:call.speechTurn,replacingRequest:true)
+                    acceptLiveAddition(words,model:model,revision:LiveRevision(trip:id,spoken:words))
+                } catch {
+                    voiceHint = error.localizedDescription
+                    voiceLog.conclude(.paused)
+                    call.report(.paused)
+                }
+                return
+            }
             if !correcting, nav.phase == .finished, let id = nav.trip?.id, let model = call.sessionPlanner,
                voiceContext?.canFinishTurn(in:nav.spokenContext,lastTrip:id) == true,
                let revision = nav.continueRecent(words,for:id,revision:liveRevision,policy:privatePolicy,planner:model,turn:call.speechTurn) {
@@ -1467,6 +1535,9 @@ extension Studio {
             if let prior = liveRevision, prior.trip == nav.trip?.id, sameTurn || nav.awaitingSpeechRevision {
                 let change = prior.compare(words)
                 if change == .unchanged {
+                    if sameTurn, !correcting, !nav.holdingForSpeech, !nav.awaitingSpeechRevision {
+                        nav.resolveSpeech()
+                    }
                     if !call.hearing { nav.finishSpeaking() }
                     // Do not resume an explicit pause on a repeated syllable.
                     // A renewed admission after an ASR rollback gets a new
@@ -1524,6 +1595,13 @@ extension Studio {
                 }
             }
             voiceLog.handoff()
+            if privatePolicy.continuousLive, preferences.mode == .automatic, !correcting,
+               linkedTask == nil, linkedSpeech?.turn != call.speechTurn, nav.trip == nil,
+               nav.checkpoint == nil, nav.phase == .stopped, call.admittedOpening == nil,
+               voiceContext?.admitsFreshRequest(words,afterParkingIn:nav.spokenContext) == true {
+                call.sessionPlanner?.discardPreviews()
+                voiceContext = nav.spokenContext
+            }
             guard voiceContext?.canFinishTurn(in:nav.spokenContext, lastTrip:nav.trip?.id) == true else {
                 voiceHint = Self.changedTask
                 voiceLog.conclude(.changed)
@@ -1596,7 +1674,7 @@ extension Studio {
             call.sessionPlanner?.abandonDrafts()
             clearOffer()
             nav.clearSpeechTarget()
-            if let task = continuingTask, nav.holdForLiveChange(of: task, turn: call.speechTurn) {
+            if let task = continuingTask, nav.holdForLiveChange(of: task, turn: call.speechTurn, interruption:true) {
                 voiceContext = nav.spokenContext
                 voiceHint = ""
             } else if nav.running, linkedTask == nav.trip?.id, nav.checkpoint == nil, nav.phase != .question {

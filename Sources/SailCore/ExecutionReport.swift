@@ -1,5 +1,49 @@
 import Foundation
 
+/// Only describe the transition. A posted shortcut or an unrelated animation
+/// must not be interpreted as completion of the user's goal.
+struct ActionEvidence: Sendable {
+    enum Change: String, Sendable {
+        case display, application, window, page, editor, control, geometry, redraw, unchanged, unknown
+        var summary: String {
+            switch self {
+            case .display: "显示器变化"
+            case .application: "前台应用切换"
+            case .window: "前台窗口切换"
+            case .page: "页面标识变化"
+            case .editor: "输入焦点变化"
+            case .control: "操作位置附近变化"
+            case .geometry: "窗口位置或大小变化"
+            case .redraw: "只观察到画面刷新，目标效果未证实"
+            case .unchanged: "未见变化，核对当前目标或换方法"
+            case .unknown: "缺少可比较的画面"
+            }
+        }
+    }
+    let step: Int
+    let kind: LatencyKind
+    let change: Change
+
+    static func inspect(_ action:SailAction, before:Snapshot, after:Snapshot,
+                        redraw:Bool, click:SpeechDispatch.ClickEffect?) -> Change {
+        let a = before.focus, b = after.focus
+        guard !b.secure, after.taken > before.taken else { return .unknown }
+        if before.monitor != after.monitor { return .display }
+        if a.process != b.process || a.bundle != b.bundle || a.launched != b.launched { return .application }
+        if !a.sameWindow(as:b) { return .window }
+        if let old = before.browserTitleID, let new = after.browserTitleID, new != old { return .page }
+        if click == .editor || (a.field != nil && b.field != nil && a.field != b.field) ||
+            (a.textFocus != nil && b.textFocus != nil && a.textFocus != b.textFocus) { return .editor }
+        if before.windowBounds != after.windowBounds { return .geometry }
+        if let point = action.point {
+            if click == .localPixels { return .control }
+            if click == nil && after.localChange(near:point,from:before,width:40) == true { return .control }
+        }
+        if redraw { return .redraw }
+        return before.sample != nil && after.sample != nil ? .unchanged : .unknown
+    }
+}
+
 /// One cell per operation of the adopted reply, in original order. No raw
 /// input, targets, or model-provided identifiers. A screen change is evidence
 /// of a change only, never proof that the intended result was achieved.

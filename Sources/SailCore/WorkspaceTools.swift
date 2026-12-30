@@ -7,7 +7,8 @@ struct WorkspaceTools: OptionSet, Hashable, Sendable {
     static let control = Self(rawValue: 1)
     static let tabs = Self(rawValue: 2)
     static let sibling = Self(rawValue: 4)
-    static let all: Self = [.control, .tabs, .sibling]
+    static let management = Self(rawValue: 8)
+    static let all: Self = [.control, .tabs, .sibling, .management]
 
     static func available(in context: PlanningContext) -> Self {
         let frame = context.scene
@@ -19,6 +20,14 @@ struct WorkspaceTools: OptionSet, Hashable, Sendable {
               !focus.secure, !Boundary.restricted(focus.bundle),
               let bounds = frame.windowBounds, frame.monitor.bounds.intersects(bounds) else { return [] }
         var tools: Self = [.control]
+        if context.trip.steps.isEmpty, let command = WorkspaceCommand(context.trip.goal) {
+            // The request builder does not have the machine's app list. Named
+            // applications are resolved locally before planning, never guessed.
+            switch command.scope {
+            case .named: break
+            case .front, .frontBrowser, .browsers: tools.insert(.management)
+            }
+        }
         if BrowserNavigation.supports(focus.bundle) { tools.insert(.tabs) }
         if let peer = frame.otherWindow, peer != 0, peer != focus.window { tools.insert(.sibling) }
         return tools
@@ -54,6 +63,8 @@ struct WorkspaceTools: OptionSet, Hashable, Sendable {
             var item = PlanItem(action)
             item.browserNavigation = operation
             return .direct(item)
+        case .manageWorkspace:
+            return .doAction(.manageWorkspace)
         case .switchWindow:
             return .doAction(.otherWindow)
         default: throw ProposalError("无法识别该窗口工具。")

@@ -8,11 +8,14 @@ public enum LatencyStage: String, Codable, Sendable, CaseIterable {
     case liveOffer, liveAnswer, mediaPath, rtcRoute, rtcHandshake, rtcEvents, rtcSession
     case turnStart, onsetToText, captureQueue, mediaQueue, audioBridge
     case decision, decisionQueue, handoff, earlyHandoff, routing, turnLinked
-    case speechJoined, speechRenewed, lateSpeech, forecastReady, forecastJoined, forecastDeclined
+    case speechJoined, speechRenewed, lateSpeech, forecastLead, forecastReady, forecastJoined, forecastDeclined
     case speechHold, speechResumed, speechPause, openingKept, revisionViewChanged, annotationPlaced
     case revisionRecaptured, revisionTargetKept, textToHandoff, onsetToAction
     case handoffToPlan, handoffToCheck, handoffToAction, userWait, turnEnd
     case requestQueue, requestBuild, socketRotation, requestStart, firstResponse, firstStep, requestEnd, fallback, retry, backup
+    case packetBuild, socketOpen, socketRTT, socketWrite, httpReused, requestDNS, requestConnect, requestTLS, requestUpload, requestWait
+    case reportedServer, firstEvent, firstGenerated, eventToContent, contentToStep, noContent
+    case backupArmed, backupSkipped, backupWon, revisionBatch, focusReused, entryRetained, goalReduced
     case run, planning, observation, preflight, dispatch, settling, replayBlocked
 
     public var belongsToCall: Bool {
@@ -106,7 +109,9 @@ public struct LatencySummary: Identifiable, Sendable {
 
     public static func recent(_ samples: [LatencySample]) -> [Self] {
         let stages: [LatencyStage] = [
-            .callLink, .onsetToText, .textToHandoff, .decision, .handoffToAction, .onsetToAction, .requestQueue, .firstResponse, .firstStep,
+            .callLink, .onsetToText, .textToHandoff, .decision, .handoffToAction, .onsetToAction,
+            .packetBuild, .requestQueue, .requestBuild, .socketOpen, .socketRTT, .socketWrite, .requestWait,
+            .firstEvent, .eventToContent, .contentToStep, .firstStep,
             .preflight, .dispatch, .settling
         ]
         var buckets = [LatencyStage:[Int]]()

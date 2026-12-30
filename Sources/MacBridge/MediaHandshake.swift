@@ -35,6 +35,7 @@ struct CaptureTransport {
     private(set) var media = false
     private(set) var events = false
     private var closed = false
+    var suspended = false
 
     mutating func connected() { if !closed { media = true } }
     mutating func opened() { if !closed { events = true } }
@@ -43,7 +44,7 @@ struct CaptureTransport {
         media = false
         events = false
     }
-    func permitsCapture(session: Bool) -> Bool { session && media && events && !closed }
+    func permitsCapture(session: Bool) -> Bool { session && media && events && !closed && !suspended }
 }
 
 /// One answer, one peer. Network selection can take several seconds before

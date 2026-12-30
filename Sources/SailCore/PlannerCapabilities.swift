@@ -8,7 +8,7 @@ enum PlannerAction: Hashable, Sendable {
     }
 
     case launch, click(Press), tap, select, hover, drag, scroll, type, shortcut, hold, sustain, release
-    case activateControl, navigateTab, switchWindow
+    case activateControl, navigateTab, switchWindow, manageWorkspace
     case locate, detail, history, display
     case draw, adjustMark, editCaption, moveMark, style, erase, restore
     case nameTask, takeNote, recordContext, route(LiveIntent)
@@ -18,7 +18,7 @@ enum PlannerAction: Hashable, Sendable {
     var family: Family {
         switch self {
         case .launch, .click, .tap, .select, .hover, .drag, .scroll, .type, .shortcut, .hold, .sustain,
-             .release, .activateControl, .navigateTab, .switchWindow: return .desktop
+             .release, .activateControl, .navigateTab, .switchWindow, .manageWorkspace: return .desktop
         case .locate, .detail, .history, .display: return .observation
         case .draw, .adjustMark, .editCaption, .moveMark, .style, .erase, .restore: return .annotation
         case .route(.pause), .batch, .delay, .watch, .waitForUser, .waitForStep, .wait, .finish, .deferToScreen:
@@ -33,6 +33,7 @@ enum PlannerAction: Hashable, Sendable {
         case .activateControl: return .control
         case .navigateTab: return .tabs
         case .switchWindow: return .sibling
+        case .manageWorkspace: return .management
         default: return nil
         }
     }
@@ -120,6 +121,7 @@ enum PlannerCapabilities {
         .init("press_control", .activateControl, "label", form: .exact),
         .init("navigate_tab", .navigateTab, "operation", form: .exact),
         .init("switch_window", .switchWindow, form: .exact),
+        .init("manage_workspace", .manageWorkspace, form: .exact),
         .init("point_out", .locate, "rect text", form: .exact),
         .init("detail", .detail, optional: "rect"), .init("past", .history, optional: "page pages"),
         .init("screen", .display, "index"),

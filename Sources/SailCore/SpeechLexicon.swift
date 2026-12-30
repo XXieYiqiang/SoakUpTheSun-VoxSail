@@ -149,6 +149,13 @@ enum SpeechLexicon {
     /// treated as particles. Never strip them from a typed or quoted value.
     static func trailingSpeech(_ text: Substring, after prefix: String) -> Bool {
         guard !text.isEmpty else { return false }
+        // A detached hesitation after a clause is not a new query suffix.
+        // Without a separator the syllable can be part of the target.
+        let separated = text.drop(while: \.isWhitespace)
+        if let first = separated.first, "，,。；;".contains(first),
+           separated.dropFirst().allSatisfy({ $0.isWhitespace || filler.contains($0) || "噢唔，,。".contains($0) }) {
+            return true
+        }
         var tail = text
         while let c = tail.first, c.isWhitespace || particles.contains(c) || filler.contains(c)
                 || "了呢，。！？、,.!?…～~".contains(c) { tail = tail.dropFirst() }
@@ -320,7 +327,12 @@ enum SpeechLexicon {
         "先别", "别点", "别按", "别动", "先不要", "先停下", "先停一下", "等一下", "等一等", "等等", "稍等",
         "停下", "停一下", "停止", "暂停", "算了", "取消", "不要", "不用了", "别执行", "先不", "别操作"
     ]
-    static let revisions = ["不对", "弄错了", "说错", "说错了", "我说错了", "搞错了", "口误", "改口", "哦不，", "哦不对"]
+    // The recognizer can repeat a syllable at a hesitation. These forms
+    // are meaningful only as a separate interjection, never inside a value.
+    static let isolatedCorrections = ["哦","噢","啊","呃",""].flatMap { prefix in
+        (prefix.isEmpty ? ["不不","不不不"] : ["不","不不","不不不"]).map { prefix + $0 }
+    }
+    static let revisions = ["不对", "弄错了", "说错", "说错了", "我说错了", "搞错了", "口误", "改口", "哦不对","噢不对"] + isolatedCorrections
     static let changes = ["改成", "改为", "改用", "换成", "换为", "还是", "应该是", "而是"]
     static let corrections = SpeechIndex([(true, brakes + revisions + changes + ["不是"])])
     static let replacement = SpeechIndex([(true, commands + changes + [

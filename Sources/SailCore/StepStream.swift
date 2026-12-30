@@ -30,7 +30,23 @@ import Foundation
     private var expandable = Set<UUID>()
     private(set) var stoppedWaiting = false
     private(set) var delivered = [SailAction]()
+    private(set) var dispatchBegan = false
+    // A consumer may already own a streamed prefix while the producer is
+    // unwinding. Publish the cause synchronously, before the last input check.
+    func invalidateBeforeDispatch(_ change:UpdatedWindow) {
+        guard active, usedPrefix, !finished, !dispatchBegan, delivered.isEmpty else { return }
+        fail(change)
+    }
+    func beginDispatch() { dispatchBegan = true }
     func record(_ action: SailAction) { delivered.append(action) }
+    var invalidation:UpdatedWindow? {
+        guard !dispatchBegan, delivered.isEmpty, case .failure(let error) = answer else { return nil }
+        return error as? UpdatedWindow
+    }
+    func stableTarget(from old:Snapshot, in current:Snapshot) -> Bool {
+        guard group == false, items.count == 1, !superseded, !hasIssue else { return false }
+        return current.matchesForecast(from:old,completed:Proposal(items,after:.observe))
+    }
     private var answer: Result<Proposal,Error>?
     private(set) var items: [Instruction] = []
     private(set) var usedPrefix = false
@@ -42,6 +58,9 @@ import Foundation
     // A newer spoken revision can still use an earlier independent opening,
     // but the older stream may no longer draw over the new target.
     var superseded = false
+    // Preserve the ability to produce one independently validated opening.
+    // A retained producer can never preview its old coordinates or hedge.
+    var prefixCandidate = false
     var replyID: UUID? { isPrivate ? winner : nil }
     var finished: Bool { answer != nil }
     var hasIssue: Bool { if case .failure = answer { return true }; return false }
@@ -258,7 +277,7 @@ import Foundation
             // Aim claims the originating response but cannot issue input.
             elect(attempt)
             if index > 0 { pulse = max(instant, pulse ?? instant) }
-            if !superseded { show?(self,index,point) }
+            if !superseded && !prefixCandidate { show?(self,index,point) }
         case .more(let index):
             if group == true, index == items.count, index < min(12, remaining),
                let lastRow, instant > lastRow { pulse = max(instant, pulse ?? instant) }

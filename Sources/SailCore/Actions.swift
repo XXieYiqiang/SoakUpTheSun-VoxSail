@@ -244,6 +244,7 @@ public enum SailAction: Hashable, Sendable {
     case webSearch(BrowserSearch)
     case visit(WebsiteVisit)
     case otherWindow
+    case manageWorkspace
     case click(Spot, Press)
     case modifiedClick(Spot, [Chord.Modifier])
     case hold(HeldInput, Int)
@@ -275,6 +276,7 @@ public enum SailAction: Hashable, Sendable {
         case .launch(let name): return "打开 " + name
         case .webSearch(let request): return request.label
         case .visit(let site): return "在默认浏览器打开 " + site.host
+        case .manageWorkspace: return "管理应用与窗口"
         case .otherWindow: return "切换到同一应用的上一个窗口"
         case .click(let p, let type): return type.title + " " + p.label
         case .modifiedClick(let p, let mods): return mods.map(\.glyph).joined() + " 点按 " + p.label
@@ -321,7 +323,7 @@ public enum SailAction: Hashable, Sendable {
     }
     public var changesDesktop: Bool {
         switch self {
-        case .launch, .webSearch, .visit, .otherWindow, .click, .modifiedClick, .hold, .sustain, .hover, .drag, .scroll, .text, .key: return true
+        case .launch, .webSearch, .visit, .otherWindow, .manageWorkspace, .click, .modifiedClick, .hold, .sustain, .hover, .drag, .scroll, .text, .key: return true
         default: return false
         }
     }
@@ -330,6 +332,7 @@ public enum SailAction: Hashable, Sendable {
         case .launch: return "macwindow"
         case .webSearch: return "magnifyingglass"
         case .visit: return "globe"
+        case .manageWorkspace: return "macwindow.badge.plus"
         case .otherWindow: return "macwindow.on.rectangle"
         case .click, .modifiedClick: return "cursorarrow.click"
         case .hold, .sustain: return "hand.point.up.left"
@@ -368,6 +371,7 @@ public struct PlanItem: Hashable, Sendable {
     /// Set only by the on-device resolver. A disappeared accessibility
     /// target must never turn into a coordinate-only tap.
     package var requiresNativePress = false
+    package var requiresMenuPress = false
     public var replyPin: Pin?
     public var isFinding = false
     var passiveWait = false

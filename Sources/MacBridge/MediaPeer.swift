@@ -24,6 +24,34 @@ import WebKit
     private var operations = [UUID: CheckedContinuation<Any?, Error>]()
     var event: ((Data) -> Void)?
     var failed: ((String) -> Void)?
+    var routeChanged: ((Bool) -> Void)?
+    private(set) var disruption: String?
+    private enum PathPart: String { case ice, peer }
+    private var missing = Set<PathPart>()
+
+    private func stalled(_ part: PathPart) {
+        let first = missing.isEmpty
+        missing.insert(part)
+        guard first else { return }
+        disruption = part.rawValue + "Gap"
+        // Startup and synthetic calls do not have a running session to resume.
+        guard let routeChanged, transport.permitsCapture(session: true), handshake == nil else {
+            transport.disconnect()
+            failed?("实时媒体线路未接通。")
+            return
+        }
+        transport.suspended = true
+        routeChanged(false)
+    }
+
+    private func recovered(_ part: PathPart? = nil) {
+        guard transport.suspended else { return }
+        if let part { missing.remove(part) } else { missing.removeAll() }
+        guard missing.isEmpty else { return }
+        transport.suspended = false
+        disruption = nil
+        routeChanged?(true)
+    }
 
     #if VOX_RTC && canImport(VoxRTC)
     private(set) var native: NativeRTC?
@@ -34,8 +62,10 @@ import WebKit
         guard !ended else { return }
         defer { changes?.yield(()) }
         switch signal {
-        case .route: receiveLink(.route)
-        case .secure: receiveLink(.secure)
+        case .iceGap: stalled(.ice)
+        case .peerGap: stalled(.peer)
+        case .route: receiveLink(.route); recovered(.ice)
+        case .secure: receiveLink(.secure); recovered(.peer)
         case .channel: receiveLink(.open)
         case .accepted: accepted = true
         case .message(let data): event?(data)
@@ -44,7 +74,9 @@ import WebKit
             transport.disconnect()
             native?.stop()
             if handshake == nil { failed?(path.routeFailure) }
-        case .offer, .disconnected, .rejected:
+        case .offer, .disconnected, .rejected, .channelLost:
+            if case .channelLost = signal { disruption = "channelClosed" }
+            else { disruption = "nativeFailure" }
             transport.disconnect()
             native?.stop()
             if case .rejected = signal { failed?("实时服务未接受共享所需的媒体通道，麦克风未启动。") }
@@ -84,6 +116,7 @@ import WebKit
         }
         if !ended {
             transport.disconnect()
+            disruption = "webProcess"
             failed?("视频组件意外关闭。")
             changes?.yield(())
         }
@@ -102,6 +135,13 @@ import WebKit
         // Only the local WebKit bridge posts dictionaries. Remote wire events
         // always arrive as strings and still go through the session decoder.
         if let progress = message.body as? [String: String] {
+            if let part = progress["gap"].flatMap(PathPart.init(rawValue:)) { stalled(part) }
+            if progress["resume"] == "ready" { recovered() }
+            if let terminal = progress["terminal"], ["channelClosed","iceFailed","peerFailed"].contains(terminal) {
+                disruption = terminal
+                transport.disconnect()
+                failed?("实时通话已断开。")
+            }
             if let raw = progress["link"], let event = LinkEvent(rawValue: raw) { receiveLink(event) }
             // Readiness can arrive out of phase order, including after the
             // first service message. Wake the waiter even for a late flag.
@@ -189,6 +229,7 @@ import WebKit
                         if case .noRoute = signal { return }
                         if case .rejected = signal { return }
                         if case .disconnected = signal { return }
+                        if case .channelLost = signal { return }
                     }
                     if let self, let link, self.native === link, !Task.isCancelled {
                         self.receiveNative(.disconnected)
@@ -327,6 +368,7 @@ import WebKit
         let stats = try await run("return await engine.stats()", [:]) as? [String: Any]
         return (stats?["audio"] as? Int ?? 0, stats?["video"] as? Int ?? 0)
     }
+    private(set) var lastAudioGapMS = 0
     /// Return the audio clock's actual queued duration, including this
     /// packet. A slow bridge must not introduce another fixed polling delay.
     @discardableResult
@@ -334,7 +376,9 @@ import WebKit
         let speed = LiveMediaPace.playbackRate(age:backlog)
         let result = try await run("return engine.play(bytes,rate,speed)",
             ["bytes":pcm.base64EncodedString(), "rate":rate, "speed":speed])
-        guard let depth = result as? Int, (0...1400).contains(depth) else { throw SailError("通话音频时钟不可用。") }
+        guard let report = result as? [String:Any], let depth = report["depth"] as? Int,
+              (0...1400).contains(depth) else { throw SailError("通话音频时钟不可用。") }
+        lastAudioGapMS = min(60_000,max(0,report["gap"] as? Int ?? 0))
         return depth
     }
     var videoDemand: LiveFilm.Demand {
@@ -432,6 +476,7 @@ import WebKit
         indicator = nil
         event = nil
         failed = nil
+        routeChanged = nil
         #if VOX_RTC && canImport(VoxRTC)
         reader?.cancel()
         reader = nil
@@ -456,7 +501,8 @@ import WebKit
         'use strict';
         const engine = (() => {
             let rtc, port, mixing, destination, screen, brush, stream, uplink, video, cursor = 0, stopped = false;
-            let monitorVideo = false;
+            let monitorVideo = false, suspended = false, mediaEpoch = 0;
+            const scheduled = new Set();
             const maxSide = \#(LiveFilm.maximumSide);
             const options = {iceServers:[],bundlePolicy:"max-bundle"};
             const sendToHost = payload => {
@@ -484,7 +530,9 @@ import WebKit
                 if (!track) throw Error("NO_MEDIA");
                 }
                 rtc = new RTCPeerConnection(options);
-                mixing = new AudioContext();
+                try {
+                    mixing = operating ? new AudioContext({latencyHint:"interactive"}) : new AudioContext();
+                } catch { mixing = new AudioContext(); }
                 destination = mixing.createMediaStreamDestination();
                 const before = mixing.currentTime;
                 await Promise.race([
@@ -502,6 +550,9 @@ import WebKit
                             mixing.createMediaStreamSource(new MediaStream([e.track])).connect(mixing.destination);
                     };
                 }
+                if (operating && "contentHint" in audio) {
+                    try { audio.contentHint = "speech"; } catch (_) { /* optional WebKit hint */ }
+                }
                 uplink = rtc.addTransceiver(audio,{direction:"sendrecv",streams:[destination.stream]});
                 if (withVideo) video = rtc.addTransceiver(track,{direction:"sendonly",streams:[stream]});
                 if (video?.setCodecPreferences && RTCRtpSender.getCapabilities) {
@@ -511,13 +562,33 @@ import WebKit
                 }
                 function progress() {
                     if (stopped) return;
-                    if (["connected","completed"].includes(rtc.iceConnectionState)) sendToHost({link:"route"});
+                    const routed = ["connected","completed"].includes(rtc.iceConnectionState);
+                    if (routed) sendToHost({link:"route"});
                     reportReady();
+                    if (suspended && routed && rtc.connectionState === "connected" &&
+                        port?.readyState === "open" && audio.readyState === "live") {
+                        suspended = false;
+                        audio.enabled = true;
+                        if (track) track.enabled = true;
+                        sendToHost({resume:"ready"});
+                    }
                 }
-                const closed = () => sendToHost("closed");
-                function stateChanged(state) {
-                    if (["failed","disconnected","closed"].includes(state)) closed();
-                    else progress();
+                const closed = () => sendToHost({terminal:"channelClosed"});
+                function stateChanged(part,state) {
+                    if (stopped) return;
+                    if (state === "closed" || state === "failed") {
+                        sendToHost({terminal:part+"Failed"});
+                    } else if (state === "disconnected") {
+                        if (suspended) return;
+                        suspended = true;
+                        ++mediaEpoch;
+                        audio.enabled = false;
+                        if (track) track.enabled = false;
+                        for (const node of scheduled) node.stop();
+                        scheduled.clear();
+                        cursor = 0;
+                        sendToHost({gap:part});
+                    } else progress();
                 }
                 function receive(data,remote) {
                     if (typeof data !== "string" || data.length >= 180000) return;
@@ -535,8 +606,8 @@ import WebKit
                     remote.onclose = closed;
                 };
                 port.onclose = closed;
-                rtc.oniceconnectionstatechange = () => stateChanged(rtc.iceConnectionState);
-                rtc.onconnectionstatechange = () => stateChanged(rtc.connectionState);
+                rtc.oniceconnectionstatechange = () => stateChanged("ice",rtc.iceConnectionState);
+                rtc.onconnectionstatechange = () => stateChanged("peer",rtc.connectionState);
                 const offer = await rtc.createOffer();
                 await rtc.setLocalDescription(offer);
                 // WebKit may never report complete after a failed mDNS registration.
@@ -602,10 +673,11 @@ import WebKit
             }
             async function show(picture,refresh) {
                 if (!video || !screen) throw Error("NO_VIDEO");
+                const epoch = mediaEpoch;
                 const bitmap = new Image();
                 bitmap.src = "data:image/jpeg;base64,"+picture;
                 await bitmap.decode();
-                if (stopped) return;
+                if (stopped || suspended || mediaEpoch !== epoch) return;
                 const scale = Math.min(1,maxSide/bitmap.width,maxSide/bitmap.height);
                 const aligned = size => Math.max(2,Math.round(size * scale / 2)*2);
                 const w = aligned(bitmap.width), h = aligned(bitmap.height);
@@ -618,6 +690,7 @@ import WebKit
             }
             function play(data,rate,speed) {
                 if (stopped) return;
+                if (suspended) return {depth:0,gap:0};
                 const raw = atob(data);
                 const length = raw.length/2;
                 const packet = mixing.createBuffer(1,length,rate);
@@ -632,13 +705,17 @@ import WebKit
                 const now = mixing.currentTime;
                 if (cursor > now + 1.2) throw Error("AUDIO_DELAY");
                 const lead = \#(LiveMediaPace.minimumLeadMS)/1000;
-                if (cursor < now+lead) cursor = now+0.012;
+                const start = cursor >= now+lead ? cursor : now+0.012;
+                const gap = cursor > 0 ? start-cursor : 0;
+                cursor = start;
                 // Every queued buffer plays in order. The sender adjusts
                 // duration only while recovering from a capture backlog.
                 source.playbackRate.value = speed;
+                source.onended = () => scheduled.delete(source);
                 source.start(cursor);
+                scheduled.add(source);
                 cursor += packet.duration / speed;
-                return Math.round((cursor-now)*1000);
+                return {depth:Math.round((cursor-now)*1000),gap:Math.round(gap*1000)};
             }
             function send(message) {
                 if (port?.readyState === "open") port.send(message);

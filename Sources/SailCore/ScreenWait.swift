@@ -8,18 +8,40 @@ struct ScreenWait: Sendable {
         let process: Int32
         let launched: Date?
         let window: UInt32
+        let page: Int?
     }
     private var owner: Owner?
+    private var observations = 0
+    private var bounded = false
+
+    private static func identity(_ scene: Snapshot) -> Owner {
+        Owner(display:scene.monitor.id,process:scene.focus.process,launched:scene.focus.launched,
+              window:scene.focus.window,page:scene.browserTitleID)
+    }
+
+    // Screen motion can come from an unrelated animation. Only a new page,
+    // window, input or goal grants another full observation interval.
+    func redirect(on scene:Snapshot) -> Bool {
+        bounded && owner == Self.identity(scene) && (expedited || unchanged > 0 || observations >= 2)
+    }
+
+    static func implicit(goal:String) -> Bool {
+        let request = RequestContinuity.latest(goal).normalized
+        return request.range(of:#"(?:等(?:待|到|它|他|她|一下|一会|几秒|[0-9一二三四五六七八九十]+[秒分])|稍等|监控|留意|盯着|观察|持续|定时|提醒|加载完|出现时|完成后|wait|monitor|until|watch)"#,
+                             options:.regularExpression) == nil
+    }
     private(set) var since: ContinuousClock.Instant?
+    private(set) var expedited = false
+    mutating func expedite() { expedited = true }
     private(set) var unchanged = 0
     private(set) var quiet: TimeInterval = 0
 
-    mutating func begin(in scene: Snapshot) {
-        let current = Owner(display: scene.monitor.id, process: scene.focus.process,
-                            launched: scene.focus.launched, window: scene.focus.window)
-        if owner != current {
+    mutating func begin(in scene: Snapshot, implicit: Bool = false) {
+        let current = Self.identity(scene)
+        if owner != current || bounded != implicit {
             self = Self()
             owner = current
+            bounded = implicit
         }
         if since == nil { since = .now }
     }
@@ -30,8 +52,11 @@ struct ScreenWait: Sendable {
     }
 
     mutating func finish(changed: Bool, observedQuiet: TimeInterval = 0) {
+        observations += 1
         if changed {
-            self = Self()
+            if !bounded { self = Self() }
+            quiet = 0
+            unchanged = 0
             return
         }
         unchanged += 1

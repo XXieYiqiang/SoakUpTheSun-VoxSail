@@ -44,6 +44,13 @@ struct SpeechCadence {
         voice = (end, now)
     }
 
+    // A lexical argument arriving in packets needs a brief gap of its
+    // own. Its deadline must not govern the first independent action.
+    var argumentInterval: Duration {
+        let middle = intervals.isEmpty ? 200 : intervals.sorted()[intervals.count/2]
+        return .milliseconds(min(420, max(190, middle + middle / 3)))
+    }
+
     func rechecks(terminal: Bool) -> SpeechRechecks {
         SpeechRechecks(intervals:intervals, terminal:terminal, silence:silence)
     }

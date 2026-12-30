@@ -15,6 +15,8 @@ public enum SpeechPreparation: Sendable {
         var allowsReplacement = true
         var offered = false
         var completed: Proposal?
+        var visualStarted: ContinuousClock.Instant?
+        var feedback = ""
     }
     struct Candidate {
         let generation = Generation()
@@ -151,6 +153,7 @@ public enum SpeechPreparation: Sendable {
             // both before they reserve work, never delay the real admission.
             guard LiveOperator.canPreview(words),
                   !SpokenContinuation.previewMissingQualifier(words),
+                  !SpokenContinuation.objectInProgress(words),
                   !LiveOpening.partialSpelling(destination,names:policy.liveApplicationNames) else {
                 if let earlier = pending, ForecastGoal.key(words).hasPrefix(earlier.key) { clearPending() }
                 return
@@ -199,8 +202,15 @@ public enum SpeechPreparation: Sendable {
         // whole burst at the existing automatic look interval so continuing
         // speech can still reach a useful first step before the verdict.
         let first = previous?.first ?? now
-        let due = route == .automatic ? now.advanced(by:.milliseconds(150)) :
-            min(first.advanced(by:.milliseconds(150)), now.advanced(by:.milliseconds(65)))
+        // Start a grounded visual lookup on this frame. For ungrounded
+        // drafts keep a fixed burst deadline even while more words arrive.
+        let grounded = route == .screen && previous == nil && candidates.isEmpty &&
+            policy.continuousLive && policy.runsDirectly &&
+            scene.map { (-0.55...0).contains($0.taken.timeIntervalSinceNow) } == true &&
+            (ClickAlignment.exactControl(words) != nil || SpokenContinuation.suppliesSelection(words) ||
+             ScreenReference.position(in:words) != nil)
+        let limit = first.advanced(by:.milliseconds(150))
+        let due = grounded ? now : route == .automatic ? limit : min(limit,now.advanced(by:.milliseconds(65)))
         pending = Pending(key:key,revision:revision,policy:policy,first:first,words:words,
                           canLaunch:canLaunch,route:route,scene:route == .words ? nil : scene,
                           onFirst:onFirst,text:route == .words)
@@ -311,7 +321,8 @@ public enum SpeechPreparation: Sendable {
         if let screen, startVisual {
             var draft = Trip(goal:words, mode:policy.mode, rehearsal:false)
             draft.planFirst = route != .screen && policy.visualIntent
-            let hint = relative ? ForecastGoal.positionHint : ""
+            let hint = relative ? (policy.previewPositionHint ?? ForecastGoal.positionHint) : ""
+            row.generation.feedback = hint
             var context = PlanningContext(trip:draft, scene:screen, feedback:hint)
             context.automaticOperation = policy.runsDirectly
             if policy.runsDirectly, policy.cadence.pipeline, planner.supportsStepStream, !relative,
@@ -336,6 +347,7 @@ public enum SpeechPreparation: Sendable {
             let generation = row.generation
             row.visual = Task { [weak planner] in
                 guard !Task.isCancelled else { return nil }
+                generation.visualStarted = .now
                 let proposal: Proposal?
                 do {
                     proposal = try await planner?.predict(preparation)
@@ -365,6 +377,17 @@ public enum SpeechPreparation: Sendable {
             candidates[i].visual = nil
         }
         candidates.removeAll { $0.quick == nil && $0.visual == nil }
+    }
+
+    // A paid forecast already includes the prior result in the conversation.
+    // Leave it on the normal admission path with all frame checks intact.
+    func hasVisual(_ words: String, revision: UInt64, policy: NavigationPolicy) -> Bool {
+        let key = ForecastGoal.key(words)
+        return candidates.contains {
+            $0.visual?.isCancelled == false && $0.generation.state != .recoverable &&
+            $0.fits(key:key, revision:revision, policy:policy) &&
+            $0.relative == ScreenReference.needsScreen(words)
+        }
     }
 
     @discardableResult func select(_ words: String, revision: UInt64, policy: NavigationPolicy) -> Bool {
@@ -402,6 +425,9 @@ public enum SpeechPreparation: Sendable {
         guard ownerTask == nil || ownerTask == id, selected.policy == ForecastPolicy(policy),
               openingID == policy.visualOpening?.request, admittedRevision == revision
         else { closeSelection(); return }
+        if ownerTask == nil, let start = selected.generation.visualStarted {
+            LatencyTrace.record(.forecastLead, LatencyTrace.ms(since:start), task:id, kind:.visual)
+        }
         ownerTask = id
     }
 
@@ -463,7 +489,7 @@ public enum SpeechPreparation: Sendable {
               current.markReview == nil, current.preparedSteps == nil, current.markup.isEmpty,
               current.historyFrames.isEmpty, current.returnView == nil, current.taskSlots.isEmpty,
               current.comparison.isEmpty, current.recalled == nil, current.crop == nil, current.missedAt == nil,
-              current.feedback.isEmpty || (candidate.relative && current.feedback == ForecastGoal.positionHint),
+              current.feedback.utf8.elementsEqual(candidate.generation.feedback.utf8),
               candidate.relative == ScreenReference.needsScreen(trip.goal),
               let before = candidate.scene, scene.taken >= before.taken, scene.image != nil,
               scene.matchesForecast(from:before,completed:local)
@@ -614,6 +640,9 @@ extension ModelPlanner {
     }
     package func canRefineScreen(_ words:String,turn:Int) -> Bool {
         forecast.canRefineScreen(words,turn:turn)
+    }
+    func hasVisualDraft(_ words:String, policy:NavigationPolicy) -> Bool {
+        forecast.hasVisual(words,revision:memory.revision,policy:policy)
     }
     public func discardPreviews() { forecast.clearPreviews() }
     public func abandonDrafts() { forecast.reset() }

@@ -161,22 +161,35 @@ public struct Boundary: Sendable {
 
     /// The approval belongs to the old scene. Changes never transfer the approval to a new target.
     public func verify(_ item: PlanItem, proposed: Snapshot, current: Snapshot, automaticEntry: Bool = false) throws {
-        try verify(item, proposed: proposed, current: current, automaticEntry: automaticEntry, reviewedEntry: nil)
+        try verify(item,proposed:proposed,current:current,automaticEntry:automaticEntry,rejected:{ _ in })
     }
 
     func verify(_ item: PlanItem, proposed: Snapshot, current: Snapshot, automaticEntry: Bool,
-                reviewedEntry: (fields: DraftFields, input: SailAction?)?) throws {
+                reviewedEntry: (fields: DraftFields, input: SailAction?)? = nil,
+                exactEntry: Bool = false,
+                rejected:(String)->Void) throws {
+        func refusal(_ reason:String, _ message:String) -> SailError {
+            rejected(reason)
+            return SailError(message)
+        }
         try validate(item.action)
         if item.action.opensApplication { return }
-        guard !current.focus.secure, !Self.restricted(current.focus.bundle) else { throw SailError("请亲自处理受保护的输入区域。") }
+        guard !current.focus.secure, !Self.restricted(current.focus.bundle) else { throw refusal("protected","请亲自处理受保护的输入区域。") }
         guard current.monitor == proposed.monitor && current.monitors == proposed.monitors else {
-            throw SailError("显示器布局发生了变化，请重新定位。")
+            throw refusal("display","显示器布局发生了变化，请重新定位。")
         }
-        guard current.focus.sameWindow(as: proposed.focus) else { throw SailError("前台窗口已更换，本步已取消。") }
+        guard current.focus.sameWindow(as: proposed.focus) else { throw refusal("window","前台窗口已更换，本步已取消。") }
+        if item.action == .manageWorkspace {
+            guard automaticEntry, current.browserTitleID == proposed.browserTitleID,
+                  current.windowBounds == proposed.windowBounds else {
+                throw refusal("recipient","应用或窗口目标发生变化，未发出操作。")
+            }
+            return
+        }
         if case .text = item.action,
             current.focus.textFocus == false || (proposed.focus.textFocus == true && current.focus.textFocus != true)
         {
-            throw SailError("焦点已离开输入框，没有发送文字。")
+            throw refusal("focus","焦点已离开输入框，没有发送文字。")
         }
         if let p = item.action.point {
             // The caller rules out held input. A control shortcut must
@@ -184,30 +197,37 @@ public struct Boundary: Sendable {
             // at delivery. Its driver never falls back to a raw click.
             if automaticEntry, proposed.browserTitleID != nil, current.browserTitleID != nil,
                current.browserTitleID != proposed.browserTitleID {
-                throw SailError("浏览器页面已变化，未沿用旧位置。")
+                throw refusal("page","浏览器页面已变化，未沿用旧位置。")
             }
             guard !current.changed(near: p, from: proposed) ||
-                  (automaticEntry && current.tracksForegroundPoint(item,from:proposed)) else {
-                throw SailError("目标附近已变化，未使用旧位置。")
+                  (automaticEntry && (current.tracksForegroundPoint(item,from:proposed) ||
+                    (item.requiresMenuPress && current.stableMenuTitle(item,from:proposed)))) else {
+                throw refusal("targetPixels","目标附近已变化，未使用旧位置。")
             }
             if case .drag(_, let to) = item.action, current.changed(near: to, from: proposed) {
-                throw SailError("拖动终点发生了变化。")
+                throw refusal("dragEnd","拖动终点发生了变化。")
             }
         } else if current.focus.field != proposed.focus.field {
-            throw SailError("输入焦点已经改变，本步已取消。")
+            throw refusal("focus","输入焦点已经改变，本步已取消。")
         } else if !current.acceptsInput(item, since: proposed, automaticEntry: automaticEntry) {
+            if exactEntry, current.sameEditor(as:proposed), case .key(let key) = item.action,
+               key.description == "return", reviewedEntry != nil { return }
             if let reviewedEntry, reviewedEntry.fields.confirmsReturn(
                 item, after: reviewedEntry.input, from: proposed, in: current) { return }
             if current.browserTitleID != proposed.browserTitleID {
-                throw SailError("当前标签页已变化，未向新页面发送按键或文字。")
+                throw refusal("page","当前标签页已变化，未向新页面发送按键或文字。")
             }
             if !current.canKeepCue(from: proposed) || current.focus.editorArea != proposed.focus.editorArea {
-                throw SailError("窗口位置或输入目标已改变，未沿用旧操作。")
+                throw refusal("recipient","窗口位置或输入目标已改变，未沿用旧操作。")
             }
             if case .key(let key) = item.action, key.key == "return" {
-                throw SailError("没能核对当前输入内容或提交目标，未按回车。")
+                throw refusal("submitTarget","没能核对当前输入内容或提交目标，未按回车。")
             }
-            throw SailError("当前操作的目标已变化，未沿用旧操作。")
+            if item.closesBrowserTab(in:current.focus.bundle) {
+                throw refusal(current.browserTitleID == nil ? "tabUnknown" : "tabReview",
+                              "未能确认还是原来的标签页，这一步没有发出。")
+            }
+            throw refusal("scene","当前操作的目标已变化，未沿用旧操作。")
         }
     }
 }
@@ -232,6 +252,23 @@ extension PlanItem {
 }
 
 extension Snapshot {
+    // Some browsers supply neither a title nor a document for a new tab.
+    // Do not treat two missing IDs or two flat, empty bands as a match.
+    // Use only a fully visible, unchanged browser header with local detail.
+    private func stableBrowserBar(since old:Snapshot, window:CGRect) -> Bool {
+        guard window.width >= 320, window.height >= 180, window.minY > monitor.bounds.minY,
+              otherWindow == old.otherWindow, let sample, let prior = old.sample,
+              sample.width == prior.width, sample.height == prior.height else { return false }
+        let header = CGRect(x:window.minX,y:window.minY,width:window.width,height:100)
+        guard monitor.bounds.contains(header) else { return false }
+        let corner = monitor.normalized(header.origin)
+        let area = Patch(corner.x,corner.y,header.width / monitor.bounds.width,header.height / monitor.bounds.height)
+        guard let a = sample.cropped(to:area), let b = prior.cropped(to:area),
+              a.width >= 64, a.height >= 12, a.difference(from:b,threshold:8) == 0,
+              let low = a.pixels.min(), let high = a.pixels.max(), Int(high) - Int(low) >= 40 else { return false }
+        return true
+    }
+
     /// Called both when advancing a sequence and immediately before dispatch.
     /// Keep the focus, tab and local target checks independent of motion
     /// elsewhere on the screen. Coordinates have their own checks above.
@@ -246,6 +283,19 @@ extension Snapshot {
         }
         if browserTitleID != old.browserTitleID, (automaticEntry || (browserTitleID != nil && old.browserTitleID != nil)),
            (focus.textFocus == true || old.focus.textFocus == true) && !browser { return false }
+        if automaticEntry, applicationRecipient(item,since:old) { return true }
+        // Window commands address the browser, not a changing video, page
+        // body or neighbouring app. Compare the actual recipient before
+        // applying the global motion heuristic for unclassified actions.
+        if browser, automaticEntry, case .key = item.action,
+           canKeepCue(from:old), focus.editorArea == old.focus.editorArea,
+           focus.process > 0, focus.window != 0, !focus.isDesktop,
+           let bounds = windowBounds, !bounds.isEmpty, bounds.intersects(monitor.bounds),
+           browserTitleID == old.browserTitleID {
+            if browserTitleID != nil { return true }
+            if item.closesBrowserTab(in:focus.bundle),
+               verifiedTabSet != nil || stableBrowserBar(since:old, window:bounds) { return true }
+        }
         if automaticEntry, stableEditor(for: item.action, since: old) { return true }
         if !significantlyDiffers(from: old) { return true }
         guard automaticEntry, !item.needsPermission, !Boundary.sensitive(item.reason),
@@ -338,6 +388,26 @@ extension NavigationPolicy {
         let latest = RequestContinuity.latest(goal)
         return LocalIntent.isAsideOrRefusal(latest) ||
             latest.normalized.hasAny(["别关","不关","不要关","不要再关","取消关闭","算了","don'tclose","don’tclose","donotclose","neverclose"])
+    }
+
+    // The plural scope is explicit, not an unlimited count. Match an
+    // entire independent instruction; qualifiers and exclusions stay out.
+    static func requestsAllTabs(_ goal:String) -> Bool {
+        let latest = RequestContinuity.latest(goal)
+        let phrase = ConversationCue.revisedRequest(latest) ?? latest
+        guard phrase.count <= 120, !declinedClose(phrase), !LiveRevision.literal(phrase),
+              !phrase.hasAny(["?","？","吗","是否","如果","除了","保留","不要","能不能","比如","我说"]) else { return false }
+        let text = SpokenContinuation.afterLead(phrase)
+        let window = #"(?:当前窗口(?:中|里|内)?的?|这个窗口(?:中|里|内)?的?)?"#
+        let target = #"(?:那个|这些|这边的?)?(?:所有|全部)的?(?:浏览器)?(?:标签页?|选项卡)"#
+        let verb = #"(?:关掉|关闭|关上|关了|关)(?:一下)?"#
+        let all = #"(?:都|全部|全)(?:都|全部)?"#
+        let patterns = [verb + window + target,
+                        "(?:把|将)?" + window + target + "(?:" + all + ")?" + verb,
+                        "(?:把|将)?" + window + "(?:浏览器)?(?:标签页?|选项卡)" + all + verb]
+        let ending = "(?:吧|了|啊|呀){0,2}"
+        return patterns.contains { text.captures($0 + ending) != nil } ||
+            text.captures(#"(?:please)?closeall(?:the)?(?:browser)?tabs(?:inthiswindow)?(?:please)?"#) != nil
     }
 
     /// Only consulted by InputRun after a close was already delivered.

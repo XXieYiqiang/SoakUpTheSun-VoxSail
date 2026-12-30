@@ -55,12 +55,12 @@ import Foundation
     }
     private func armBackup() {
         let delay = settings.tuning.retryDelay
-        guard delay > 0, reply != nil, stream?.superseded != true else { return }
+        guard delay > 0, reply != nil, stream?.superseded != true, stream?.prefixCandidate != true else { return }
         timer = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
             let attempt = UUID()
             guard let self, !Task.isCancelled, reply != nil, outstanding == 1, visible == nil,
-                  stream?.superseded != true, stream?.claimedAction != true,
+                  stream?.superseded != true, stream?.prefixCandidate != true, stream?.claimedAction != true,
                   stream?.accepts(attempt) != false else { return }
             // The original can still supply a useful prefix. An obsolete
             // prefix never gets an additional request or a budget debit.

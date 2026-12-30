@@ -21,11 +21,16 @@ import Foundation
         case closed
     }
     private enum Notice<T:Sendable>: Sendable {
-        case result(Result<T,Error>)
+        case result(Result<T,Error>, alternate:Bool)
         case alarm(Moment)
     }
     private var stage = Stage.idle
     private var began: Moment?
+    weak var primary: PlannerTiming?
+    var primaryFullFrame: Bool?
+    var secondary: PlannerTiming?
+    private(set) var thresholdMS = 0
+    private(set) var secondaryWon = false
     private(set) var firstOutput: Duration?
     func receivedOutput() {
         guard let began, firstOutput == nil else { return }
@@ -34,7 +39,8 @@ import Foundation
         stage = .responding
     }
     func activity() {
-        if case .listening = stage { stage = .listening(now()) }
+        // Status updates alone cannot slide the deadline indefinitely.
+        if case .listening = stage, let began { stage = .listening(min(now(),began + .milliseconds(300))) }
     }
     func onProgress(_ progress:PlanProgress) {
         if progress.isSketch || progress.marker != nil || !progress.pins.isEmpty { receivedOutput() }
@@ -43,11 +49,18 @@ import Foundation
 
     func first<T: Sendable>(
         after delay: Duration = .milliseconds(ResponsePace.minimum),
+        checkSilence: Bool = false,
+        temporarilyBusy: @escaping @MainActor @Sendable () -> Bool = { false },
         reserve: @escaping @MainActor @Sendable () throws -> Void,
         run: @escaping @MainActor @Sendable () async throws -> T
     ) async throws -> T {
         guard case .idle = stage else { throw CancellationError() }
         try Task.checkCancellation()
+        // Give a completely silent transport a head start on the HTTP
+        // handshake. Once acknowledged, use the normal generation deadline.
+        let probe = checkSilence ? min(delay,.milliseconds(1850)) : delay
+        let parts = probe.components
+        thresholdMS = Int(parts.seconds*1000 + parts.attoseconds/1_000_000_000_000_000)
         defer { stage = .closed }
         return try await withThrowingTaskGroup(of: Notice<T>.self) { group in
             // Arm the clock from inside the primary job. Main actor queue
@@ -68,14 +81,14 @@ import Foundation
                     try Task.checkCancellation()
                     let value = try await run()
                     try Task.checkCancellation()
-                    return .result(.success(value))
-                } catch { return .result(.failure(error)) }
+                    return .result(.success(value),alternate:!primary)
+                } catch { return .result(.failure(error),alternate:!primary) }
             }
             let sleep = wait
             group.addTask { await attempt(true) }
             group.addTask {
                 for await start in origin {
-                    let due = start.advanced(by:delay)
+                    let due = start.advanced(by:probe)
                     try await sleep(due)
                     return .alarm(due)
                 }
@@ -83,13 +96,15 @@ import Foundation
             }
             defer { group.cancelAll() }
             var live = 1
+            var retryUntil: Moment?
             var failure: Error?
             while let event = try await group.next() {
                 try Task.checkCancellation()
                 switch event {
                 case .alarm(let due):
                     guard case .listening(let mostRecent) = stage else { continue }
-                    let updated = mostRecent.advanced(by:delay)
+                    let silent = checkSilence && primary?.silentAfterWrite(at:now(),for:.milliseconds(1750)) == true
+                    let updated = mostRecent.advanced(by:silent ? probe : delay)
                     if updated > due && updated > now() {
                         group.addTask {
                             try await sleep(updated)
@@ -97,14 +112,32 @@ import Foundation
                         }
                         continue
                     }
+                    // A speech decision or the tail of a cancelled producer
+                    // can briefly hold the slot. Recheck availability for at
+                    // most one prefix lifetime. Only reserve once, below.
+                    if temporarilyBusy() {
+                        let start = now()
+                        let limit = retryUntil ?? start.advanced(by:SpeechFlights.prefixLifetime)
+                        retryUntil = limit
+                        if start < limit {
+                            let again = min(limit,start.advanced(by:.milliseconds(200)))
+                            group.addTask {
+                                try await sleep(again)
+                                return .alarm(again)
+                            }
+                            continue
+                        }
+                    }
                     // Check and reserve on the same actor turn as admission.
                     // A denied backup never invalidates a valid first attempt.
                     do { try reserve() } catch { continue }
                     stage = .paired
                     live += 1
                     group.addTask { await attempt(false) }
-                case .result(.success(let value)): return value
-                case .result(.failure(let error)):
+                case .result(.success(let value),let alternate):
+                    secondaryWon = alternate
+                    return value
+                case .result(.failure(let error),_):
                     live -= 1
                     if failure == nil || failure is CancellationError { failure = error }
                     if live == 0 { throw failure ?? error }
@@ -309,6 +342,7 @@ extension Proposal {
 /// One observation, several admitted prefixes, one consumer. Each producer
 /// owns its stream. Nothing from a losing stream enters the execution queue.
 @MainActor final class SpeechFlights {
+    static let prefixLifetime = Duration.milliseconds(ResponsePace.minimum / 2)
     struct Request: Sendable {
         let goal: String
         let think: Bool
@@ -350,21 +384,25 @@ extension Proposal {
     typealias Work = @MainActor (Request, StepStream?) async throws -> FirstAction.Choice
     private var jobs = [UUID:Task<Void,Never>]()
     private var streams = [UUID:StepStream]()
-    private var order = [(id:UUID, goal:String)]()
+    private var order = [(id:UUID, request:Request, started:ContinuousClock.Instant)]()
     private let template:StepStream?
     private var reply: CheckedContinuation<Winner, Error>?
     private var deferred: Request?
     private var deferredSince: ContinuousClock.Instant?
     private var flushJob: Task<Void,Never>?
     private var joiningObservation = false
+    private var joiningArgument = false
+    private let batchTask: UUID?
+    private var prefixLease: (id:UUID, timer:Task<Void,Never>)?
     private let seed: StepStream?
     private let reserve: @MainActor () throws -> Void
     private let revised: Work
     private var started = false
     private(set) var latest: Request
 
-    init(_ initial:Request, stream:StepStream?, reserve:@escaping @MainActor () throws -> Void,
+    init(_ initial:Request, stream:StepStream?, task:UUID? = nil, reserve:@escaping @MainActor () throws -> Void,
          revised:@escaping Work) {
+        batchTask = task
         latest = initial
         seed = stream
         template = stream?.sibling()
@@ -389,10 +427,22 @@ extension Proposal {
         let request = Request(goal: goal, think: think, turn: turn)
         if let previous = latest.turn, let turn, turn < previous { return false }
         if latest.matches(request) { return true }
-        guard LiveRevision.continues(goal,after:latest.goal),
+        let sameTurn = turn != nil && turn == latest.turn
+        let extending = sameTurn && PlanningFocus.growing(goal,after:latest.goal)
+        guard extending || LiveRevision.continues(goal,after:latest.goal),
               !Boundary.sensitive(goal), !LocalIntent.isAsideOrRefusal(goal) else { return false }
         let earlier = latest
-        for stream in streams.values { stream.superseded = true }
+        // Keep one producer for a still valid opening. Its coordinates
+        // cannot be previewed and completion clips the rest of the plan.
+        let eligible = order.reversed().filter { entry in
+            jobs[entry.id] != nil && streams[entry.id]?.superseded != true &&
+                Self.reusable(entry.request, for:request)
+        }
+        let retained = eligible.first(where: { streams[$0.id]?.claimedAction == true }) ?? eligible.first
+        for (id,stream) in streams {
+            stream.prefixCandidate = id == retained?.id
+            if !stream.prefixCandidate { stream.superseded = true }
+        }
         latest = request
         deferred = latest
         flushJob?.cancel()
@@ -403,7 +453,52 @@ extension Proposal {
         // A continuous speaker can still make progress without trailing silence.
         let wasJoining = joiningObservation
         joiningObservation = false
-        if case .added = LiveRevision.compare(goal,after:earlier.goal) {
+        let tail = RequestContinuity.latest(goal)
+        let growth = String(goal.dropFirst(earlier.goal.count)).trimmed
+        // A partial argument owns one replaceable slot, not a network request
+        // per syllable. An independent clause or correction never waits here.
+        let subjectGrowing = sameTurn && SpokenSubject.changing(goal,after:earlier.goal)
+        let query = subjectGrowing || (extending && PlanningFocus.Search(tail) != nil)
+        joiningArgument = (extending || subjectGrowing) && (query || (speaking && !wasJoining && !request.extendsObservation(earlier)
+            && growth.count <= 5 && growth.allSatisfy { $0.isLetter || $0.isNumber }
+            && !SpeechLexicon.command.begins(growth) && !SpeechLexicon.link.begins(growth)))
+        if let kept = retained, speaking, sameTurn,
+           kept.started.duration(to:.now) < Self.prefixLifetime {
+            // Only the latest tail is pending. Speech cannot move this
+            // deadline. A first action, a failure or quiet ends it early.
+            joiningObservation = true
+            let start = deferredSince ?? .now
+            deferredSince = start
+            scheduleFlush(at:min(kept.started.advanced(by:Self.prefixLifetime),
+                                 start.advanced(by:.milliseconds(streams[kept.id]?.claimedAction == true ? 150 : 310))))
+            return true
+        }
+        if joiningArgument && (subjectGrowing || !LiveRevision.hasFollowup(tail)) {
+            let now = ContinuousClock.now
+            let first = deferredSince ?? now
+            deferredSince = first
+            // One coalescing slot per burst, independently of the first
+            // goal. The quiet callback flushes a completed object immediately.
+            let useful = !jobs.isEmpty && order.contains { request.retains($0.request.goal)
+                || PlanningFocus.fieldExtension(goal,after:$0.request.goal) }
+            let budget = query ? (useful ? 840 : 610) : 480
+            let settle = speaking && query ? (useful ? 310 : 235) : 145
+            let limit = first.advanced(by:.milliseconds(budget))
+            let due = min(limit,now.advanced(by:.milliseconds(settle)))
+            scheduleFlush(at:due)
+        } else if let inFlight = order.last(where: { entry in
+                    request.retains(entry.request.goal) && !LiveOpening.unfinished(entry.request.goal)
+                        && !SpokenContinuation.needsObject(entry.request.goal)
+                        && !LiveRevision.literal(entry.request.goal) && !Boundary.sensitive(entry.request.goal)
+                }), jobs[inFlight.id] != nil, streams[inFlight.id]?.claimedAction == true {
+            // A usable first action was already claimed. Let the existing
+            // producer finish the handoff before reserving a second request.
+            // A malformed prefix falls through immediately in complete().
+            joiningObservation = true
+            let start = deferredSince ?? .now
+            deferredSince = start
+            scheduleFlush(at:start.advanced(by:.milliseconds(150)))
+        } else if case .added = LiveRevision.compare(goal,after:earlier.goal) {
             flush()
         } else if wasJoining || (turn != nil && earlier.turn != turn) {
             // A second accepted extension closes the pair. A separate
@@ -416,21 +511,35 @@ extension Proposal {
             joiningObservation = speaking && !jobs.isEmpty && request.extendsObservation(earlier)
             let maximum = first.advanced(by:.milliseconds(480))
             let due = joiningObservation ? maximum : min(maximum,now.advanced(by:.milliseconds(150)))
-            flushJob = Task { [weak self] in
-                do { try await Task.sleep(until:due,clock:.continuous) } catch { return }
-                guard !Task.isCancelled, let self else { return }
-                self.flushJob = nil
-                self.flush()
-            }
+            scheduleFlush(at:due)
         }
         return true
+    }
+
+    private static func reusable(_ previous:Request, for request:Request) -> Bool {
+        guard !Boundary.sensitive(previous.goal), !LiveRevision.literal(previous.goal),
+              !LocalIntent.isAsideOrRefusal(previous.goal) else { return false }
+        if PlanningFocus.fieldExtension(request.goal,after:previous.goal) {
+            return previous.turn != nil && previous.turn == request.turn && previous.think == request.think
+        }
+        return !SpokenContinuation.needsObject(previous.goal) &&
+            !LiveOpening.unfinished(previous.goal) && request.retains(previous.goal)
+    }
+
+    private func scheduleFlush(at due:ContinuousClock.Instant) {
+        flushJob = Task { [weak self] in
+            do { try await Task.sleep(until:due,clock:.continuous) } catch { return }
+            guard !Task.isCancelled, let self else { return }
+            self.flushJob = nil
+            self.flush()
+        }
     }
 
     // End the short word-pair window as soon as its reason disappears.
     // A cancelled timer may still resume, so its cancellation check above
     // is also needed when the same speaker starts a new pair immediately.
     func endObservationJoin() {
-        guard joiningObservation else { return }
+        guard joiningObservation || joiningArgument else { return }
         joiningObservation = false
         flushJob?.cancel()
         flushJob = nil
@@ -440,20 +549,39 @@ extension Proposal {
     private func flush() {
         guard reply != nil, let request = deferred, flushJob == nil else { return }
         joiningObservation = false
-        // The consumer has not issued any action yet. A producer that cannot
-        // supply a valid opening for this committed spelling cannot win.
-        // Retire it before reserving the replacement (also for non-streaming
-        // transports). An unsent spelling never cancels a useful prefix.
-        for entry in order where !request.retains(entry.goal) {
-            retire(entry.id)
+        if joiningArgument, let start = deferredSince {
+            LatencyTrace.record(.revisionBatch,LatencyTrace.ms(since:start),task:batchTask,kind:.visual)
         }
-        // Keep the earliest independent opening and the most recent work.
-        // Do not strand the final instruction behind three slow prefixes.
-        if jobs.count >= 3,
-           let middle = order.dropFirst().dropLast().first(where: { streams[$0.id]?.claimedAction != true }) {
-            retire(middle.id)
+        joiningArgument = false
+        // Only one older producer can contribute the independent first
+        // action. Prefer a claimed action, otherwise the most recent useful
+        // producer. Its original start bounds how long it can compete with
+        // the final request, including any HTTP sibling it already started.
+        let now = ContinuousClock.now
+        let candidates = order.reversed().filter { entry in
+            let prior = entry.request
+            if streams[entry.id]?.claimedAction != true &&
+               entry.started.duration(to:now) >= .milliseconds(ResponsePace.minimum) { return false }
+            return streams[entry.id]?.superseded != true && Self.reusable(prior,for:request)
         }
-        guard jobs.count < 3 else { return }
+        let kept = candidates.first(where:{ streams[$0.id]?.claimedAction == true }) ?? candidates.first
+        for entry in order where entry.id != kept?.id { retire(entry.id) }
+        if prefixLease?.id != kept?.id {
+            prefixLease?.timer.cancel()
+            prefixLease = nil
+            if let kept {
+                let id = kept.id
+                let until = min(now + Self.prefixLifetime,
+                                max(now + .milliseconds(150),kept.started + .milliseconds(ResponsePace.minimum)))
+                let timer = Task { @MainActor [weak self] in
+                    do { try await Task.sleep(until:until,clock:.continuous) } catch { return }
+                    guard !Task.isCancelled, let self, self.prefixLease?.id == id else { return }
+                    self.prefixLease = nil
+                    if self.jobs[id] != nil { self.retire(id) }
+                }
+                prefixLease = (id,timer)
+            }
+        }
         deferred = nil
         deferredSince = nil
         launch(request)
@@ -471,7 +599,7 @@ extension Proposal {
         if original == nil {
             do { try reserve() } catch { cancel(); return }
         }
-        order.append((id,request.goal))
+        order.append((id,request,.now))
         streams[id] = stream
         stream?.onClaim = { [weak self] in self?.claim(id,request) }
         let work = original ?? revised
@@ -496,10 +624,10 @@ extension Proposal {
     /// step actionable. An ASR correction or extending a literal cannot.
     private func independentOpening(_ choice:FirstAction.Choice, from goal:String,
                                     stream:StepStream?) -> FirstAction.Choice? {
+        let fieldOnly = PlanningFocus.fieldExtension(latest.goal,after:goal)
         guard !Boundary.sensitive(goal), !LiveRevision.literal(goal),
-              !SpokenContinuation.needsObject(goal), !LiveOpening.unfinished(goal),
-              !LocalIntent.isAsideOrRefusal(goal), latest.retains(goal),
-              stream?.hasIssue != true else { return nil }
+              fieldOnly || (!SpokenContinuation.needsObject(goal) && !LiveOpening.unfinished(goal) && latest.retains(goal)),
+              !LocalIntent.isAsideOrRefusal(goal), stream?.hasIssue != true else { return nil }
         let first: Instruction
         switch choice {
         case .overlay: return nil
@@ -513,7 +641,15 @@ extension Proposal {
             } else if plan.instructions.count != 1 { return nil }
             first = item
         }
-        guard case .direct(let step) = first else { return nil }
+        guard case .direct(let step) = first, !step.needsPermission, step.replyPin == nil,
+              step.destinationWindow == nil, !Boundary.sensitive(step.target ?? "") else { return nil }
+        if fieldOnly {
+            // Never infer field identity from coordinates alone. A submit
+            // button, an unlabelled click and all text/keys remain ineligible.
+            guard case .visual = choice, StepContinuity.reusableFocus(first) else { return nil }
+            LatencyTrace.record(.focusReused,task:batchTask,kind:.click)
+            return .visual(Proposal([first],after:.observe))
+        }
         switch step.action {
         case .launch, .scroll, .hover, .click: break
         case .key(let key) where ["command+l","command+f","command+t","command+n"].contains(key.description): break
@@ -529,11 +665,18 @@ extension Proposal {
         guard jobs.removeValue(forKey:id) != nil, let reply else { return }
         order.removeAll { $0.id == id }
         let stream = streams.removeValue(forKey:id)
+        if prefixLease?.id == id {
+            prefixLease?.timer.cancel()
+            prefixLease = nil
+        }
         if !request.matches(latest) {
-            guard case .success(let value) = result,
+            guard case .success(let value) = result, stream?.superseded != true,
+                  Self.reusable(request,for:latest),
                   let first = independentOpening(value,from:request.goal,stream:stream) else {
                 stream?.cancel()
-                if jobs.isEmpty && joiningObservation { endObservationJoin() } else { flush() }
+                if joiningObservation && !order.contains(where: { Self.reusable($0.request,for:latest) }) {
+                    endObservationJoin()
+                } else { flush() }
                 return
             }
             self.reply = nil
@@ -555,6 +698,9 @@ extension Proposal {
 
     func cancel() {
         started = true
+        prefixLease?.timer.cancel()
+        prefixLease = nil
+        joiningArgument = false
         joiningObservation = false
         flushJob?.cancel()
         flushJob = nil

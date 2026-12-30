@@ -114,6 +114,23 @@ public struct SpokenContext: Sendable, Equatable {
         return offer(words,.uncertain)
     }
 
+    // A dispatched click can lose its window while a new utterance is
+    // still being scored. It can no longer own that utterance. Rebind only
+    // a self-contained fresh request, never an approval or shelf selection.
+    package func admitsFreshRequest(_ words:String, afterParkingIn other:Self) -> Bool {
+        guard let current, other.current == nil, other.phase == .stopped,
+              other.choices[.previous] == current, choices[.previous] != current,
+              [.planning,.reading,.verifying,.performing,.waiting].contains(phase),
+              SpeechAct(words) == .request, !Boundary.sensitive(words),
+              !SpokenContinuation.preamble(words), !SpokenContinuation.needsObject(words),
+              !LiveRevision.literal(words), !LiveRevision.isCorrection(words),
+              !other.choices.changed(words,since:choices),
+              other.immediateRequest(words,continuous:true)?.intent == .begin else { return false }
+        let body = SpokenContinuation.afterLead(words)
+        return SpeechLexicon.command.begins(body) || PlanningFocus.Search(words) != nil ||
+            body.captures(#"(?:往|向|在|从).{1,40}?(?:搜索|查找|查阅|查看|找出|比较|列出).+"#) != nil
+    }
+
     public func canFinishTurn(in other: Self, lastTrip: UUID?) -> Bool {
         // The preceding task may finish while the next sentence is spoken.
         // This should add context, not reject the continuation as a changed task.

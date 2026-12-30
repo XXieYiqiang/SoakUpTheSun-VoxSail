@@ -48,6 +48,28 @@ enum ControlActivation {
         kAXMenuButtonRole, kAXMenuItemRole, "AXLink"
     ]
 
+    // Short-lived identity for the gap between a cursor move and button-down.
+    // Use the actual control, not its colour, hover decoration or text.
+    static func pointerControl(at p:CGPoint, in focus:Focus) -> AXUIElement? {
+        let app = AXUIElementCreateApplication(focus.process)
+        AXUIElementSetMessagingTimeout(app,0.025)
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(app,Float(p.x),Float(p.y),&hit) == .success,
+              var node = hit else { return nil }
+        for _ in 0..<3 {
+            var owner:pid_t = 0
+            guard AXUIElementGetPid(node,&owner) == .success, owner == focus.process else { return nil }
+            AXUIElementSetMessagingTimeout(node,0.025)
+            guard let role = AccessibilityProbe.attribute(node,kAXRoleAttribute) as? String else { return nil }
+            if roles.contains(role) || role == "AXTabButton" { return node }
+            guard role == kAXStaticTextRole || role == kAXImageRole,
+                  let parent = AccessibilityProbe.attribute(node,kAXParentAttribute),
+                  CFGetTypeID(parent) == AXUIElementGetTypeID() else { return nil }
+            node = parent as! AXUIElement
+        }
+        return nil
+    }
+
     private static func eligible(_ element: AXUIElement, pid: pid_t) throws -> String? {
         var owner: pid_t = 0
         guard AXUIElementGetPid(element, &owner) == .success, owner == pid else {

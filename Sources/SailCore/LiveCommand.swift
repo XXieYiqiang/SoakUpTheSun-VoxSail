@@ -8,6 +8,7 @@ package struct LiveCommand {
     let instruction: Instruction
     let requiredBrowser: BrowserSearch.Browser?
     private(set) var completedSearchClause: String? = nil
+    private(set) var workspace: WorkspaceCommand? = nil
 
     /// Permit a complete leading query with an independently actionable
     /// second clause. The admission still belongs to the entire utterance.
@@ -85,6 +86,7 @@ package struct LiveCommand {
             switch step.action {
             case .webSearch: return completedSearchClause != nil && !unresolved
             case .scroll: return true
+            case .manageWorkspace: return !unresolved && workspace?.permitsDispatch(state) == true
             case .key:
                 guard let operation = step.browserNavigation else { return false }
                 // "新开一个浏览器" can still grow into "浏览器标签页".
@@ -98,6 +100,10 @@ package struct LiveCommand {
     @MainActor
     static func resolve(_ words: String, in window: BrowserChecking, previous: BrowserSearch.Browser?,
                         provider: BrowserSearch.Provider, afterOpening: Bool) -> Self? {
+        if !afterOpening, let command = WorkspaceCommand(words),
+           (window as? any WorkspaceManaging)?.supportsWorkspace(command) == true {
+            return Self(instruction:.doAction(.manageWorkspace), requiredBrowser:nil, workspace:command)
+        }
         guard (2...180).contains(words.count), !words.contains(where: \.isNewline),
               !Boundary.sensitive(words), !LocalIntent.isAsideOrRefusal(words),
               !ConversationCue.hasReplacement(words), !words.hasAny(["如果", "比如", "例如", "假设", "能不能", "?", "？"])
@@ -107,7 +113,11 @@ package struct LiveCommand {
             // Only the configured provider may receive a literal query.
             // Preserve page scope, quoted text and further instructions for
             // the visual planner, even when a browser was just launched.
-            guard clause.acceptsWebQuery(provider) else { return nil }
+            // Short mixed-script names can be a phonetic transcription.
+            // Keep the local route for explicit spellings and ordinary terms.
+            guard clause.acceptsWebQuery(provider),
+                  !(SpokenSubject.mixedSpelling(clause.query) && SpokenSubject(words) != nil)
+            else { return nil }
             let inherited = previous.flatMap { window.browserIsFrontmost($0) ? $0 : nil }
             if afterOpening, inherited == nil || (!clause.genericBrowser && clause.browser != inherited) { return nil }
             let desktop = clause.browser == nil && previous == nil && window.desktopLaunchNames?.contains("浏览器") == true
@@ -138,10 +148,33 @@ package struct LiveCommand {
             step.browserNavigation = operation
             return Self(instruction:.direct(step), requiredBrowser:browser)
         }
+        guard window.desktopLaunchNames == nil, let step = scrolling(words) else { return nil }
+        return Self(instruction:step,requiredBrowser:nil)
+    }
+
+    // This only claims the spelling for the ordinary dispatcher. The dispatcher
+    // resolves against the actual front window again before posting input.
+    package static func reversibleOpening(_ words: String, on scene: Snapshot) -> Bool {
+        guard !scene.focus.isDesktop, !scene.focus.secure, scene.focus.window != 0,
+              !Boundary.restricted(scene.focus.bundle), !Boundary.sensitive(words),
+              !LiveRevision.literal(words), !LiveRevision.isCorrection(words),
+              !LocalIntent.isAsideOrRefusal(words), !ConversationCue.hasReplacement(words),
+              !words.hasAny(["如果","假如","假设","比如","例如","能不能","或者","还是","?","？"])
+        else { return false }
+        if let command = WorkspaceCommand(words), command.reversibleInFront {
+            return command.scope == .front || BrowserNavigation.supports(scene.focus.bundle)
+        }
+        if let op = navigation(words), BrowserNavigation.supports(scene.focus.bundle) {
+            return [.address, .find, .previous, .next, .newTab].contains(op)
+        }
+        return scrolling(words) != nil
+    }
+
+    private static func scrolling(_ words: String) -> Instruction? {
         guard let command = standalone(words), command.hasAny(["滚", "滑", "翻", "scroll"]),
               let steps = try? Commands.parse(command), steps.count == 1,
               case .direct(let step) = steps[0], case .scroll(let lines,nil) = step.action,
-              (1...100).contains(abs(lines)), window.desktopLaunchNames == nil else { return nil }
-        return Self(instruction:steps[0], requiredBrowser:nil)
+              (-100 ... 100).contains(lines), lines != 0 else { return nil }
+        return steps[0]
     }
 }

@@ -128,8 +128,9 @@ import SailCore
     }
 }
 
-@MainActor public final class MacSurface: BrowserChecking, SettlingSurface, PointerPresenting, AdaptiveCaptureSurface, PlanningSurface {
+@MainActor public final class MacSurface: WorkspaceManaging, BrowserChecking, SettlingSurface, PointerPresenting, AdaptiveCaptureSurface, PlanningSurface {
     package weak var mediaSource: ScreenCall?
+    package var usesSystemCursor: Bool { automaticOperation() && sharedDisplay != nil }
     package var suppressPointerMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
     package func pointerAnchor(on screen: Monitor) -> Spot? {
@@ -164,6 +165,10 @@ import SailCore
         reader.activeBurstRate(for: display)
     }
     private let driver = InputDriver.mac()
+    package var cursorFeedback: ((CursorFeedback) -> Void)? {
+        get { driver.cursorFeedback }
+        set { driver.cursorFeedback = newValue }
+    }
     /// The user may enable this locally until quit. Never persisted.
     public var checksShortRanges = false
     public var speed: Pace = .regular
@@ -386,6 +391,28 @@ import SailCore
         reader.clear(physicalChange:wasHeld)
     }
 
+    package func supportsWorkspace(_ command: WorkspaceCommand) -> Bool {
+        WorkspaceExecution.supports(command)
+    }
+
+    package func manage(_ command: WorkspaceCommand, in scene: Snapshot,
+                        current: @MainActor () -> Bool) async throws -> WorkspaceResult {
+        guard let origin = beforeValidation, supportsWorkspace(command) else {
+            throw SailError("无法确认应用操作的范围。")
+        }
+        beforeValidation = nil
+        idleSample = nil
+        lastOpening = nil
+        defer { reader.invalidatePlanningFrames() }
+        return try await WorkspaceExecution.perform(command, in:scene) {
+            let mouse = SystemView.mouse
+            return current() && !Task.isCancelled && !scene.focus.secure && SystemView.canControl() &&
+                !IsSecureEventInputEnabled() && readyForInput() && hardwareIsIdle && !inputIsHeld &&
+                automaticOperation() && (sharedDisplay == nil || sharedDisplay == scene.monitor) &&
+                hypot(mouse.x - origin.x,mouse.y - origin.y) < 2
+        }
+    }
+
     public func perform(_ item: PlanItem, verified: Snapshot, progress: @escaping @MainActor (Int) -> Void) async throws
     {
         idleSample = nil
@@ -416,6 +443,13 @@ import SailCore
         guard expected.process > 0, expected.process != SystemView.thisPID || desktop else { throw SailError("声帆不会向自己的窗口输入。") }
         guard !verified.focus.secure, !Boundary.restricted(expected.bundle) else { throw SailError("请亲自操作当前窗口。") }
         var effective = item.action
+        if let roster = verified.verifiedTabSet {
+            guard case .key(let chord) = effective, chord.description == BrowserNavigation.close.shortcut,
+                  await tabs(in:verified) == roster else {
+                throw SailError("当前窗口的标签页已增减或选中项已变，未继续关闭。")
+            }
+            try Task.checkCancellation()
+        }
         if let operation = item.browserNavigation {
             guard BrowserNavigation.supports(expected.bundle), !expected.isDesktop, expected.window != 0,
                   !driver.sustained, automaticOperation(), sharedDisplay == nil || sharedDisplay == monitor,
@@ -446,6 +480,30 @@ import SailCore
             case .hover: automaticPointer = automaticOperation() && !driver.sustained && driver.pressedCount == 0
             default: automaticPointer = false
             }
+            func pressMenu() throws -> Bool {
+                guard case .click(_, .single) = effective, !desktop, !item.needsPermission,
+                      !item.reuseLinkTab, !driver.sustained, driver.pressedCount == 0,
+                      item.destinationWindow == nil, item.browserNavigation == nil,
+                      !item.requiresNativePress || item.target != nil,
+                      automaticOperation(), expected.window != 0, let origin = beforeValidation else { return false }
+                let pressed = try NativeMenu.press(position,focus:expected,label:item.target) {
+                    let mouse = SystemView.mouse
+                    let front = SystemView.current().0
+                    return front.sameWindow(as:expected) && !front.secure && !IsSecureEventInputEnabled() &&
+                        readyForInput() && hardwareIsIdle && automaticOperation() && !covered(position) &&
+                        (sharedDisplay == nil || sharedDisplay == monitor) && CGDisplayBounds(monitor.id) == monitor.bounds &&
+                        hypot(mouse.x-origin.x,mouse.y-origin.y) < 2
+                }
+                if pressed {
+                    beforeValidation = nil
+                    cursorFeedback?(.activated(position))
+                }
+                return pressed
+            }
+            if item.requiresMenuPress {
+                guard try pressMenu() else { throw ObstructedTarget(reason:.unresolved) }
+                return
+            }
             if desktop {
                 desktopTarget = try SystemView.desktopTarget(at: position, on: monitor)
                 recipient = nil
@@ -453,6 +511,7 @@ import SailCore
                 do {
                     recipient = try SystemView.checkOwner(at: position, expected: expected, automaticPointer: automaticPointer)
                 } catch let blocked as ObstructedTarget {
+                    if try pressMenu() { return }
                     // The Dock and Finder desktop can remain visible beside a
                     // regular app. An unrelated overlapping app is not the Dock.
                     guard automaticPointer, case .click = effective, sharedDisplay == monitor,
@@ -497,8 +556,12 @@ import SailCore
         // A browser's suggestions can temporarily become the leading
         // Quartz surface while AX still has the original editor. Retain
         // only the window identity and the count of the submitted prefix.
+        // Capture the original tab identities before issuing the only shortcut.
+        let originalTabs = item.verifySearchTab ? await tabs(in:verified) : nil
+        try Task.checkCancellation()
         let editorWindow: AccessibilityProbe.WindowWitness?
         var prefixUnits = 0
+        var needsCursorEvidence = false
         var typedUnits: [Int] = []
         if case .text(let value) = effective, automaticOperation(), sharedDisplay == monitor,
            expected.field != nil, expected.textFocus == true, expected.window != 0,
@@ -534,6 +597,7 @@ import SailCore
                           SystemView.current().0.sameWindow(as: expected)
                     else { throw SailError("操作前窗口或鼠标发生变化，已停止点击。") }
                 }
+                if pressed { cursorFeedback?(.activated(monitor.position(spot))) }
                 if !pressed && item.requiresNativePress {
                     throw SailError("原控件已不可用，未发送坐标点击。")
                 }
@@ -541,9 +605,27 @@ import SailCore
             }
         } else { native = nil }
         if item.requiresNativePress, native == nil { throw SailError("原控件已改变，未发送坐标点击。") }
+        let follow = automaticOperation() && sharedDisplay == monitor && !driver.sustained
+        var onArrival: (@MainActor (CGPoint) throws -> Void)?
+        if follow, case .click(let spot, _) = effective, !desktop, desktopTarget == nil,
+           recipient == nil || recipient == expected.window, !item.requiresNativePress {
+            let point = monitor.position(spot)
+            let original = ControlActivation.pointerControl(at:point,in:expected)
+            if let original {
+                onArrival = { position in
+                    guard let actual = ControlActivation.pointerControl(at:position,in:expected),
+                          CFEqual(actual,original) else { throw ObstructedTarget(reason:.unresolved) }
+                }
+            }
+            let latest = SystemView.mouse
+            guard hardwareIsIdle, hypot(latest.x-q.x,latest.y-q.y) < 2 else {
+                throw SailError("核对控件时你已接管鼠标，未发送点击。")
+            }
+        }
         var lastCheck = -Double.infinity
         try await driver.apply(
-            effective, on: monitor, speed: speed, native: native,
+            effective, on: monitor, speed: speed, native: native, keepCursor:follow,
+            beforeFirstPress:onArrival,
             guardInput: { [weak self] in
                 guard let self, readyForInput(), !IsSecureEventInputEnabled(),
                     CGDisplayBounds(monitor.id) == monitor.bounds
@@ -592,6 +674,9 @@ import SailCore
                 let beforeKey: Bool
                 if case .key = item.action { beforeKey = !lastCheck.isFinite } else { beforeKey = false }
                 lastCheck = now
+                // Command-T has already gone down. Key release stays within
+                // the lease. Its own postcondition below checks the new tab.
+                if item.verifySearchTab && !beforeKey { return }
                 let title = beforeKey && item.isBrowserShortcut(in: expected.bundle) ? verified.browserTitleID : nil
                 let rows = title.map { _ in SystemView.windows(browser: expected.process) }
                 let (focus, rect) = SystemView.current(visibleWindows: rows)
@@ -606,19 +691,25 @@ import SailCore
                         }
                     }
                 }
-                if !focus.sameWindow(as:expected) {
-                    // Never redirect, retype the prefix or resume a submitted action.
+                let crossed = !focus.sameWindow(as:expected)
+                if crossed || needsCursorEvidence || (prefixUnits > 0 && focus.field == nil) {
                     guard case .text = effective, prefixUnits > 0, let editorWindow,
                           sharedDisplay == monitor, automaticOperation(), hardwareIsIdle,
                           focus.process == expected.process, focus.bundle == expected.bundle,
-                          focus.launched == expected.launched, focus.textFocus == true, focus.field == expected.field,
-                          let original = SystemView.windows().first(where: {
+                          focus.launched == expected.launched else { throw SailError("输入目标已切换，已停止后续操作。") }
+                    guard focus.field == nil || focus.field == expected.field else {
+                        throw SailError("输入框已切换，已保留输入进度。")
+                    }
+                    needsCursorEvidence = true
+                    guard let original = SystemView.windows().first(where: {
                               $0.process == expected.process && $0.id == expected.window && $0.layer == 0
                           }), original.bounds.intersects(monitor.bounds),
-                          editorWindow.verifies(expected,bounds:original.bounds), editorWindow.isFront(),
-                          AccessibilityProbe.insertionAtEnd(ofUTF16:prefixUnits,expected:expected),
-                          SystemView.external?.processIdentifier == expected.process, !IsSecureEventInputEnabled()
-                    else { throw SailError("执行前窗口已变化。") }
+                          editorWindow.verifies(expected,bounds:original.bounds),
+                          focus.textFocus == true, focus.field == expected.field,
+                          AccessibilityProbe.acceptsContinuation(expected,count:prefixUnits,window:editorWindow),
+                          hardwareIsIdle, automaticOperation()
+                    else { throw EditorDelay.pending }
+                    needsCursorEvidence = false
                 }
                 if case .text = item.action,
                     focus.field != expected.field || focus.textFocus == false
@@ -634,18 +725,44 @@ import SailCore
         if item.verifySearchTab, case .key(let command) = effective, command.description == BrowserNavigation.newTab.shortcut {
             // Wait only for this navigation, not a global screen change.
             // A refused shortcut cannot fall through into typing on the old tab.
-            for delay in [0,22,55,100,175,250] {
-                if delay > 0 { try await Task.sleep(for:.milliseconds(delay)) }
+            let started = ContinuousClock.now
+            var checkedRoster = false
+            var proof:String?
+            var cause = "missingEvidence"
+            defer {
+                _ = (proof,cause)
+            }
+            for delay in [0,24,60,125,240,420,690,980] {
+                if delay > 0 { try await Task.sleep(until:started.advanced(by:.milliseconds(delay)),clock:.continuous) }
                 try Task.checkCancellation()
                 let rows = SystemView.windows(browser:expected.process)
                 let (front,rect) = SystemView.current(visibleWindows:rows)
-                guard front.sameWindow(as:expected), !front.secure, rect == verified.windowBounds,
-                      hardwareIsIdle, automaticOperation() else { break }
-                if let prior = verified.browserTitleID, let now = SystemView.browserTitleID(of:front,in:rows),
-                   prior != now, front.textFocus != false {
-                    return
+                guard !front.secure, front.process == expected.process, front.launched == expected.launched,
+                      front.bundle == expected.bundle, hardwareIsIdle, automaticOperation(),
+                      sharedDisplay == nil || sharedDisplay == monitor else { cause = "interrupted"; break }
+                guard front.sameWindow(as:expected), let rect, let original = verified.windowBounds,
+                      AccessibilityProbe.sameFrame(rect,original) else { cause = "window"; continue }
+                cause = "missingEvidence"
+                if BrowserTabs.vacant(front,bounds:rect) {
+                    proof = "vacant"
+                } else if let originalTabs, !checkedRoster || delay >= 420 {
+                    checkedRoster = true
+                    let after = await Task.detached(priority:.userInitiated) {
+                        BrowserTabs.roster(front,bounds:rect)
+                    }.value
+                    try Task.checkCancellation()
+                    if after?.provesNewSelection(after:originalTabs) == true { proof = "inserted" }
+                    else if let after, after != originalTabs { cause = "selection"; break }
+                } else if originalTabs == nil, let prior = verified.browserTitleID,
+                          let now = SystemView.browserTitleID(of:front,in:rows), prior != now,
+                          front.textFocus == true, AccessibilityProbe.insertionAtEnd(ofUTF16:0,expected:front) {
+                    proof = "emptyAddress"
                 }
-                if let rect, BrowserTabs.vacant(front,bounds:rect) {
+                if proof != nil {
+                    let current = SystemView.current().0
+                    guard current.sameWindow(as:front), !current.secure, hardwareIsIdle, automaticOperation(),
+                          current.field == front.field else { proof = nil; cause = "focus"; continue }
+
                     return
                 }
             }
@@ -667,6 +784,14 @@ import SailCore
 }
 
 extension MacSurface: BrowserTabRouting {
+    package func tabs(in scene:Snapshot) async -> BrowserTabRoster? {
+        guard let bounds = scene.windowBounds, tabWindowIsCurrent(scene,bounds:bounds) else { return nil }
+        let focus = scene.focus
+        let group = await Task.detached(priority:.userInitiated) { BrowserTabs.roster(focus,bounds:bounds) }.value
+        guard !Task.isCancelled, tabWindowIsCurrent(scene,bounds:bounds) else { return nil }
+        return group
+    }
+
     package func isEmptyBrowserTab(_ scene:Snapshot) -> Bool {
         guard let bounds = scene.windowBounds, tabWindowIsCurrent(scene,bounds:bounds) else { return false }
         return BrowserTabs.vacant(scene.focus,bounds:bounds)

@@ -225,7 +225,7 @@ struct VoiceSettings: View {
                     SwitchLine(
                         "让标注跟随目标", "在设定的时间内定期识屏。找不到目标时隐藏相应标注，清除标注即停止跟随。",
                         on: $studio.preferences.followMarks)
-                    SwitchLine("显示操作指针", "预览点按和拖动的目标。只做指引和逐步确认始终显示。", on: $studio.preferences.showIndicators)
+                    SwitchLine("显示操作指针", "自动操作通话期间持续标出鼠标位置，显示移动轨迹和点击落点。指引和逐步确认仍显示目标。", on: $studio.preferences.showIndicators)
                 }.disabled(studio.working)
                 TimingOptions(timing: $studio.preferences.flow).disabled(studio.working || voice.live)
             }.dashboardBody()

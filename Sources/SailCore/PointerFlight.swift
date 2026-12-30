@@ -4,7 +4,12 @@ import Foundation
 /// pointer, and the coordinates are not part of the planner's request.
 @MainActor package protocol PointerPresenting: WorkSurface {
     var suppressPointerMotion: Bool { get }
+    var usesSystemCursor: Bool { get }
     func pointerAnchor(on screen: Monitor) -> Spot?
+}
+
+extension PointerPresenting {
+    package var usesSystemCursor: Bool { false }
 }
 
 /// Playback and dispatch consult the same clock. A new target may arrive

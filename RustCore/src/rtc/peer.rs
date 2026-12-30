@@ -75,7 +75,8 @@ fn observe(pc: &RTCPeerConnection, channel: &RTCDataChannel, state: &Arc<State>)
     pc.on_ice_connection_state_change(Box::new(move |phase| {
         match phase {
             Ice::Connected | Ice::Completed => link.notify(Event::Route, &[]),
-            Ice::Disconnected | Ice::Failed | Ice::Closed => link.stop(Some(Event::Failed)),
+            Ice::Disconnected => link.notify(Event::IceGap, &[]),
+            Ice::Failed | Ice::Closed => link.stop(Some(Event::Failed)),
             _ => {}
         }
         Box::pin(async {})
@@ -83,10 +84,14 @@ fn observe(pc: &RTCPeerConnection, channel: &RTCDataChannel, state: &Arc<State>)
     let link = state.clone();
     pc.on_peer_connection_state_change(Box::new(move |phase| {
         match phase {
-            Status::Connected => link.mark(CONNECTED, Event::Connected),
-            Status::Disconnected | Status::Failed | Status::Closed => {
-                link.stop(Some(Event::Failed))
+            // Readiness is latched for the initial handshake. The host also
+            // needs later positive transitions to resume the capture lease.
+            Status::Connected => {
+                link.flags.fetch_or(CONNECTED, AcqRel);
+                link.notify(Event::Connected, &[]);
             }
+            Status::Disconnected => link.notify(Event::PeerGap, &[]),
+            Status::Failed | Status::Closed => link.stop(Some(Event::Failed)),
             _ => {}
         }
         Box::pin(async {})
@@ -106,12 +111,12 @@ fn observe(pc: &RTCPeerConnection, channel: &RTCDataChannel, state: &Arc<State>)
     }));
     let link = state.clone();
     channel.on_close(Box::new(move || {
-        link.stop(Some(Event::Failed));
+        link.stop(Some(Event::ChannelLost));
         Box::pin(async {})
     }));
     let link = state.clone();
     channel.on_error(Box::new(move |_| {
-        link.stop(Some(Event::Failed));
+        link.stop(Some(Event::ChannelLost));
         Box::pin(async {})
     }));
     let link = state.clone();

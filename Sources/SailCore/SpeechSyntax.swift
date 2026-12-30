@@ -7,6 +7,8 @@ struct SpeechSyntax {
     private(set) var clauses: [String] = []
     private(set) var brake: Range<String.Index>?
     private(set) var replacement = false
+    private(set) var revisedRequest: String?
+    private(set) var changedQuantity = false
     private(set) var hasFollowup = false
     // Offset in the original spelling. An explicit sequence marker closes
     // the preceding step even when the following object has not arrived.
@@ -113,6 +115,16 @@ struct SpeechSyntax {
             }
             let apostrophe = c == "'" && index > raw.startIndex && raw[raw.index(before: index)].isASCII
                 && raw[raw.index(before: index)].isLetter
+            // Some live transcribers emit a closing smart quote first.
+            // Match its partner only inside this span. Do not rewrite user text.
+            if quotes.isEmpty, c == "”" || c == "’" && !apostrophe,
+               index == raw.startIndex || c == "”" || raw[raw.index(before:index)].isWhitespace {
+                quotes.append(c == "”" ? "“" : "‘")
+                literal = true
+                atBoundary = false
+                index = next
+                continue
+            }
             if !apostrophe, let close = QuoteScanner.pairs[c] {
                 quotes.append(close)
                 literal = true
@@ -202,6 +214,12 @@ struct SpeechSyntax {
                     continue
                 }
             case .negative, .contrast, .brake, .revise, .change:
+                if token.kind == .revise, SpeechLexicon.isolatedCorrections.contains(String(token.word)),
+                   !atBoundary || raw[end...].drop(while: \.isWhitespace).first.map({ !Self.edges.contains($0) }) == true {
+                    atBoundary = false
+                    index = next
+                    continue
+                }
                 let question = (token.word == "不对" && before.last == "对") ||
                     (token.word == "不是" && before.last == "是") ||
                     (!clauseStart && (token.kind == .revise || token.kind == .brake) &&
@@ -256,6 +274,33 @@ struct SpeechSyntax {
         add(raw.endIndex)
         if let revisionEnd, !waitingForClause {
             replacement = Self.completeReplacement(raw[revisionEnd...])
+            // Only an explicit self-correction can retire an earlier goal.
+            // Keep the original payload. Removing conversational lead-ins is
+            // exclusively for deciding whether the new clause stands alone.
+            if let brake, brake.upperBound == revisionEnd, !negative, !reported, !literal,
+               SpeechLexicon.revisions.contains(String(raw[brake])) {
+                let tail = String(Self.content(raw[revisionEnd...])).trimmed
+                let head = SpokenContinuation.afterLead(tail)
+                if !tail.isEmpty, !LiveRevision.literal(tail),
+                   !tail.hasAny(["如果","假如","假设","举例","比如","例如","不是","不要","别","不想","不用","不能","取消","停止","暂停","吗","？","?","是否","能不能"]),
+                   !SpeechLexicon.corrections.begins(head), head != "再",
+                   SpokenContinuation.objectPredicate(tail) != nil ||
+                       (SpeechLexicon.command.begins(head) && Self.completeReplacement(head[...])) {
+                    revisedRequest = tail
+                    replacement = true
+                }
+            }
+            // A correction may replace only a query argument. Keep the
+            // ordered prefix and the next clause, but never turn a negation,
+            // quoted command, or a dictation into a new desktop instruction.
+            if !replacement, let brake, !negative, !reported,
+               revisionEnd == brake.upperBound, SpeechLexicon.revisions.contains(String(raw[brake])),
+               let updated = QueryRepair.replacingArgument(before: raw[..<brake.lowerBound],
+                                                            after: raw[revisionEnd...]) {
+                changedQuantity = true
+                revisedRequest = updated
+                replacement = true
+            }
             if replacement { negative = false }
         }
     }

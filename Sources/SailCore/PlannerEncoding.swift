@@ -30,6 +30,7 @@ enum PlannerEncoding {
         let workspace: WorkspaceTools
         let pages: [(id: Int, app: String)]
         private let openingOnly: Bool
+        private let redirect: Bool
 
         var native: Bool {
             if case .functions = format { return true }
@@ -44,6 +45,7 @@ enum PlannerEncoding {
                   !context.duringSpeech || nativeTools else {
                 pages = index.map { ($0.id, $0.app) }
                 openingOnly = false
+                redirect = false
                 format = .json(settings.api)
                 scope = nil
                 editable = false
@@ -69,6 +71,8 @@ enum PlannerEncoding {
                 scope = pages.isEmpty ? .screen : .history
                 editable = context.markup.contains { $0.monitor == context.scene.monitor && !$0.hidden }
             }
+            redirect = nativeTools && context.automaticOperation && !inspecting && !openingOnly &&
+                context.markReview == nil && context.trip.screenWait.redirect(on: context.scene)
             workspace = nativeTools && !inspecting ? .available(in: context) : []
         }
 
@@ -98,6 +102,7 @@ enum PlannerEncoding {
         func attach(to packet: inout Map) {
             guard let scope else { return }
             packet["visual_tools"] = scope.rawValue
+            if redirect { packet["alternate_route"] = true }
             if openingOnly { packet["opening_only"] = true }
             if editable { packet["editable_marks"] = true }
             if !workspace.isEmpty { packet["workspace_tools"] = workspace.rawValue }

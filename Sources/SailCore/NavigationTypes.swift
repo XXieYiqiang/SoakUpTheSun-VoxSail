@@ -121,6 +121,12 @@ public struct Trip: Identifiable, Sendable {
     /// can still use a different goal without overwriting the displayed title.
     mutating func adoptGoal(_ words: String) {
         if words != goal {
+            lastEffect = nil
+            if let old = previousResult, !words.utf8.starts(with:old.prefix.utf8) {
+                previousResult = nil
+            }
+            if let context = preparedQuery,
+               !words.hasPrefix(goal) || context.completion(words) == nil { preparedQuery = nil }
             if !carriesDrawingReceipt(to:words) {
                 exploredAlternative = false
                 deliveredGraphic = false
@@ -144,7 +150,21 @@ public struct Trip: Identifiable, Sendable {
     public let started: Date
     public var ended: Date?
     public var steps = [TravelStep]()
-    private var requestBoundary = 0
+    private(set) var requestBoundary = 0
+    private(set) var revisedAfterStep: Int?
+
+    // Keep all physical receipts and usage. Neither the abandoned query
+    // nor observations that satisfied it count against this new request.
+    mutating func retireRequest() {
+        requestBoundary = steps.count
+        revisedAfterStep = requestBoundary
+        previousResult = nil
+        preparedQuery = nil
+        speechCoverage = SpeechCoverage()
+        exploredAlternative = false
+        deliveredGraphic = false
+    }
+    var previousResult: PreviousResult?
     /// A zoom or screen read alone cannot fulfil a request for input.
     /// Never retry over an uncertain delivery, even across utterances.
     var onlyObservedLatestRequest:Bool {
@@ -192,6 +212,7 @@ public struct Trip: Identifiable, Sendable {
     var addressEntryStep: UUID?
     var clicks = DeliveredClicks()
     var screenWait = ScreenWait()
+    var lastEffect: ActionEvidence?
     var progressInterval = ActionInterval()
     // Tied to one task, including when it is parked and resumed. A fresh
     // request for the same ordinal on a later page is a separate task.
@@ -225,6 +246,17 @@ public struct Trip: Identifiable, Sendable {
     var recheckIntent = false
     var liveOpening: LiveOpening?
     var searchFocus: BrowserSearch.Browser?
+    // Context for a newly admitted argument after a successful focus. It
+    // cannot supply a query, issue a keypress or restore a previous plan.
+    struct PreparedQuery: Sendable {
+        let turn:Int
+        let browser:BrowserSearch.Browser
+        let provider:BrowserSearch.Provider
+        func completion(_ words:String) -> String? {
+            BrowserClause.completingSearch(words,provider:provider)
+        }
+    }
+    var preparedQuery: PreparedQuery?
     public var notes = [String]()
     public var phase: TravelPhase
     public var result = ""
@@ -337,6 +369,7 @@ public struct PlanningContext: Sendable {
     var reportTools: (@MainActor @Sendable (String) -> Void)?
     var allowHedge = true
     var retryingPlan = false
+    var incomingSpeechTurn: Int?
     var automaticOperation = false
     var directOperation: Bool {
         automaticOperation && trip.mode == .automatic && !AutomaticInquiry.explicitlyRequested(in: trip.goal)
@@ -479,6 +512,8 @@ public struct NavigationPolicy: Sendable {
     public var continuousLive = false
     /// Local speech identity, never included in provider prompts.
     package var speechTurn: Int?
+    // Set on the short-lived preview copy only, never on an execution policy.
+    package var previewPositionHint: String?
     package var liveCommand: (@MainActor @Sendable (String) -> LiveCommand.State)?
     public var canReviewMarks: (@MainActor @Sendable () -> Bool)?
     public var liveSeesScreen: (@MainActor @Sendable () -> Bool)?

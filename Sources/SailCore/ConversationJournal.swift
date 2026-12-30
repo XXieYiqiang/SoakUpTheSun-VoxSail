@@ -185,9 +185,14 @@ struct ConversationJournal: Sendable {
         let focus = ConversationFocus(goal)
         var room = ConversationEvidence.planner - eligible.reduce(0) { $0 + progress[$1].compactCost }
         var granted = [Int](repeating:0, count:progress.count)
-        let ranked = eligible.map { i in
-            (i, ConversationBudget.priority(progress[i].entry, matching:focus, age:now - progress[i].stamp))
-        }.sorted { $0.1 == $1.1 ? $0.0 > $1.0 : $0.1 > $1.1 }
+        let referenced = focus.refersBack ? valid.last : nil
+        var ranked = [(Int, Int)]()
+        for i in eligible {
+            let item = progress[i]
+            let value = ConversationBudget.priority(item.entry, matching:focus, age:now - item.stamp)
+            ranked.append((i, value + (referenced == i ? 16 : 0)))
+        }
+        ranked.sort { $0.1 == $1.1 ? $0.0 > $1.0 : $0.1 > $1.1 }
         for (i,_) in ranked {
             guard room > 0 else { break }
             let item = progress[i]
@@ -306,6 +311,7 @@ enum ConversationBudget {
         // Pin the active task and an explicit referent. Without a name,
         // the latest task is the natural referent for "刚才那一项".
         let named = entries.lastIndex { $0.task != owner && focus.mentions($0) }
+            ?? (focus.refersBack ? entries.lastIndex { $0.task != owner } : nil)
         let current = entries.lastIndex { $0.task == owner }
         var selected = Set([current, named].compactMap { $0 })
         for i in entries.indices.reversed() where selected.count < 2 { selected.insert(i) }
@@ -326,6 +332,9 @@ enum ConversationBudget {
         let subject = named.map { entries[$0].task } ?? owner
         let lines = journal?.recentLines(at:now, referringTo:subject, shortcut:true) ?? view.dialogue
         var chosen = Set(lines.indices.suffix(2))
+        if let owner, let latest = lines.lastIndex(where: { $0.task == owner && $0.kind == "request" }) {
+            chosen.insert(latest)
+        }
         if let subject {
             if let i = lines.lastIndex(where: { $0.task == subject && $0.role == .user }) { chosen.insert(i) }
             if let i = lines.lastIndex(where: { $0.task == subject && $0.kind == "question" }) { chosen.insert(i) }
@@ -336,12 +345,38 @@ enum ConversationBudget {
                     currentTask:owner, silenceMilliseconds:view.silenceMilliseconds)
     }
 
-    static func allocate(_ view:View, goal:String) -> View {
+    /// Compress only dialogue for closed tasks which already have a summary.
+    /// Keep the current conversation, corrections and immediate neighbours verbatim.
+    private static func focused(_ source:View, goal:String) -> View {
+        guard source.dialogue.count > 8, !source.tasks.isEmpty else { return source }
+        let focus = ConversationFocus(goal)
+        let compact = Set(source.tasks.compactMap { row -> UUID? in
+            guard row.task != source.currentTask, row.ending == "finished", !row.unresolved,
+                  !focus.mentions(row), !row.result.isEmpty else { return nil }
+            return row.task
+        })
+        guard !compact.isEmpty else { return source }
+        var pinned = Set(source.dialogue.compactMap { $0.revisesTargetOf })
+        if let recent = source.tasks.last { pinned.insert(recent.task) }
+        let lines = source.dialogue.enumerated().compactMap { index, line -> ConversationHistory.Line? in
+            guard index < source.dialogue.count - 6, let id = line.task,
+                  compact.contains(id), !pinned.contains(id), line.revisesTargetOf == nil else { return line }
+            return nil
+        }
+        return View(tasks:source.tasks,device:source.device,dialogue:lines,
+                    currentTask:source.currentTask,silenceMilliseconds:source.silenceMilliseconds)
+    }
+
+    static func allocate(_ source:View, goal:String) -> View {
+        let view = focused(source,goal:goal)
         let entries = view.tasks
         let capacity = ConversationHistory.factLimit
         guard entries.reduce(0,{ $0 + $1.notes.count }) > capacity else { return view }
         let focus = ConversationFocus(goal)
-        let weights = entries.map { priority($0,matching:focus,age:Double($0.ageSeconds ?? 0)) }
+        let weights = entries.map {
+            priority($0,matching:focus,age:Double($0.ageSeconds ?? 0)) +
+                (focus.refersBack && $0.task == entries.last?.task ? 16 : 0)
+        }
         var counts = entries.map { min(1,$0.notes.count) }
         let remaining = capacity - counts.reduce(0,+)
         // Weighted fair share with deterministic recency tie breaking.

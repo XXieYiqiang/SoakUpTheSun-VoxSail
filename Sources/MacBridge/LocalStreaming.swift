@@ -113,6 +113,25 @@ import Speech
             try await analyzer.finalizeAndFinishThroughEndOfInput()
         }
 
+        // A call needs only the current segment and its audio time. No
+        // ever-growing transcript and no second microphone tap.
+        func segments(_ emit:@escaping @MainActor (String,Double,Double,Bool)->Void) async throws {
+            let reader = Task {
+                for try await result in speech.results {
+                    try Task.checkCancellation()
+                    let range = result.range
+                    emit(String(result.text.characters),range.start.seconds,range.end.seconds,result.isFinal)
+                }
+            }
+            defer { reader.cancel() }
+            try await withTaskCancellationHandler(operation: {
+                try await consume(primary.stream, analyzer:terminal)
+                try await reader.value
+            }, onCancel: {
+                Task { @MainActor [weak self] in self?.cancel() }
+            })
+        }
+
         private func first(_ caption: @escaping @MainActor (String) -> Void) async throws -> String {
             var committed = ""
             for try await result in speech.results {

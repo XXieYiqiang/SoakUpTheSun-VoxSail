@@ -8,10 +8,11 @@ enum PlannerTools {
         PlannerCapabilities.functionByName[name]?.action.isAside == true
     }
 
-    private static func operatingGuide(history: Bool, marks: Bool, workspace: WorkspaceTools, openingOnly: Bool, direct: Bool) -> String {
+    private static func operatingGuide(history: Bool, marks: Bool, workspace: WorkspaceTools, openingOnly: Bool, direct: Bool, redirect: Bool) -> String {
         var sections = [
-            "只调用函数。核对 goal、补充与回执，继续未完成部分。加载中用 wait，不重发。" +
-                (direct ? "只等画面变化。确实无法推进时用 reply 简述缺少的条件，finished=true，勿提问。" : "目标不明用 ask。"),
+            "只调用函数。核对 goal、补充与回执，继续未完成部分。" +
+                (redirect ? "本轮已观察过。依据当前画面判断完成、换方法或说明具体阻碍，勿重复等待或操作。" : "加载中用 wait，不重发。") +
+                (direct ? "确实无法推进时用 reply 简述缺少的条件，finished=true，勿提问。" : "目标不明用 ask。"),
             openingOnly ? "只给确定的第一个动作。act 先写 after=observe、sequence=false，再写 steps，只有一项，先写 op。"
                 : "同一窗口内可确定的连续操作用一次 act。先写 after=observe、sequence（单步 false，2–12 步 true），再写 steps，每步先写 op。聚焦快捷键 hotkey 和已明确的原文 type_text 可放同组。仅用户明确要求提交时追加 return。新页面、候选列表或目标需核实时结束本组，观察后继续。memo、title 不变时留空。",
             "单个目标用 point_out，多个或并列用 draw。rect 为整屏左、上、宽、高，宽高为正，左+宽、上+高均不超过 1000。保留此前指定的对象和比较标准，估计需说明依据。简答用 reply，尚有后续填 finished=false。全部完成才用 done。"
@@ -54,7 +55,7 @@ enum PlannerTools {
     /// Cache keys contain capability bits only, never labels or window IDs.
     enum Route: Hashable {
         case quick(erase: Bool, restore: Bool)
-        case visual(Scope, marks: Bool, workspace: WorkspaceTools = [], openingOnly: Bool = false, direct: Bool = false)
+        case visual(Scope, marks: Bool, workspace: WorkspaceTools = [], openingOnly: Bool = false, direct: Bool = false, redirect: Bool = false)
 
         @MainActor private static var menus: [Route: Menu] = [:]
 
@@ -79,11 +80,11 @@ enum PlannerTools {
             case .quick(let erase, let restore):
                 definitions = quickTools(erase: erase, restore: restore)
                 guide = EntryRoute.guide(hasOverlays: erase || restore)
-            case .visual(let scope, let marks, let workspace, let openingOnly, let direct):
-                definitions = PlannerCapabilities.definitions(scope, marks: marks, workspace: workspace, openingOnly: openingOnly, direct: direct)
+            case .visual(let scope, let marks, let workspace, let openingOnly, let direct, let redirect):
+                definitions = PlannerCapabilities.definitions(scope, marks: marks, workspace: workspace, openingOnly: openingOnly, direct: direct, redirect: redirect)
                 switch scope {
                 case .screen, .history:
-                    guide = operatingGuide(history: scope == .history, marks: marks, workspace: workspace, openingOnly: openingOnly, direct: direct)
+                    guide = operatingGuide(history: scope == .history, marks: marks, workspace: workspace, openingOnly: openingOnly, direct: direct, redirect: redirect)
                 case .review, .tidy:
                     guide = "\n只用当前标注工具。每次指定一个已有编号，每个标注只改一次。无需修改用 done。"
                 case .position:

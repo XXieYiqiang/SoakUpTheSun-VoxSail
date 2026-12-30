@@ -64,10 +64,18 @@ enum BrowserTabs {
     }
 
     static func vacant(_ focus:Focus, bounds:CGRect) -> Bool {
-        guard let window = focused(focus.process,bounds:bounds),
-              let document = address(window,kAXDocumentAttribute) else { return false }
-        return ["about:blank","about:newtab","about:home","chrome://newtab/","chrome://new-tab-page/",
-                "edge://newtab/","favorites://","x-safari-start-page://"].contains(document.absoluteString.lowercased())
+        guard let window = focused(focus.process,bounds:bounds), children(window,"AXSheets").isEmpty else { return false }
+        func empty(_ document:URL) -> Bool {
+            ["about:blank","about:newtab","about:home","chrome://newtab/","chrome://new-tab-page/",
+             "edge://newtab/","favorites://","x-safari-start-page://"].contains(document.absoluteString.lowercased())
+        }
+        if let document = address(window,kAXDocumentAttribute) { return empty(document) }
+        return inspectTabs(in:window,until:.now.advanced(by:.milliseconds(50))) { buttons -> Bool? in
+            let active = buttons.filter(selected)
+            guard active.count == 1, let item = active.first, owned(item,by:focus.process),
+                  let url = address(item,kAXURLAttribute) ?? address(item,kAXDocumentAttribute) else { return nil }
+            return empty(url)
+        } ?? false
     }
 
     /// The AX URL here is evidence for matching only. Never open or send a
@@ -100,6 +108,54 @@ enum BrowserTabs {
         guard !Task.isCancelled, let window = focused(focus.process,bounds:bounds) else { return nil }
         let document = address(window,kAXDocumentAttribute)
         if let document, target.matches(document) { return Hit(window:window,tab:nil,selected:true) }
+        return inspectTabs(in:window,until:deadline) { buttons in
+            var tabs = [Tab](), elements = [AXUIElement]()
+            for button in buttons {
+                guard !Task.isCancelled, ContinuousClock.now < deadline else { return nil }
+                guard let kind = AX.attribute(button,kAXRoleAttribute) as? String,
+                      kind == kAXRadioButtonRole || kind == "AXTabButton",
+                      owned(button,by:focus.process) else { continue }
+                tabs.append(tab(button))
+                elements.append(button)
+            }
+            switch target.match(tabs,document:document,bundle:focus.bundle) {
+            case .current:
+                guard let i = tabs.firstIndex(where:\.selected) else { return nil }
+                return Hit(window:window,tab:elements[i],selected:true)
+            case .select(let i): return Hit(window:window,tab:elements[i],selected:false)
+            case .absent: return nil
+            }
+        }
+    }
+
+    // Query only the native strip. A partial, duplicated or ambiguous
+    // result cannot expand a single-tab command into multiple closes.
+    static func roster(_ focus:Focus, bounds:CGRect) -> BrowserTabRoster? {
+        let deadline = ContinuousClock.now.advanced(by:.milliseconds(120))
+        guard let window = focused(focus.process,bounds:bounds),
+              children(window,"AXSheets").isEmpty else { return nil }
+        return inspectTabs(in:window,until:deadline) { buttons in
+            guard !buttons.isEmpty, buttons.count < 96 else { return nil }
+            var keys = [UInt](), active:UInt?
+            for button in buttons {
+                guard !Task.isCancelled, ContinuousClock.now < deadline,
+                      let role = AX.attribute(button,kAXRoleAttribute) as? String,
+                      owned(button,by:focus.process) else { return nil }
+                guard role == kAXRadioButtonRole || role == "AXTabButton" else { continue }
+                let key = CFHash(button)
+                keys.append(key)
+                if selected(button) {
+                    guard active == nil else { return nil }
+                    active = key
+                }
+            }
+            guard let active else { return nil }
+            return BrowserTabRoster(tabs:keys,current:active)
+        }
+    }
+
+    private static func inspectTabs<T>(in window:AXUIElement, until deadline:ContinuousClock.Instant,
+                                       match:([AXUIElement]) -> T?) -> T? {
         var pending = [(window,0)]
         var cursor = 0
         let containers = [kAXWindowRole,kAXGroupRole,kAXToolbarRole,kAXSplitGroupRole,kAXScrollAreaRole]
@@ -115,22 +171,7 @@ enum BrowserTabs {
             }
             var buttons = children(node,kAXTabsAttribute)
             if buttons.isEmpty { buttons = children(node,kAXChildrenAttribute) }
-            var tabs = [Tab](), elements = [AXUIElement]()
-            for button in buttons {
-                guard !Task.isCancelled, ContinuousClock.now < deadline else { return nil }
-                guard let kind = AX.attribute(button,kAXRoleAttribute) as? String,
-                      kind == kAXRadioButtonRole || kind == "AXTabButton",
-                      owned(button,by:focus.process) else { continue }
-                tabs.append(tab(button))
-                elements.append(button)
-            }
-            switch target.match(tabs,document:document,bundle:focus.bundle) {
-            case .current:
-                guard let i = tabs.firstIndex(where:\.selected) else { continue }
-                return Hit(window:window,tab:elements[i],selected:true)
-            case .select(let i): return Hit(window:window,tab:elements[i],selected:false)
-            case .absent: continue
-            }
+            if let found = match(buttons) { return found }
         }
         return nil
     }

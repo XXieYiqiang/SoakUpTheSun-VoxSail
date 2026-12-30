@@ -51,14 +51,14 @@ extension PlannerCapabilities {
             return parameters
         }
 
-        func definition(in scope: PlannerTools.Scope = .screen, direct: Bool = false) -> PlannerTools.Map {
+        func definition(in scope: PlannerTools.Scope = .screen, direct: Bool = false, redirect: Bool = false) -> PlannerTools.Map {
             let description: String
             switch (action, scope) {
             case (.batch, .position): description = "只执行一个定位步骤，随后重新观察。"
             case (.wait, .position), (.wait, .inspect): description = "用 screen 等待画面更新。"
             default: description = purpose
             }
-            return PlannerTools.tool(name, description, signature(in: scope).mapValues { $0.schema(scope, direct: direct) })
+            return PlannerTools.tool(name, description, signature(in: scope).mapValues { $0.schema(scope, direct: direct, redirect:redirect) })
         }
     }
 
@@ -86,6 +86,7 @@ extension PlannerCapabilities {
               ["label": .nonempty(100)], label: "选择控件"),
         .init("navigate_tab", .navigateTab, "操作前台浏览器的标签页、窗口、地址栏或查找框。new_window 新建普通浏览器窗口，new_tab 只增加标签页。不输入或提交内容。结合本轮口语、补充和指代判断关页意图，close_tab 一次只关当前页。未指定数量只关一次。按序号关闭多页时，按原顺序从右往左选中目标再关，每次先看新画面并核对剩余目标，避免序号左移造成误关。",
               ["operation": .navigation], label: "操作浏览器"),
+        .init("manage_workspace", .manageWorkspace, "用系统接口执行用户已指定的应用退出、隐藏或窗口操作，并核对结果。优先于反复点击菜单和等待。不能用来关闭标签页。", [:], label: "管理应用与窗口"),
         .init("switch_window", .switchWindow, "按用户要求切到本屏幕同一应用的上一个窗口，切换后重新看屏。", [:], label: "切换窗口")
     ]
     static let functionByName = Dictionary(uniqueKeysWithValues: functions.map { ($0.name, $0) })
@@ -112,18 +113,19 @@ extension PlannerCapabilities {
     private static let screenWait = functionByAction[.wait]?.definition(in: .inspect)
 
     static func definitions(_ scope: PlannerTools.Scope, marks: Bool, workspace: WorkspaceTools = [],
-                            openingOnly: Bool = false, direct: Bool = false) -> [PlannerTools.Map] {
+                            openingOnly: Bool = false, direct: Bool = false, redirect: Bool = false) -> [PlannerTools.Map] {
         functions.compactMap { function in
             guard function.offered(in: scope, marks: marks, workspace: workspace) else { return nil }
             if openingOnly && (scope == .screen || scope == .history) {
                 if function.action.isAside { return nil }
                 if function.action == .batch { return openingAct(direct: direct) }
             }
+            if redirect && function.action == .wait { return nil }
             if direct {
                 switch function.action {
                 case .ask: return nil
                 case .wait: return screenWait
-                case .batch: return function.definition(in: scope, direct: true)
+                case .batch: return function.definition(in: scope, direct: true, redirect:redirect)
                 default: break
                 }
             }
@@ -197,7 +199,7 @@ extension PlannerCapabilities {
         case point, rect, pages, pins, ink, size, plate, life, markChange
         indirect case nullable(Parameter)
 
-        func schema(_ scope: PlannerTools.Scope, direct: Bool = false) -> PlannerTools.Map {
+        func schema(_ scope: PlannerTools.Scope, direct: Bool = false, redirect: Bool = false) -> PlannerTools.Map {
             typealias Map = PlannerTools.Map
             func integer(_ min: Int, _ max: Int) -> Map { ["type": "integer", "minimum": min, "maximum": max] }
             func choices(_ values: [String]) -> Map { ["type": "string", "enum": values] }
@@ -215,7 +217,9 @@ extension PlannerCapabilities {
             case .navigation: return choices(BrowserNavigation.allCases.map(\.rawValue))
             case .observe: return choices(["observe"])
             case .steps:
-                let variants = scope == .position ? positionSteps : desktopSteps
+                let variants = (scope == .position ? positionSteps : desktopSteps).filter { variant in
+                    !redirect || !variant.actions.contains { $0 == .delay || $0 == .wait || $0 == .watch }
+                }
                 return array(["anyOf": variants.compactMap { $0.definition(scope, direct: direct) }], 1, scope == .position ? 1 : 12)
             case .waitFor: return choices(direct || scope == .position || scope == .inspect ? ["screen"] : ["screen", "user", "step"])
             case .lines: return integer(-60, 60)

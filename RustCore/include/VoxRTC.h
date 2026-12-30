@@ -10,7 +10,7 @@ typedef struct VSConnection VSConnection;
 enum {
     VS_RTC_OFFER = 1, VS_RTC_PARTIAL_OFFER, VS_RTC_ROUTE, VS_RTC_CONNECTED,
     VS_RTC_OPEN, VS_RTC_TEXT, VS_RTC_ACCEPTED, VS_RTC_FAILED, VS_RTC_REJECTED,
-    VS_RTC_NO_ROUTE
+    VS_RTC_NO_ROUTE, VS_RTC_ICE_GAP, VS_RTC_PEER_GAP, VS_RTC_CHANNEL_LOST
 };
 // Byte buffers in both directions are valid only during the call. The client
 // routes events by a non-reused integer rather than an unretained Swift object.

@@ -67,6 +67,14 @@ struct LiveFilm {
             sample = frame.sample
         }
 
+        // Thinning idle video requires an exact match, stronger than the
+        // noise tolerance used while watching an active task.
+        func samePresentation(as frame: Snapshot) -> Bool {
+            guard let sample else { return false }
+            return focus == frame.focus && bounds == frame.windowBounds &&
+                title == frame.browserTitleID && sample == frame.sample
+        }
+
         func changed(in frame: Snapshot) -> Bool {
             guard focus.sameWindow(as: frame.focus), focus.field == frame.focus.field,
                   bounds == frame.windowBounds, title == frame.browserTitleID,
@@ -100,7 +108,8 @@ struct LiveFilm {
 
     /// Use a copy for a tentative send. Keep the copy on a wait or after
     /// handoff. A failed encode/validation never commits a send timestamp.
-    mutating func sample(at time: Duration, change: Bool, demand: Demand = .normal) -> Sample {
+    mutating func sample(at time: Duration, change: Bool, demand: Demand = .normal,
+                         prioritizeVoice: Bool = false, idleUnchanged: Bool = false) -> Sample {
         quiet = change ? 0 : min(7, quiet + 1)
         // A decoder request is reported only once the writer has taken
         // the preceding frame. Repair it on the very next observation.
@@ -112,12 +121,18 @@ struct LiveFilm {
             return .wait
         }
         let age = time - (sent ?? time)
-        let refresh = demand == .keyFrame || key == nil || age >= .milliseconds(1200)
+        let still = idleUnchanged && !prioritizeVoice && !change && repeats > 0
+        let refresh = demand == .keyFrame || key == nil || (!still && age >= .milliseconds(1200))
             || predictions >= Self.maximumPredictions || time - (key ?? time) >= .seconds(Self.maximumKeyAge)
+        // Coalesce motion frames only while the microphone is active.
+        // Local captures and requests for a fresh decoder reference keep
+        // their normal cadence, including the very first frame.
+        if prioritizeVoice, !refresh, predictions > 0, age < .milliseconds(112) { return .wait }
         if !refresh, !change {
             // Send a clean sample after movement, then thin out repeats.
-            // The planner accepts a transmitted preview for 1.2 seconds.
-            let spacing = Duration.milliseconds(min(860, 260 + repeats * 200))
+            // Stay inside the four-second media freshness limit. Speech or
+            // work immediately restores the 1.2 s planner preview budget.
+            let spacing = Duration.milliseconds(still ? 2400 : min(860, 260 + repeats * 200))
             guard age >= spacing else { return .wait }
         }
         if !refresh, age < backoff { return .wait }
@@ -316,10 +331,38 @@ struct LiveInputTiming {
         onsets.claim(mediaMS:mediaMS,now:now)
     }
     private var onset:TimeInterval?
+    // Estimate speech onset from short PCM slices, not an entire callback's
+    // peak. A noisy tap can otherwise claim the following spoken sentence.
+    // This observer neither filters nor holds back the audio sent to Live.
     private var candidate:TimeInterval?
     private var quiet = 0
     private var started = false
-    private var continuous = 0
+    private var voiced = 0
+    private var lastSlice:TimeInterval?
+    private var lastActive:TimeInterval?
+    private var lastRun:TimeInterval?
+    private var accumulated = 0
+    private var energy = 0.0
+    // The lower tail of recent RMS levels estimates the room, including a
+    // fan or music. Use hysteresis and limit its rise during long utterances.
+    private var levels = [Double]()
+    private var cursor = 0
+    private var room = 0.003
+    private mutating func activity(_ rms:Double) -> Bool {
+        if levels.count < 320 { levels.append(rms) } else { levels[cursor] = rms }
+        cursor = (cursor + 1) % 320
+        if cursor % 20 == 0 {
+            let floor = levels.sorted()[levels.count / 6]
+            let factor = floor < room ? 0.55 : started && levels.count >= 80 ? 0.055 : 0.30
+            room += (min(0.034,floor) - room) * factor
+        }
+        let trigger = max(0.0065, room * 2.15)
+        return rms >= (started && quiet < 10 ? trigger * 0.74 : trigger)
+    }
+    func ongoing(at now:TimeInterval) -> Bool {
+        guard started, let lastActive, let lastSlice, let lastRun, now-lastRun < 16 else { return false }
+        return (0...0.16).contains(now-lastSlice) && (0...0.20).contains(now-lastActive)
+    }
     private var peakAge = 0
     private var peakBridge = 0
     private var peakDepth = 0
@@ -327,28 +370,82 @@ struct LiveInputTiming {
 
     mutating func captured(_ blocks:[MonoConverter.Block], now:TimeInterval) {
         for block in blocks where !block.data.isEmpty {
+            let rate = VoiceWire.rate
             let frames = block.data.count / 2
-            let first = min(now,block.time) - Double(frames)/Double(VoiceWire.rate)
-            if block.rms >= 0.009 {
-                if !started && continuous == 0 { candidate = first }
-                quiet = 0
-                continuous += frames
-                if !started, continuous >= VoiceWire.rate / 25 {
-                    if let candidate { onsets.observed(at:candidate) }
-                    // Keep the oldest unanswered run across a second pause.
-                    // A tap shorter than 40 ms does not establish an onset.
-                    if onset.map({ first - $0 > 12 }) ?? true { onset = candidate }
-                    candidate = nil
-                    started = true
+            let end = min(now,block.time)
+            let size = rate / 100
+            block.data.withUnsafeBytes { (bytes:UnsafeRawBufferPointer) in
+                for i in 0..<frames {
+                    let value = Double(Int16(littleEndian:bytes.loadUnaligned(fromByteOffset:i*2,as:Int16.self)))
+                    energy += value * value
+                    accumulated += 1
+                    if accumulated == size {
+                        let active = activity(sqrt(energy / Double(size)) / 32768)
+                        let first = end - Double(frames - i - 1 + size) / Double(rate)
+                        slice(active:active,start:first)
+                        accumulated = 0
+                        energy = 0
+                    }
                 }
-            } else {
-                candidate = nil
-                quiet += frames
-                continuous = 0
-                if quiet >= Int(Double(VoiceWire.rate) * Self.resetSeconds) { started = false }
             }
         }
     }
+
+    private mutating func slice(active:Bool,start:TimeInterval) {
+        if let prior = lastSlice, start - prior > 0.22 || start < prior - 0.12 {
+            // Do not count a stalled capture callback as acoustic silence.
+            if start - prior > 1 {
+                levels.removeAll(keepingCapacity:true)
+                room = 0.003
+                cursor = 0
+            }
+            quiet = 0
+            voiced = 0
+            started = false
+            candidate = nil
+            lastRun = nil
+            lastActive = nil
+        }
+        lastSlice = start
+        if !active {
+            quiet = min(100,quiet + 1)
+            if quiet >= 15 { candidate = nil; voiced = 0 }
+            if quiet >= Int(Self.resetSeconds * 100) { started = false }
+            return
+        }
+        quiet = 0
+        lastActive = start + 0.01
+        guard !started else { return }
+        if candidate == nil || start - (candidate ?? start) > 0.25 {
+            candidate = start
+            voiced = 0
+        }
+        voiced += 1
+        if voiced >= 8, let first = candidate, start - first >= 0.085 {
+            lastRun = first
+            onsets.observed(at:first)
+            if onset.map({ first - $0 > 12 }) ?? true { onset = first }
+            candidate = nil
+            started = true
+        }
+    }
+    // Never infer the end from elapsed wall time. A matched local pause
+    // supports diagnostics, but only a tight match may shorten dispatch.
+    struct Pause {
+        let time: TimeInterval
+        let matchesSpeech: Bool
+    }
+    func pause(onset:TimeInterval, span:TimeInterval, now:TimeInterval) -> Pause? {
+        guard let lastRun, let lastSlice, let lastActive, onset == lastRun,
+              (0...0.18).contains(now-lastSlice), quiet >= 55,
+              (0.2...40).contains(span), lastActive > onset else { return nil }
+        let difference = lastActive - onset - span
+        // A later spoken clause, missing beginning or media clock drift
+        // leaves the regular transcript-tail deadline in charge.
+        guard abs(difference) <= 0.6 else { return nil }
+        return Pause(time:lastActive, matchesSpeech:(-0.38...0.20).contains(difference))
+    }
+
     mutating func sent(oldest:TimeInterval, began:TimeInterval, finished:TimeInterval, depth:Int) {
         samples += 1
         peakAge = max(peakAge, Self.milliseconds(began - oldest))
@@ -390,6 +487,8 @@ struct LiveMediaPace {
     private var scheduledUntil:TimeInterval = 0
     private var jitter:TimeInterval = 0
     private var lastReport:TimeInterval?
+    private var stableBuffers = 0
+    private var gapDebt:TimeInterval = 0
 
     /// Predict how late the first sample will play. Submitting early moves
     /// frames from the tap queue to Web Audio without making them younger.
@@ -399,7 +498,17 @@ struct LiveMediaPace {
         guard oldest.isFinite, now.isFinite, oldest <= now else { return 0 }
         let packet = Double(LivePCMQueue.packetMilliseconds)/1000
         let allowance = 2 * packet - 2 * Double(Self.minimumLeadMS)/1000
-        return max(0,max(scheduledUntil,now)-oldest-allowance-jitter)
+        let excess = max(0,max(scheduledUntil,now)-oldest-allowance-jitter)
+        // Correct the queued lead separately from the timestamp of a
+        // device callback. After a gap, let a complete callback refill.
+        let buffered = scheduledUntil - now
+        guard buffered > 0, jitter < 0.01 else { return excess }
+        let reserve = stableBuffers >= 6 && gapDebt < 0.002 ? packet / 2 : packet
+        let beyondReserve = buffered - reserve
+        // Drain only measured excess. A real underrun gets a reserve
+        // immediately. Uninterrupted delivery recovers in small increments.
+        let correction = stableBuffers >= 6 ? min(0.10,beyondReserve * 1.4) : min(0.08,beyondReserve)
+        return max(excess,0.16 + max(0,correction - gapDebt))
     }
 
     /// A macOS tap often delivers ~85 ms in one callback. Ship the two
@@ -412,12 +521,19 @@ struct LiveMediaPace {
         return queue.take()
     }
 
-    mutating func queued(milliseconds:Int, now:TimeInterval, liveBridgeMS:Int? = nil) {
+    mutating func queued(milliseconds:Int, now:TimeInterval, liveBridgeMS:Int? = nil, gapMS:Int = 0) {
         // The browser can schedule ordered buffers more reliably than a
         // main-actor timer. Permit one extra *already captured* pair ahead
         // of the current packet. Never wait for new data to fill that pair.
         let period = LivePCMQueue.packetMilliseconds
         bridgeBehind = (liveBridgeMS ?? 0) >= period
+        if gapMS > 0 || bridgeBehind {
+            stableBuffers = 0
+            gapDebt = max(gapDebt,min(0.075,Double(max(0,gapMS))/1000))
+        } else if liveBridgeMS != nil {
+            stableBuffers = min(stableBuffers+1,12)
+            gapDebt *= 0.8
+        }
         let lead = liveBridgeMS.map { 3 * period + min(period/2,max(0,$0)/3) } ?? 105
         // A bridge call that took longer than an entire pair suggests a
         // transient stall. Keep part of that margin for the next callback

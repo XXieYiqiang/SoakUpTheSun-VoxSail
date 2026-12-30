@@ -9,6 +9,7 @@ struct TimingJournal: View {
     @LocalState private var expanded = false
     @LocalState private var filter: Scope = .all
     @LocalState private var focus: UUID?
+    @LocalState private var requestFocus: UUID?
     @LocalState private var limit = 12
     @LocalState private var clearing = false
     @LocalState private var pending: LatencyRetention?
@@ -76,7 +77,8 @@ struct TimingJournal: View {
     }
 
     @ViewBuilder private func details(_ all: [LatencySample]) -> some View {
-        let scoped = focus.map { LatencySample.forTask($0, in: all) } ?? all
+        let taskRows = focus.map { LatencySample.forTask($0, in: all) } ?? all
+        let scoped = requestFocus.map { id in taskRows.filter { $0.request == id } } ?? taskRows
         let visible = filter == .all ? scoped : scoped.filter(matches)
         let stats = LatencySummary.recent(scoped)
         if all.isEmpty {
@@ -98,6 +100,15 @@ struct TimingJournal: View {
                 Button("任务 \(focus.shortLabel) · 返回全部任务") { resetFilters() }
                     .buttonStyle(.plain).foregroundStyle(Color.tide)
             }
+            if let requestFocus {
+                Button("请求 \(requestFocus.shortLabel) · 返回全部请求") {
+                    self.requestFocus = nil
+                    limit = 24
+                }.buttonStyle(.plain).foregroundStyle(Color.tide)
+            }
+            if filter == .model || requestFocus != nil {
+                Text("首事件和首段内容从发出请求起算，各阶段可能重叠。心跳仅反映通道往返。等待首包包含网络和服务端耗时，服务端未报告时无法单独拆分。").guideText()
+            }
             if visible.isEmpty {
                 Text("当前筛选下没有事件。").guideText()
             }
@@ -108,7 +119,7 @@ struct TimingJournal: View {
             if visible.count > limit {
                 Button("显示更早的记录") { limit += 24 }.buttonStyle(.plain).foregroundStyle(Color.tide)
             }
-            Text("声音到首字为估算。交接到首动作含人工确认，模型首响含网络与服务处理。各阶段可能并行，耗时不可直接相加。")
+            Text("声音到首字为估算。交接到首动作含人工确认，首个预览或回复含网络与服务处理。各阶段可能并行，耗时不可直接相加。")
                 .guideText(12).fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -142,17 +153,22 @@ struct TimingJournal: View {
                 Text(row.stage.label).fontWeight(.medium)
                 if let kind = row.kind { Text(kind.label(for:row.stage)).foregroundStyle(Color.subtle) }
                 Spacer()
-                Text(row.outcome.label).foregroundStyle(row.outcome.needsAttention ? Color.sunset : Color.bodyInk)
+                Text(outcomeLabel(row)).foregroundStyle(row.outcome.needsAttention ? Color.sunset : Color.bodyInk)
                 if let ms = row.milliseconds { Text("\(ms) ms").monospacedDigit().fontWeight(.medium) }
             }
             HStack(spacing: 12) {
                 if let task = row.task {
-                    Button("任务 \(task.shortLabel)") { focus = task; filter = .all; limit = 24 }
+                    Button("任务 \(task.shortLabel)") { focus = task; requestFocus = nil; filter = .all; limit = 24 }
                         .buttonStyle(.plain).foregroundStyle(Color.tide).help("只看此任务及关联语音")
                 }
                 if let id = row.turn, row.request == nil { Text("语音 \(id.shortLabel)") }
                 if let id = row.request {
-                    Text((row.stage.belongsToCall ? "通话 " : "请求 ") + id.shortLabel)
+                    if row.stage.belongsToCall {
+                        Text("通话 " + id.shortLabel)
+                    } else {
+                        Button("请求 " + id.shortLabel) { requestFocus = id; filter = .all; limit = 24 }
+                            .buttonStyle(.plain).foregroundStyle(Color.tide).help("只看这一次请求的各阶段")
+                    }
                 }
                 if let step = row.step, step > 0 { Text("步骤 \(step)") }
                 if let code = row.status { Text(row.kind == .socket ? "状态 \(code)" : "HTTP \(code)") }
@@ -160,11 +176,27 @@ struct TimingJournal: View {
         }.font(.system(size: 12.5)).textSelection(.enabled)
     }
 
+    private func outcomeLabel(_ row:LatencySample) -> String {
+        guard row.stage == .backupSkipped else { return row.outcome.label }
+        switch row.outcome {
+        case .superseded: return "语音或任务已变化"
+        case .skipped: return "当前规划不适用备用"
+        case .blocked: return "并发、设置或用量限制"
+        case .ignored: return "主请求已有输出或尚未发出"
+        case .rejected: return "未能预留请求"
+        case .unverified: return "页面或焦点已变化"
+        default: return row.outcome.label
+        }
+    }
+
     private func matches(_ row: LatencySample) -> Bool {
         if filter == .exceptions {
             return row.outcome.needsAttention || [.fallback, .retry, .backup, .callRecovery, .deviceRecovery].contains(row.stage)
         }
         switch row.stage {
+        case .packetBuild, .socketOpen, .socketRTT, .socketWrite, .httpReused, .requestDNS, .requestConnect, .requestTLS, .requestUpload, .requestWait,
+             .reportedServer, .firstEvent, .firstGenerated, .eventToContent, .contentToStep, .noContent,
+             .backupArmed, .backupSkipped, .backupWon, .revisionBatch, .focusReused, .entryRetained, .goalReduced: return filter == .model
         case .requestQueue, .requestBuild, .socketRotation, .requestStart, .firstResponse, .firstStep, .requestEnd,
              .fallback, .retry, .backup: return filter == .model
         case .run, .planning, .observation, .preflight, .dispatch, .settling, .replayBlocked: return filter == .desktop
@@ -180,6 +212,7 @@ struct TimingJournal: View {
 
     private func resetFilters() {
         focus = nil
+        requestFocus = nil
         limit = 12
         filter = .all
         exportResult = ""
@@ -254,6 +287,7 @@ private extension LatencyStage {
         case .speechPause: "已确认语音暂停"
         case .speechRenewed: "动作下发后再次发声"
         case .lateSpeech: "迟到的语音已归入原任务"
+        case .forecastLead: "交接前已开始视觉规划"
         case .forecastReady: "取用提前规划结果"
         case .forecastJoined: "接续提前规划的等待时间"
         case .forecastDeclined: "未采用提前规划"
@@ -273,7 +307,30 @@ private extension LatencyStage {
         case .requestBuild: "准备请求"
         case .socketRotation: "切换规划连接"
         case .requestStart: "请求发出"
-        case .firstResponse: "模型首响"
+        case .packetBuild: "准备画面与上下文"
+        case .socketOpen: "规划 WebSocket 握手完成（可能与发送重叠）"
+        case .socketRTT: "通道心跳往返（参考）"
+        case .socketWrite: "通道发送完成"
+        case .requestDNS: "DNS 解析"
+        case .requestConnect: "连接建立（含 TLS）"
+        case .httpReused: "复用了 HTTP 连接"
+        case .requestTLS: "TLS 握手"
+        case .requestUpload: "HTTP 请求发送"
+        case .requestWait: "发送结束至响应头（含网络）"
+        case .reportedServer: "服务端自报处理"
+        case .firstEvent: "发出至首个事件"
+        case .firstGenerated: "发出至首段内容"
+        case .eventToContent: "首事件至首段内容"
+        case .contentToStep: "首段内容至可用步骤"
+        case .noContent: "结束前未收到内容"
+        case .backupArmed: "备用触发阈值"
+        case .backupSkipped: "备用未启动"
+        case .backupWon: "备用结果被采用"
+        case .revisionBatch: "合并语音增量"
+        case .focusReused: "复用已定位的输入框"
+        case .entryRetained: "按原输入回执核对"
+        case .goalReduced: "精简当前规划目标"
+        case .firstResponse: "首个预览或回复"
         case .firstStep: "首个可用步骤"
         case .requestEnd: "请求全程"
         case .fallback: "切换传输方式"

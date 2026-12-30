@@ -25,6 +25,18 @@ public struct WebsiteVisit: Hashable, Sendable {
     }
 }
 
+/// Native identities from one focused tab strip, never titles or URLs.
+package struct BrowserTabRoster: Sendable, Equatable {
+    package let tabs: Set<UInt>
+    package let current: UInt
+    package init?(tabs:[UInt], current:UInt) {
+        let members = Set(tabs)
+        guard members.count == tabs.count, members.contains(current) else { return nil }
+        self.tabs = members
+        self.current = current
+    }
+}
+
 /// A successful browser launch is useful evidence for "then search ...".
 /// Resolve the actual app locally. A model-supplied app name, page title or
 /// observation from a different call cannot prove which browser is active.
@@ -44,10 +56,12 @@ extension BrowserChecking {
 @MainActor package protocol BrowserTabRouting: BrowserChecking {
     var frontSearchBrowser: BrowserSearch.Browser? { get }
     func isEmptyBrowserTab(_ scene:Snapshot) -> Bool
+    func tabs(in scene: Snapshot) async -> BrowserTabRoster?
 }
 
 extension BrowserTabRouting {
     package func isEmptyBrowserTab(_ scene:Snapshot) -> Bool { false }
+    package func tabs(in scene: Snapshot) async -> BrowserTabRoster? { nil }
 }
 
 extension BrowserSearch.Browser {
@@ -114,6 +128,89 @@ struct BrowserClause {
               !["吗","呢","吧","呀","一下","的时候","再","然后"].contains(where:key.hasSuffix),
               term.captures(#"[\p{L}\p{N}][\p{L}\p{N} +#._-]{0,95}"#) != nil else { return nil }
         query = term
+    }
+
+    /// A repeat can confirm a pending query, never select a different provider,
+    /// browser or search scope. Only compare against an already parsed query.
+    enum Echo { case same, growing, unrelated }
+
+    /// A separate Live turn may contain only the object of a previously
+    /// admitted search. Keep the actual spelling for the final admission check.
+    static func completingSearch(_ raw:String, provider:BrowserSearch.Provider) -> String? {
+        let term = raw.trimmed.trimmingCharacters(in:CharacterSet(charactersIn:"，,。！! "))
+        guard (1...96).contains(term.count), SpeechAct(term) == .request,
+              !LiveRevision.hasFollowup(term), !LiveRevision.isCorrection(term),
+              !SpokenContinuation.preamble(term), !SpokenContinuation.needsObject(term),
+              !PlanningFocus.urgency(term), !term.hasAny(SpeechLexicon.commands + SpeechLexicon.brakes),
+              !term.hasAny(["为什么","为啥","怎么","干嘛","你在","不用","算了","不搜","等等","已经","改为","如果","比如","重新","还没","不要","能不能"]),
+              !["好","嗯","对","是的","没错","继续","一下","好的","okay","ok"].contains(term.normalized),
+              let joined = SpokenContinuation.joined("搜索一下 ",term),
+              let clause = BrowserClause(joined), clause.query == term, clause.acceptsWebQuery(provider)
+        else { return nil }
+        return joined
+    }
+
+    func echo(_ raw: String) -> Echo {
+        let value = raw.trimmingCharacters(in: CharacterSet(charactersIn: "，,。！! \t"))
+        guard !value.isEmpty, value.count <= 150, !value.contains(where:\.isNewline),
+              !value.hasAny(["再搜","再查","重新","再来","另外","重搜","换成","不要","别搜","不是"]),
+              !LiveRevision.literal(value), !ConversationCue.hasReplacement(value),
+              let m = value.captures(#"(?:请|你|帮我|给我|麻烦|现在|快点|\s){0,8}(?:搜索|搜一搜|搜)(?:一下)?\s*(.*)"#)
+        else { return .unrelated }
+        let word = m[1].trimmed
+        if word == query { return .same }
+        if word.count == query.count + 1, word.hasPrefix(query),
+           let end = word.last, "啊呀吧嘛".contains(end) { return .same }
+        if query.hasPrefix(word) { return .growing }
+        return .unrelated
+    }
+
+    struct Restatement {
+        let original: String
+        let clause: BrowserClause
+        let partial: Bool
+    }
+
+    /// Split only at actual transcript boundaries. The first complete clause
+    /// owns the literal spelling; later words must each account for themselves.
+    static func restatement(_ raw: String) -> Restatement? {
+        let edges = CharacterSet(charactersIn: "，,。！! \t")
+        guard raw.count <= 500, !raw.contains(where:\.isNewline),
+              !raw.hasAny(["?","？","“","”","\"","「","」","‘","’","假设","比如","如果","例如"]),
+              !LiveRevision.literal(raw), !Boundary.sensitive(raw),
+              !LocalIntent.isAsideOrRefusal(raw), !ConversationCue.hasReplacement(raw)
+        else { return nil }
+        let body = raw.trimmingCharacters(in:edges)
+        if let clause = BrowserClause(body) {
+            return Restatement(original:body,clause:clause,partial:false)
+        }
+        let parts = body.components(separatedBy:CharacterSet(charactersIn:"，,。！!"))
+            .map(\.trimmed).filter { !$0.isEmpty }
+        guard (2...12).contains(parts.count) else { return nil }
+        for i in 1..<parts.count {
+            let head = parts.prefix(i).joined(separator:",")
+            guard let clause = BrowserClause(head) else { continue }
+            var repeated = false
+            for j in i..<parts.count {
+                let part = parts[j]
+                if ["对","对的","没错","是的","嗯","好的"].contains(part) || PlanningFocus.urgency(part) {
+                    continue
+                }
+                switch clause.echo(part) {
+                case .same: repeated = true
+                case .growing where j == parts.count - 1:
+                    return Restatement(original:head,clause:clause,partial:true)
+                default: return nil
+                }
+            }
+            // A filler by itself after a comma might still be the start
+            // of a different instruction. It is never a second authorization.
+            guard repeated || body.hasAny(["。","！","!"]) else {
+                return Restatement(original:head,clause:clause,partial:true)
+            }
+            return Restatement(original:head,clause:clause,partial:false)
+        }
+        return nil
     }
 
     func request(using previous: BrowserSearch.Browser?, provider: BrowserSearch.Provider) -> BrowserSearch? {

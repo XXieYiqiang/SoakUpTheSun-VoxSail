@@ -89,7 +89,39 @@ public struct StatusFailure: LocalizedError, Equatable, Sendable {
     }
 }
 
-final class NoRedirects: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+final class NoRedirects: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
+    private let timing: PlannerTiming?
+    private let webSocketStarted: ContinuousClock.Instant?
+    init(timing: PlannerTiming? = nil, webSocketStarted: ContinuousClock.Instant? = nil) {
+        self.timing = timing
+        self.webSocketStarted = webSocketStarted
+    }
+
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask,
+                    didOpenWithProtocol protocolName: String?) {
+        guard let webSocketStarted else { return }
+        let elapsed = LatencyTrace.ms(since:webSocketStarted)
+        Task { @MainActor in LatencyTrace.record(.socketOpen, elapsed, kind:.socket) }
+    }
+
+    // Reduce metrics on the delegate queue. Never retain URLs, headers or bodies.
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        guard let timing, let tx = metrics.transactionMetrics.last else { return }
+        func span(_ stage:LatencyStage, _ a:Date?, _ b:Date?) -> (LatencyStage,Int)? {
+            guard let a, let b, b >= a else { return nil }
+            return (stage,Int((b.timeIntervalSince(a)*1000).rounded()))
+        }
+        let values = [
+            span(.requestDNS,tx.domainLookupStartDate,tx.domainLookupEndDate),
+            span(.requestConnect,tx.connectStartDate,tx.connectEndDate),
+            span(.requestTLS,tx.secureConnectionStartDate,tx.secureConnectionEndDate),
+            span(.requestUpload,tx.requestStartDate,tx.requestEndDate),
+            span(.requestWait,tx.requestEndDate,tx.responseStartDate)
+        ].compactMap { $0 }
+        let reused = tx.isReusedConnection
+        Task { @MainActor in timing.networkIntervals(values,reused:reused) }
+    }
+
     func urlSession(
         _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
         newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
@@ -129,85 +161,101 @@ public final class PrivateTransport: StepTransport, @unchecked Sendable {
     }
     func fetch(_ request:URLRequest, api:ModelAPI,
                update:@escaping @MainActor @Sendable (PlanProgress)->Void,
-               steps:StepReceiver?, timing:PlannerTiming? = nil) async throws -> ModelReply {
+               steps:StepReceiver?, timing:PlannerTiming? = nil, isolated:Bool = false) async throws -> ModelReply {
         do {
             try Task.checkCancellation()
-            let (stream, response) = try await session.bytes(for: request)
-            defer { stream.task.cancel() }
-            if let http = response as? HTTPURLResponse { timing?.receivedHTTP(http.statusCode) }
-            guard let http = response as? HTTPURLResponse, http.url == request.url else { throw StatusFailure(302) }
-            guard (200..<300).contains(http.statusCode) else { throw StatusFailure(http.statusCode) }
-            guard http.expectedContentLength <= 8_000_000 else { throw SailError("回复超出安全长度。") }
-            let isSSE = http.mimeType?.lowercased() == "text/event-stream"
-            var tools = Set<String>()
-            if api == .responses, let data = request.httpBody, data.range(of:Data("\"tool_choice\"".utf8)) != nil,
-               let packet = try JSONSerialization.jsonObject(with:data) as? [String:Any],
-               packet["tool_choice"] as? String == "required", let offered = packet["tools"] as? [[String:Any]] {
-                tools = Set(offered.compactMap { $0["name"] as? String })
-            }
-            if !isSSE {
-                var data = Data()
-                for try await byte in stream {
-                    if data.isEmpty { timing?.generatedContent() }
-                    data.append(byte)
-                    if data.count % 4096 == 0 { try Task.checkCancellation() }
-                    guard data.count <= 2_000_000 else { throw SailError("回复过长，请开启流式传输或缩短回答。") }
-                }
+            let dedicated = isolated ? URLSession(configuration:session.configuration, delegate:NoRedirects(), delegateQueue:nil) : nil
+            defer { dedicated?.invalidateAndCancel() }
+            let (stream, response) = try await (dedicated ?? session).bytes(for: request, delegate: timing.map { NoRedirects(timing:$0) })
+            let transfer = stream.task
+            defer { transfer.cancel() }
+            return try await withTaskCancellationHandler {
                 try Task.checkCancellation()
-                return try ReplyAccumulator.full(data, api: api, tools:tools)
-            }
-            var accumulator = ReplyAccumulator(api: api, tools:tools)
-            var reader = StepReader()
-            var line = Data()
-            var event = ""
-            var bytes = 0
-            var last = 0.0
-            var generated = false
-            // Count before buffering lines. An endpoint cannot grow an endless line in memory.
-            for try await byte in stream {
-                bytes += 1
-                guard bytes <= 8_000_000, line.count < 1_000_000 else { throw SailError("回复超出安全长度。") }
-                if byte != 10 {
-                    line.append(byte)
-                    continue
-                }
-                try Task.checkCancellation()
-                if line.last == 13 { line.removeLast() }
-                guard let value = String(data: line, encoding: .utf8) else { throw SailError("回复不是有效的 UTF-8 文本。") }
-                line.removeAll(keepingCapacity: true)
-                if value.hasPrefix("data:") {
-                    if !event.isEmpty { event += "\n" }
-                    event += String(value.dropFirst(5)).trimmed
-                } else if value.isEmpty && !event.isEmpty {
-                    let delta = try accumulator.accept(event: event)
-                    if !generated, accumulator.hasGeneratedContent {
-                        generated = true
-                        timing?.generatedContent()
-                    }
-                    if let steps {
-                        for item in accumulator.steps(delta,reader:&reader) {
-                            try Task.checkCancellation()
-                            await steps(item)
-                        }
-                    }
-                    event = ""
-                    if accumulator.complete { break }
-                    let elapsed = ProcessInfo.processInfo.systemUptime
-                    if (!accumulator.text.isEmpty || accumulator.hasDrawing)
-                        && elapsed - last >= (accumulator.text.utf8.count < 1500 ? 0.023 : 0.13)
-                    {
-                        last = elapsed
-                        await update(accumulator.progress)
-                    }
-                }
-            }
-            try Task.checkCancellation()
-            if !event.isEmpty && line.isEmpty { try accumulator.accept(event: event) }
-            return try accumulator.finish()
+                return try await consume(stream,response:response,request:request,api:api,update:update,steps:steps,timing:timing)
+            } onCancel: { transfer.cancel() }
         } catch let error as URLError {
             timing?.failedNetwork()
             throw Self.connectionError(error)
         }
+    }
+
+    private func consume(_ stream:URLSession.AsyncBytes, response:URLResponse, request:URLRequest, api:ModelAPI,
+                         update:@escaping @MainActor @Sendable (PlanProgress)->Void,
+                         steps:StepReceiver?, timing:PlannerTiming?) async throws -> ModelReply {
+        if let http = response as? HTTPURLResponse {
+            timing?.receivedHTTP(http.statusCode)
+            timing?.serverTime(http.value(forHTTPHeaderField:"openai-processing-ms"))
+        }
+        guard let http = response as? HTTPURLResponse, http.url == request.url else { throw StatusFailure(302) }
+        guard (200..<300).contains(http.statusCode) else { throw StatusFailure(http.statusCode) }
+        guard http.expectedContentLength <= 8_000_000 else { throw SailError("回复超出安全长度。") }
+        let isSSE = http.mimeType?.lowercased() == "text/event-stream"
+        var tools = Set<String>()
+        if api == .responses, let data = request.httpBody, data.range(of:Data("\"tool_choice\"".utf8)) != nil,
+           let packet = try JSONSerialization.jsonObject(with:data) as? [String:Any],
+           packet["tool_choice"] as? String == "required", let offered = packet["tools"] as? [[String:Any]] {
+            tools = Set(offered.compactMap { $0["name"] as? String })
+        }
+        if !isSSE {
+            var data = Data()
+            for try await byte in stream {
+                if data.isEmpty { timing?.firstEvent(); timing?.generatedContent() }
+                data.append(byte)
+                if data.count % 4096 == 0 { try Task.checkCancellation() }
+                guard data.count <= 2_000_000 else { throw SailError("回复过长，请开启流式传输或缩短回答。") }
+            }
+            try Task.checkCancellation()
+            return try ReplyAccumulator.full(data, api: api, tools:tools)
+        }
+        var accumulator = ReplyAccumulator(api: api, tools:tools)
+        var reader = StepReader()
+        var line = Data()
+        var event = ""
+        var bytes = 0
+        var last = 0.0
+        var generated = false
+        // Count before buffering lines. An endpoint cannot grow an endless line in memory.
+        for try await byte in stream {
+            bytes += 1
+            guard bytes <= 8_000_000, line.count < 1_000_000 else { throw SailError("回复超出安全长度。") }
+            if byte != 10 {
+                line.append(byte)
+                continue
+            }
+            try Task.checkCancellation()
+            if line.last == 13 { line.removeLast() }
+            guard let value = String(data: line, encoding: .utf8) else { throw SailError("回复不是有效的 UTF-8 文本。") }
+            line.removeAll(keepingCapacity: true)
+            if value.hasPrefix("data:") {
+                if !event.isEmpty { event += "\n" }
+                event += String(value.dropFirst(5)).trimmed
+            } else if value.isEmpty && !event.isEmpty {
+                timing?.firstEvent()
+                let delta = try accumulator.accept(event: event)
+                if !generated, accumulator.hasGeneratedContent {
+                    generated = true
+                    timing?.generatedContent()
+                }
+                if let steps {
+                    for item in accumulator.steps(delta,reader:&reader) {
+                        try Task.checkCancellation()
+                        await steps(item)
+                    }
+                }
+                event = ""
+                if accumulator.complete { break }
+                let elapsed = ProcessInfo.processInfo.systemUptime
+                if (!accumulator.text.isEmpty || accumulator.hasDrawing)
+                    && elapsed - last >= (accumulator.text.utf8.count < 1500 ? 0.023 : 0.13)
+                {
+                    last = elapsed
+                    await update(accumulator.progress)
+                }
+            }
+        }
+        try Task.checkCancellation()
+        if !event.isEmpty && line.isEmpty { try accumulator.accept(event: event) }
+        return try accumulator.finish()
     }
 
     static func connectionError(_ error: URLError) -> Error {

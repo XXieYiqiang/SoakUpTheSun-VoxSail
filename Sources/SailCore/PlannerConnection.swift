@@ -23,7 +23,7 @@ import Foundation
         config.urlCache = nil
         config.urlCredentialStorage = nil
         config.timeoutIntervalForRequest = handshake.timeoutInterval
-        session = URLSession(configuration:config, delegate:NoRedirects(), delegateQueue:nil)
+        session = URLSession(configuration:config, delegate:NoRedirects(webSocketStarted:.now), delegateQueue:nil)
         socket = session.webSocketTask(with:handshake)
         socket.maximumMessageSize = Self.messageLimit
         socket.resume()
@@ -108,6 +108,7 @@ import Foundation
         var terminal = false
         var buffered = 0
         var received = 0
+        var checkAt: Instant?
         init(feed: Events.Continuation) { self.feed = feed }
     }
     private let create: Factory
@@ -121,6 +122,12 @@ import Foundation
     private var born = Instant.now
     private var live = Instant.now
     private var idleSince = Instant.now
+    // A call owns one transport, not an extension of any response's lifetime.
+    var keepForCall = false
+    private static let idleHeartbeat: Duration = .seconds(22)
+    private var keepingIdle: Bool {
+        keepForCall && lanes.isEmpty && !retireWhenIdle && streamsRemaining > 0
+    }
     private var firstEvent: Duration?
     private var probeGrace: Duration = .seconds(12)
     private var lanes = [String:Active]()
@@ -128,6 +135,9 @@ import Foundation
     private var streamsRemaining = distinctStreamLimit
     private var window = initialWindow
     private var draining = [String:Instant]()
+    // Cancelled writes can still be buffered by URLSession. Retire the
+    // connection only after its last live consumer has left.
+    private var retireWhenIdle = false
     private var heads = [Head]()
     private var scope:URLRequest?
     private(set) var lastFailure:Instant?
@@ -139,7 +149,7 @@ import Foundation
         writes.keys.reduce(lanes.count) { $0 + (lanes[$1] == nil ? 1 : 0) }
     }
     var ready:Bool {
-        wire != nil && streamsRemaining > 0 && !retiring(at: .now) && probeDeadline == nil
+        wire != nil && !retireWhenIdle && streamsRemaining > 0 && !retiring(at: .now) && (probeDeadline == nil || keepingIdle)
             && count < Self.capacity && occupied < window
     }
     init(create: @escaping Factory = { PlannerSocket($0) }) {
@@ -185,6 +195,7 @@ import Foundation
         probeGrace = .seconds(12)
         heads.removeAll()
         draining.removeAll()
+        retireWhenIdle = false
         writes.removeAll()
         streamsRemaining = Self.distinctStreamLimit
         window = Self.initialWindow
@@ -229,7 +240,7 @@ import Foundation
         // A busy wire must finish its accepted work. Until it drains,
         // new requests can use standalone input over HTTP instead.
         if wire != nil, lanes.isEmpty,
-           streamsRemaining == 0 || retiring(at: .now) || count >= Self.capacity || occupied >= window {
+           retireWhenIdle || streamsRemaining == 0 || retiring(at: .now) || count >= Self.capacity || occupied >= window {
             reset()
         }
         guard wire == nil else { return }
@@ -262,6 +273,7 @@ import Foundation
         min(.seconds(30), max(.seconds(8), (firstEvent ?? .seconds(8)) * 2))
     }
     private var idleDeadline: Instant {
+        if keepingIdle { return retireAt }
         let latest = heads.lazy.map(\.expires).max() ?? idleSince
         return min(retireAt, max(latest, idleSince + quietWindow))
     }
@@ -270,9 +282,9 @@ import Foundation
         pendingPing = nil
         probeDeadline = nil
     }
-    private func probe(at now: Instant) {
+    private func probe(at now: Instant, checkingFirstEvent: Bool = false) {
         let run = identity
-        probeDeadline = now + probeGrace
+        probeDeadline = now + (checkingFirstEvent ? min(.seconds(5),probeGrace) : probeGrace)
         pendingPing = Task { [weak self, weak wire] in
             guard !Task.isCancelled, self?.identity == run, let wire else { return }
             let start = Instant.now
@@ -281,8 +293,16 @@ import Foundation
                 guard !Task.isCancelled, let self, identity == run else { return }
                 live = .now
                 let elapsed = start.duration(to: live)
-                health.pong(after: elapsed)
-                probeGrace = min(.seconds(20), max(.seconds(6), elapsed * 8))
+                LatencyTrace.record(.socketRTT, LatencyTrace.ms(since:start), kind:.socket)
+                // A pong can arrive after the entire useful first-response
+                // window. Drain existing streams without routing new work
+                // to this wire or making the next probe wait even longer.
+                if elapsed >= .milliseconds(ResponsePace.minimum) {
+                    retireWhenIdle = true
+                } else {
+                    health.pong(after: elapsed)
+                    probeGrace = min(.seconds(20), max(.seconds(6), elapsed * 8))
+                }
                 pendingPing = nil
                 probeDeadline = nil
                 schedule()
@@ -297,7 +317,13 @@ import Foundation
     private func schedule() {
         guard wire != nil else { return }
         var due = lanes.isEmpty ? idleDeadline : (probeDeadline ?? live + quietWindow)
+        if keepingIdle { due = min(due, probeDeadline ?? live + Self.idleHeartbeat) }
         for slot in lanes.values where !slot.terminal { due = min(due, slot.last + PlannerSocket.inactivityLimit) }
+        if probeDeadline == nil {
+            for slot in lanes.values {
+                if let first = slot.checkAt { due = min(due,first) }
+            }
+        }
         for deadline in draining.values { due = min(due, deadline) }
         if let scheduled, scheduled <= due { return }
         wakeup?.cancel()
@@ -316,13 +342,20 @@ import Foundation
         draining = draining.filter { $0.value > now }
         expireRequests(lastActiveBefore: now - PlannerSocket.inactivityLimit)
         guard wire != nil else { return }
-        if lanes.isEmpty {
+        let checkFirst = lanes.values.contains { slot in
+            guard let due = slot.checkAt else { return false }
+            return due <= now
+        }
+        if retiring(at:now), lanes.isEmpty { reset(); return }
+        if lanes.isEmpty && !keepingIdle {
             stopProbe()
-            if retiring(at: now) { reset(); return }
         } else if let probeDeadline {
             if now >= probeDeadline { down(URLError(.timedOut),identity); return }
-        } else if now >= live + quietWindow {
-            probe(at: now)
+        } else if now >= live + (keepingIdle ? Self.idleHeartbeat : quietWindow) || checkFirst {
+            // One ping covers all currently silent lanes. It sends no
+            // model input and does not count as a first response.
+            for slot in lanes.values { slot.checkAt = nil }
+            probe(at: now,checkingFirstEvent:checkFirst)
         }
         schedule()
     }
@@ -333,8 +366,18 @@ import Foundation
         guard lanes[lane] === slot else { return }
         lanes[lane] = nil
         let now = Instant.now
-        if slot.sent && !slot.terminal { draining[lane] = now + quietWindow }
+        if slot.sent && !slot.terminal {
+            draining[lane] = now + quietWindow
+            if slot.received == 0 && (slot.last.duration(to:now) >= .seconds(3) || draining.count >= Self.initialWindow) {
+                retireWhenIdle = true
+            }
+        }
         if lanes.isEmpty {
+            if retireWhenIdle {
+                LatencyTrace.record(.socketRotation,outcome:.superseded,kind:.socket)
+                reset()
+                return
+            }
             stopProbe()
             idleSince = now
         }
@@ -383,6 +426,7 @@ import Foundation
             firstEvent = firstEvent.map { ($0 * 3 + delay) / 4 } ?? delay
         }
         slot.last = live
+        slot.checkAt = nil
         slot.terminal = terminal
         if let rejection {
             // Only a rejection of this exact, never-started stream authorizes
@@ -436,7 +480,11 @@ import Foundation
         let run = identity
         let (stream, feed) = Events.makeStream(bufferingPolicy:.bufferingOldest(1024))
         let slot = Active(feed: feed)
-        if lanes.isEmpty { live = .now }
+        if lanes.isEmpty {
+            // An idle ping never holds up the first write or supplies its timeout.
+            stopProbe()
+            live = .now
+        }
         // Reserve synchronously with the lane, before the sending task
         // can suspend. A cancelled write may still reach the provider.
         streamsRemaining -= 1
@@ -457,9 +505,14 @@ import Foundation
             }
             slot.sent = true
             slot.last = .now
+            if retainContext && timing != nil, let self {
+                slot.checkAt = slot.last + .milliseconds(1600)
+                self.schedule()
+            }
             timing?.start(.socket, rotated: replacingFullWire)
             do {
                 try await wire.send(text)
+                timing?.socketWritten()
                 if self?.identity == run { self?.writes[lane] = nil }
             } catch { self?.down(error,run) }
         }

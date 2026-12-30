@@ -136,6 +136,7 @@ struct PreRoll: Sendable {
 /// the arrival order even if a main actor callback is still in the queue at that point.
 final class VoiceSampleQueue: @unchecked Sendable {
     private let converter: MonoConverter
+    var witness:AsyncStream<MonoConverter.Block>.Continuation?
     private var pending = [MonoConverter.Block]()
     private let lock = NSLock()
     private var failure: SailError?
@@ -165,7 +166,12 @@ final class VoiceSampleQueue: @unchecked Sendable {
                 packet.time = min(packet.time, end)
             }
         }
-        if !packet.data.isEmpty { pending.append(packet) }
+        if !packet.data.isEmpty {
+            pending.append(packet)
+            // Optional consumer never backpressures the uplink. A gap
+            // invalidates the local audio timeline for this call.
+            if let witness, case .dropped = witness.yield(packet) { witness.finish() }
+        }
     }
     func take(final: Bool = false) throws -> [MonoConverter.Block] {
         lock.lock()

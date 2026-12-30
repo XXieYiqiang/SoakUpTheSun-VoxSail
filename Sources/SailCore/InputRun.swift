@@ -51,14 +51,31 @@ struct InputRun {
     private var display: Monitor?
     private var page: Int?
     private var closures = 0
+    private var initialWindow: ReceiptTarget?
+    private var remainingTabs: Set<UInt>?
+
+    // A new plan may continue only when the last targeted tab is gone,
+    // no other member changed, and the next selected tab was in scope.
+    func continuesTabs(in scene: Snapshot, roster: BrowserTabRoster?) -> Bool {
+        guard closures > 0, let roster, let remainingTabs,
+              initialWindow?.matchesView(scene) == true else { return false }
+        return remainingTabs == roster.tabs && remainingTabs.contains(roster.current)
+    }
 
     private func sameSurface(_ scene: Snapshot) -> Bool {
         window?.sameWindow(as: scene.focus) == true && display == scene.monitor &&
             bounds == scene.windowBounds && page == scene.browserTitleID
     }
 
-    mutating func sent(_ item: PlanItem, in scene: Snapshot) {
-        if item.closesBrowserTab(in: scene.focus.bundle) { closures += 1 }
+    mutating func sent(_ item: PlanItem, in scene: Snapshot, roster:BrowserTabRoster? = nil) {
+        if item.closesBrowserTab(in: scene.focus.bundle) {
+            if closures == 0 {
+                initialWindow = ReceiptTarget(scene)
+                remainingTabs = roster?.tabs
+            }
+            if let roster { remainingTabs?.remove(roster.current) } else { remainingTabs = nil }
+            closures += 1
+        }
         if case .hover = item.action { return }
         guard let event = Event(item) else { tail.removeAll(); return }
         if !sameSurface(scene) {

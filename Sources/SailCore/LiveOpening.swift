@@ -87,6 +87,7 @@ struct LiveOpening: Sendable {
     static func namedDestination(_ words:String) -> (name:String, more:Bool)? {
         guard (3...600).contains(words.count), !Boundary.sensitive(words),
               !LocalIntent.isAsideOrRefusal(words), !ConversationCue.hasReplacement(words),
+              !ScreenReference.needsScreen(words),
               !words.hasAny(["假设","比如","如果","不要","不用","取消","？","?","别","刚才","文件","这个","那个","第一个","结果","页面","网址","链接","上次","之前","桌面","图标","程序坞","菜单","按钮","窗口"]),
               let parts = words.trimmed.captures(lead + #"([A-Za-z0-9\p{Han} ]{1,40}?)(?:[,， ]*("# + links + #".+))?[。！!]*"#),
               Boundary.permitsAppName(parts[1]) else { return nil }
@@ -99,7 +100,11 @@ struct LiveOpening: Sendable {
     static func partialSpelling(_ destination:(name:String, more:Bool)?, names:Set<String>) -> Bool {
         guard let destination, !destination.more, !names.isEmpty else { return false }
         let key = destination.name.normalized
-        return !key.isEmpty && !names.contains(key) && names.contains { $0.hasPrefix(key) }
+        guard !key.isEmpty, !names.contains(key) else { return false }
+        // A qualifier belongs to the request, not to the alias. Strip it
+        // only for prefix detection. Never turn "new X" into "activate X".
+        let noun = key.captures(#"(?:新的|另一个|另外一个|一个新的|默认的|我的)(.+)"#)?[1] ?? key
+        return !names.contains(noun) && names.contains { $0.hasPrefix(noun) }
     }
 
     /// The original launch already has a receipt. Only its own browser

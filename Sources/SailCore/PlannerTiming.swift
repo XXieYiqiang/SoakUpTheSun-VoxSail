@@ -28,7 +28,136 @@ import os
     // class, without another actor hop in the response stream.
     private nonisolated let http = OSAllocatedUnfairLock(initialState: (status: Int?.none, network: false, generated: false))
 
-    init(visual: Bool) { category = visual ? .visual : .text }
+    private struct WireTimes: Sendable {
+        var event: ContinuousClock.Instant?
+        var content: ContinuousClock.Instant?
+        var serverMS: Int?
+    }
+    private nonisolated let wire = OSAllocatedUnfairLock(initialState: WireTimes())
+    private var eventLogged = false
+    private var contentLogged = false
+    private var firstAccepted: ContinuousClock.Instant?
+    @TaskLocal static var contest: PlanningRace?
+    @TaskLocal private static var preparation: Int?
+    private let packetMS = PlannerTiming.preparation
+    private weak var arbitration = PlannerTiming.contest
+    private var won = false
+    func reportWin() {
+        guard !won else { return }
+        won = true
+        record(.backupWon,step:nextStep)
+    }
+    var alternate: Bool { origin?.stage == .backup && origin?.turn == turn }
+    // Decide before start() consumes the attempt label. A backup of an
+    // HTTP fallback should not queue behind that same connection pool.
+    var usingHTTP: Bool { transport == .http && !ended }
+    var primaryOnHTTP: Bool { alternate && arbitration?.primary?.transport == .http }
+    var isRetry: Bool { origin?.stage == .retry && origin?.turn == turn }
+    private var expired = false
+
+    // Bound silence on a live visual request, not total generation time.
+    // No timer touches a shared socket or cancels a different request.
+    func boundSilence(interval:Duration, effort:ThinkingLevel, planning:Bool,
+                      _ send:@escaping @MainActor @Sendable () async throws -> ModelReply) async throws -> ModelReply {
+        try Task.checkCancellation()
+        let quiet = max(.seconds(6),interval * 2)
+        let extra:Duration = effort == .high ? .seconds(24) :
+            (planning || effort == .medium ? .seconds(12) : .seconds(4))
+        let work = Task { @MainActor in
+            try Task.checkCancellation()
+            return try await send()
+        }
+        let timer = Task { @MainActor [weak self] in
+            var deadline = ContinuousClock.now + quiet
+            while !Task.isCancelled {
+                do { try await Task.sleep(until:deadline,clock:.continuous) } catch { return }
+                guard let self, awaitingOutput, let sent, !accepted, !work.isCancelled else { return }
+                let events = wire.withLock { $0 }
+                if events.content != nil { return }
+                // Starting a standalone fallback resets sent. A real event
+                // buys generation time once, never per keepalive.
+                deadline = sent + quiet + (events.event != nil ? extra : .zero)
+                if deadline > .now { continue }
+                expired = true
+                work.cancel()
+                return
+            }
+        }
+        defer { timer.cancel() }
+        let result = await withTaskCancellationHandler { await work.result } onCancel: { work.cancel() }
+        try Task.checkCancellation()
+        if expired { throw URLError(.timedOut) }
+        return try result.get()
+    }
+
+    func hedgeSkipped(_ cause: LatencyOutcome) {
+        record(.backupSkipped, sent.map { LatencyTrace.ms(since:$0) }, outcome:cause)
+    }
+
+    // All milestones are relative to this attempt, never another socket lane.
+    // The caller can cancel before a complete response or even before headers.
+    nonisolated func firstEvent() {
+        let first = wire.withLock { times -> Bool in
+            guard times.event == nil else { return false }
+            times.event = .now
+            return true
+        }
+        if first { Task { @MainActor in if !ended { milestones(nil) } } }
+    }
+    nonisolated func serverTime(_ value: String?) {
+        guard let value, let n = Double(value), (0...600_000).contains(n) else { return }
+        wire.withLock { $0.serverMS = Int(n.rounded()) }
+    }
+    private var writeCompleted = false
+    // A local write alone is not an acknowledgement. Until the first event,
+    // a silent WebSocket may be holding the entire request behind an outage.
+    func silentAfterWrite(at now:ContinuousClock.Instant, for duration:Duration) -> Bool {
+        guard !ended, writeCompleted, transport == .socket, let sent,
+              sent.duration(to:now) >= duration else { return false }
+        return wire.withLock { $0.event == nil && $0.content == nil }
+    }
+
+    func socketWritten() {
+        guard !ended, transport == .socket, let sent else { return }
+        writeCompleted = true
+        record(.socketWrite, LatencyTrace.ms(since:sent))
+    }
+    func networkIntervals(_ values: [(LatencyStage,Int)], reused:Bool = false) {
+        if reused { record(.httpReused,kind:.http) }
+        for (stage,ms) in values { record(stage,ms,kind:.http) }
+    }
+    private func milestones(_ outcome: LatencyOutcome?) {
+        guard let sent else { return }
+        let times = wire.withLock { $0 }
+        func elapsed(_ a:ContinuousClock.Instant, _ b:ContinuousClock.Instant) -> Int {
+            let parts = a.duration(to:b).components
+            return max(0,Int(parts.seconds*1000 + parts.attoseconds/1_000_000_000_000_000))
+        }
+        if let event = times.event, !eventLogged {
+            eventLogged = true
+            record(.firstEvent,elapsed(sent,event))
+        }
+        if let content = times.content, !contentLogged {
+            contentLogged = true
+            record(.firstGenerated,elapsed(sent,content))
+            if let event = times.event { record(.eventToContent,elapsed(event,content)) }
+        }
+        guard let outcome else { return }
+        if let ms = times.serverMS { record(.reportedServer,ms) }
+        if let content = times.content, let firstAccepted {
+            record(.contentToStep,elapsed(content,firstAccepted))
+        } else if times.content == nil && !responded {
+            record(.noContent,LatencyTrace.ms(since:sent),outcome:outcome == .ok ? .unchanged : outcome)
+        }
+    }
+
+    init(visual: Bool) {
+        category = visual ? .visual : .text
+        if visual, let arbitration {
+            if origin?.stage == .backup { arbitration.secondary = self }
+            else { arbitration.primary = self }
+        }
+    }
 
     /// Standalone transports have no LiveRequests queue. Only measure the
     /// actual transport call, after any budget or stream admission checks.
@@ -42,10 +171,13 @@ import os
     }
 
     static func fetch(_ client: any ServiceTransport, _ request: URLRequest, api: ModelAPI,
-                      task: UUID?, turn: UUID, reason: LatencyStage?,
+                      task: UUID?, turn: UUID, reason: LatencyStage?, packetMS:Int? = nil,
                       update: @escaping @MainActor @Sendable (PlanProgress) -> Void,
                       receive: StepReceiver? = nil) async throws -> ModelReply {
         func send(_ timing: PlannerTiming?) async throws -> ModelReply {
+            try await $preparation.withValue(packetMS) { try await dispatch(timing) }
+        }
+        func dispatch(_ timing: PlannerTiming?) async throws -> ModelReply {
             let progress: @MainActor @Sendable (PlanProgress) -> Void = { event in
                 timing?.received(event)
                 update(event)
@@ -85,6 +217,10 @@ import os
         self.task = task
         self.turn = turn
         if let completed, (0..<Int.max).contains(completed) { nextStep = completed + 1 }
+        if let packetMS { record(.packetBuild,packetMS,kind:category) }
+        if let arbitration, arbitration.primary === self {
+            record(.backupArmed,arbitration.thresholdMS,outcome:.started,step:nextStep)
+        }
         record(.requestQueue, queueMS, kind: category)
         queueMS = nil
     }
@@ -107,6 +243,10 @@ import os
         guard !ended else { return }
         record(.fallback, LatencyTrace.ms(since: sent ?? building ?? queued), outcome: reason, kind: .socket, status: status)
         if sent != nil { building = .now }
+        milestones(reason)
+        wire.withLock { $0 = WireTimes() }
+        eventLogged = false
+        contentLogged = false
         sent = nil
     }
 
@@ -115,7 +255,11 @@ import os
 
     // This flag also works with diagnostics off. A partial tool argument is
     // evidence of generation, not yet a usable preview or an accepted step.
-    nonisolated func generatedContent() { http.withLock { $0.generated = true } }
+    nonisolated func generatedContent() {
+        wire.withLock { if $0.content == nil { $0.content = .now } }
+        http.withLock { $0.generated = true }
+        Task { @MainActor in if !ended { milestones(nil) } }
+    }
     var awaitingOutput: Bool {
         sent != nil && !responded && !ended && !http.withLock { $0.generated }
     }
@@ -134,6 +278,7 @@ import os
 
     func forwarding(_ receive: @escaping StepReceiver) -> StepReceiver {
         { [self] event in
+            guard !expired, !ended, !Task.isCancelled else { return }
             if case .item = event {
                 Self.$receiving.withValue(self) { receive(event) }
             } else {
@@ -147,6 +292,8 @@ import os
     func firstStep() {
         guard !ended, !accepted, let sent else { return }
         firstResponse()
+        if arbitration?.secondary === self { reportWin() }
+        firstAccepted = .now
         accepted = true
         record(.firstStep, LatencyTrace.ms(since: sent), step: nextStep)
     }
@@ -184,6 +331,7 @@ import os
         // Only a directly observed HTTP response can substantiate that code.
         let failure = (error as? StatusFailure)?.code ?? (error as? ResponseChannel.Rejection)?.status
         let status = info.status ?? (failure == 302 ? nil : failure)
+        milestones(result)
         record(.requestEnd, LatencyTrace.ms(since: queued), outcome: result, status: status)
     }
 

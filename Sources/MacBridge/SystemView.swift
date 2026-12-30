@@ -366,12 +366,22 @@ enum AccessibilityProbe {
         let fields = [kAXPositionAttribute, kAXSizeAttribute, kAXTitleAttribute] as CFArray
         if AXUIElementCopyMultipleAttributeValues(window,fields,[],&response) == .success,
            let row = response as? [AnyObject], row.count == 3 {
-            return titleWitness(row,matching:bounds)
+            if let title = titleWitness(row,matching:bounds) { return title }
+            guard case .bounds(let rect) = geometry(row[0],row[1]), sameFrame(rect,bounds) else { return nil }
+        } else {
+            guard case .bounds(let rect) = frame(of:window), sameFrame(rect,bounds) else { return nil }
+            if let title = attribute(window,kAXTitleAttribute) as? String,
+               !title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty { return title.hashValue }
         }
-        guard case .bounds(let rect) = frame(of:window), sameFrame(rect,bounds),
-              let title = attribute(window,kAXTitleAttribute) as? String,
-              !title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { return nil }
-        return title.hashValue
+        // A title-less tab may still expose its document. Only retain a
+        // process-local digest. This value never enters the model or logs.
+        let documentValue = attribute(window,kAXDocumentAttribute)
+        guard let document = (documentValue as? URL)?.absoluteString ?? (documentValue as? String),
+              !document.isEmpty, document.utf8.count <= 4096 else { return nil }
+        var h = Hasher()
+        h.combine(kAXDocumentAttribute)
+        h.combine(document)
+        return h.finalize()
     }
     static func titleWitness(_ row:[AnyObject],matching bounds:CGRect) -> Int? {
         guard row.count == 3, case .bounds(let rect) = geometry(row[0],row[1]), sameFrame(rect,bounds),

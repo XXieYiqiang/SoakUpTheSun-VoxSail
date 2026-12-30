@@ -35,6 +35,7 @@ final class HaloPanel: NSPanel {
     private var expiry: Task<Void, Never>?
     private var lastEnded: UUID?
     private var minimized = false
+    private var liveCursor: LiveCursor?
     private var updating = false
     private var previousFrame = CGRect.zero
     private struct LayerSettings: Equatable {
@@ -143,6 +144,33 @@ final class HaloPanel: NSPanel {
             previousFrame = .zero
         }
         updateLayers()
+        updateCursor()
+    }
+
+    private func updateCursor() {
+        let call = studio.call
+        guard call.state == .sharing, call.operating, studio.assistsLocally,
+              studio.preferences.mode == .automatic, studio.preferences.showIndicators,
+              let monitor = call.monitor, let screen = NSScreen.corresponding(to: monitor) else {
+            endCursor()
+            return
+        }
+        let size = CGFloat(studio.preferences.flow.pointerDiameter) + 12
+        if let liveCursor, liveCursor.session == call.sessionID, liveCursor.display == monitor,
+           liveCursor.diameter == size { return }
+        endCursor()
+        let cursor = LiveCursor(session: call.sessionID, display: monitor, screen: screen, diameter: size)
+        liveCursor = cursor
+        studio.desk?.cursorFeedback = { [weak cursor] event in
+            DispatchQueue.main.async { [weak cursor] in cursor?.receive(event) }
+        }
+    }
+
+    private func endCursor() {
+        guard let liveCursor else { return }
+        studio.desk?.cursorFeedback = nil
+        liveCursor.close()
+        self.liveCursor = nil
     }
 
     private func present(_ mode: FloatKind, on screen: NSScreen) {
@@ -289,6 +317,7 @@ final class HaloPanel: NSPanel {
     }
 
     func closeAll() {
+        endCursor()
         updateCaptions([:])
         expiry?.cancel()
         panel.orderOut(nil)
