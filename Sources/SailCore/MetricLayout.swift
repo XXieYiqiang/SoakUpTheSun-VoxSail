@@ -245,7 +245,10 @@ struct MetricLayout {
         let bounds = box.area
         let line = rows[index]
         let left = line.last { $0.area.x + $0.area.w <= bounds.x + 0.002 }
-        if let left, isTitle(left), line.count == 2 || bounds.x - left.area.x - left.area.w <= 0.22 {
+        // A repeated time badge on the same baseline indicates a card
+        // grid. A neighbouring card's caption cannot name this counter.
+        let grid = line.filter { $0.text.normalized.captures(#"[0-9]{1,3}[:：][0-9]{2}(?:[:：][0-9]{2})?"#) != nil }.count >= 2
+        if !grid, let left, isTitle(left), line.count == 2 || bounds.x - left.area.x - left.area.w <= 0.22 {
             return (left, nil)
         }
         // A card's metadata and first title line usually share the same
@@ -264,6 +267,10 @@ struct MetricLayout {
                 }
             }
         }
-        return (choices.min { $0.score < $1.score }?.name, authors.count == 1 ? authors.first : nil)
+        choices.sort { $0.score < $1.score }
+        guard let first = choices.first else { return (nil,nil) }
+        if choices.count > 1, choices[1].score - first.score < bounds.h * 0.3,
+           first.name.text.normalized != choices[1].name.text.normalized { return (nil,nil) }
+        return (first.name, authors.count == 1 ? authors.first : nil)
     }
 }

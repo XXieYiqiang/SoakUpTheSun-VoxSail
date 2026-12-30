@@ -281,6 +281,7 @@ import SailCore
                   nav.phase == phase, interpretation == nil else { return }
             call.sessionPlanner?.rememberObservation(note,for:id)
         }
+        call.speechTraceID = { [weak self] in self?.voiceLog.traceID(for:$0) }
         call.localInputTiming = { [weak self] timing in self?.voiceLog.input(timing) }
         call.localInputStatus = { [weak self] status, turn in self?.voiceLog.heard(status,turn:turn) }
         call.localDecision = { [weak self] timing in self?.voiceLog.note(timing) }

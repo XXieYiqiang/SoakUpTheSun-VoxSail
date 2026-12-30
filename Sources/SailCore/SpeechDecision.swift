@@ -265,7 +265,7 @@ struct SpeechDecision {
     private func assessment(_ signal: LiveDecision.Speech, _ reading: Reading, source: Source, text:String) -> Outcome {
         guard reading.belongs(to: context, since: source.context), !reading.forbidden,
               !(signal.legacyWait && reading.sensitive) else { return .decline }
-        if signal.stage == .unfinished || reading.preamble { return .collect }
+        if signal.stage == .unfinished || reading.preamble || SpokenSubject.pendingLocation(text) { return .collect }
         if RequestContinuity.selectionModifier(text) &&
             (reading.meaning == .correction || SpokenContinuation.scopeOnly(text) || source.context.selecting) {
             guard context.selecting, source.context.selecting, context.task != nil,
@@ -591,7 +591,7 @@ struct SpeechDecision {
             if case .prepare = result { state = .directed(source, signal, reading) }
             return result
         case .delegation(let text, let plan):
-            guard let source, source.context.task == context.task else { return .none }
+            guard let source, source.context.task == context.task, !SpokenSubject.pendingLocation(text) else { return .none }
             // A route choice has no replacement probability for a known
             // weak, explicit action. Keep that spelling inert.
             if case .directed(_, let signal, let known) = state {

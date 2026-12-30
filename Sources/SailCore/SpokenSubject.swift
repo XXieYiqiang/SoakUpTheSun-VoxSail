@@ -6,16 +6,77 @@ struct SpokenSubject {
     let value:String
     let scope:String
     private let original:String
+    let location: String?
+
+    // A location is evidence for the planner, never a URL, app launch or
+    // instruction to click. Keep the exact spelling of both spans.
+    private static let place = #"(?:在|从)([\p{Han}A-Za-z0-9 ._-]{1,36}?(?:里面|里边|当中|之中|中|里|上|内)|[\p{Han}A-Za-z0-9 ._-]{1,28}(?:页面|网页|站点|网站|文件夹|文档|表格|窗口|应用|站))"#
+    static func locationOnly(_ raw:String) -> String? {
+        guard ExecutionFeatures.scopedLookup, raw.count <= 50 else { return nil }
+        let text = raw.trimmingCharacters(in:SpeechLexicon.edge)
+        guard let spans = text.captures(place + #"(?:啊|呀|吧|呢)?"#),
+              !spans[1].hasAny(SpeechLexicon.brakes + SpeechLexicon.commands + SpeechLexicon.links),
+              !text.hasAny(["不要","如果","但是","不是","或者","只能","改成","换成","取消"]) else { return nil }
+        return text
+    }
+    private static func splitLocation(_ text:String) -> (String,String?) {
+        guard ExecutionFeatures.scopedLookup else { return (text,nil) }
+        if let split = text.range(of:#"[,，、]\s*(?=[在从])"#,options:[.regularExpression,.backwards]),
+           let whereTo = locationOnly(String(text[split.upperBound...])) {
+            return (String(text[..<split.lowerBound]).trimmed,whereTo)
+        }
+        // Without a pause, require a clear UI noun. "搜索生活在上海"
+        // has no such boundary and must keep its full search text.
+        if let m = text.captures(#"(.+?)((?:在|从)[\p{Han}A-Za-z0-9 ._-]{0,24}(?:页面|站内|网站|文件夹|表格|文档|窗口|应用)(?:里面|中|里|上|内))"#),
+           let whereTo = locationOnly(m[2]) { return (m[1].trimmed,whereTo) }
+        return (text,nil)
+    }
+    static func scopedInput(_ goal:String) -> String {
+        let tail = RequestContinuity.latest(goal)
+        guard locationOnly(tail) != nil, let cut = goal.range(of:LiveRevision.additionSeparator,options:.backwards),
+              String(goal[cut.upperBound...]).trimmed == tail else { return tail }
+        let previous = RequestContinuity.latest(String(goal[..<cut.lowerBound]))
+        guard let prior = Self(previous), prior.isLookup, prior.location == nil,
+              !prior.value.isEmpty, !LiveRevision.hasFollowup(previous) else { return tail }
+        return previous + "，" + tail
+    }
+    // For spelling only. An action word can be part of a noun in a
+    // single search argument. The execution boundary sees the original.
+    static func restrictedSpelling(_ text:String) -> Bool {
+        guard Boundary.sensitive(text) else { return false }
+        guard text.count <= 210, let m = text.captures(requests),
+              !m[2].hasAny(["找到","圈","筛选","比较","对比","标出"]),
+              !m[3].hasAny(SpeechLexicon.links + SpeechLexicon.commands),
+              let suffix = text.range(of:m[3],options:[.backwards,.anchored]) else { return true }
+        let noun = m[3].replacingOccurrences(of:#"(?:发布(?=会|日期|时间)|支付(?=方式)|登录(?=页|界面)|分享(?=会))"#,
+                                             with:"",options:.regularExpression)
+        return Boundary.sensitive(String(text[..<suffix.lowerBound]) + noun)
+    }
+
+    // A separate prepositional tail has no destination yet. Only the
+    // retrieval is pending, never another verb, correction, or quotation.
+    static func pendingLocation(_ text:String) -> Bool {
+        guard ExecutionFeatures.scopedLookup, text.count <= 260, text.contains("在") || text.contains("从"),
+              let m = text.trimmed.captures(#"(.+?)[，,、]\s*((?:在|从)[\p{Han}a-zA-Z0-9 ._-]{0,36})"#),
+              locationOnly(m[2]) == nil, !m[2].hasAny(SpeechLexicon.brakes + SpeechLexicon.commands + SpeechLexicon.links),
+              let base = Self(m[1]), base.isLookup, !base.value.isEmpty, base.location == nil else { return false }
+        return true
+    }
     private static let requests = #"(.{0,108}?)(搜索|搜一搜|搜查|搜|查找|查一下|检索|找一下|找到|找出|筛选|圈出|标出|比较|对比)(?:一下|一些|一个)?([^，,。；;！!？?\n]{0,100})"#
     init?(_ raw:String) {
         let current = RequestContinuity.latest(raw).trimmed
+        let (core,postfix) = Self.splitLocation(current)
         guard current.count <= 210, !current.contains(where:\.isNewline),
-              !Boundary.sensitive(current), !ConversationHistory.privateContent(current),
+              !Self.restrictedSpelling(current), !ConversationHistory.privateContent(current),
               !LiveRevision.literal(current), !LocalIntent.isAsideOrRefusal(current),
               !current.hasAny(["「","」","“","”","\"","原样","逐字","照着","拼写","字母","网址","域名","账号","发送","删除","输入","关闭","提交","付款","购买"]),
-              let parsed = current.trimmingCharacters(in:SpeechLexicon.edge).captures(Self.requests),
+              let parsed = core.trimmingCharacters(in:SpeechLexicon.edge).captures(Self.requests),
               !parsed[3].hasAny(SpeechLexicon.brakes + SpeechLexicon.links + SpeechLexicon.commands)
         else { return nil }
+        let lead = parsed[1].trimmingCharacters(in:SpeechLexicon.edge)
+        let prefix = lead.range(of:#"[在从].+$"#,options:.regularExpression).flatMap { Self.locationOnly(String(lead[$0])) }
+        guard postfix == nil || prefix == nil else { return nil }
+        location = postfix ?? prefix
         scope = parsed[1] + parsed[2]
         value = parsed[3].trimmed
         original = current
@@ -28,9 +89,9 @@ struct SpokenSubject {
     // Resolve a single lookup inside a chain independently of its later
     // comparison or markup. Never conflate two separate retrieval targets.
     static func inRequest(_ raw:String) -> Self? {
-        let current = RequestContinuity.latest(raw)
+        let current = scopedInput(raw)
         guard current.count <= 480, !LiveRevision.literal(current),
-              !Boundary.sensitive(current), !ConversationHistory.privateContent(current),
+              !Self.restrictedSpelling(current), !ConversationHistory.privateContent(current),
               !LocalIntent.isAsideOrRefusal(current) else { return nil }
         let syntax = SpeechSyntax(current,collectClauses:true)
         guard !syntax.incompleteQuote, !syntax.literal, !syntax.reported,
@@ -119,6 +180,16 @@ struct SpokenSubject {
     static func lookupEcho(_ text:String, after head:String) -> Bool {
         guard !head.isEmpty, text.hasPrefix(head), text.count <= head.count + 36 else { return false }
         let rest = text.dropFirst(head.count).drop(while:\.isWhitespace)
+        // A postposition can arrive one packet after a complete location.
+        // It is not another operation. Match only this turn's admitted
+        // lookup, retaining its full raw spelling for future revisions.
+        if ExecutionFeatures.scopedLookup, rest.count <= 3,
+           String(rest).captures(#"(?:里|里面|里边|上|中|内|面|边|当中|之中)(?:啊|呀|吧|呢)?"#) != nil,
+           let old = Self(head), let next = Self(text), old.isLookup, next.isLookup,
+           old.value == next.value, old.scope == next.scope,
+           let a = old.location, let b = next.location, b.hasPrefix(a), b != a {
+            return true
+        }
         guard let separator = rest.first, ",，。;；".contains(separator) else { return false }
         let tail = String(rest.dropFirst()).normalized.trimmingCharacters(in:.punctuationCharacters)
         guard ["麻烦","请","你","可以","能","方便","帮","给"].contains(where:tail.hasPrefix) else { return false }
@@ -135,9 +206,24 @@ struct SpokenSubject {
         return phrase.captures(#"(?:麻烦|请)?你?(?:可以|能不能|能|可不可以|方便)?(?:帮我|给我)(?:查找|搜索|搜|检索|找|查)(?:一下|一查|一搜)?(?:吗|么|吧|嘛|呢)"#) != nil
     }
 
+    // Scope is a dependency of the click itself. A location suffix must
+    // invalidate the old focus even before the new site has fully arrived.
+    static func changesLocation(_ newer:String, after older:String) -> Bool {
+        guard ExecutionFeatures.scopedLookup, let old = Self.inRequest(older), old.isLookup else { return false }
+        if let next = Self.inRequest(newer), next.isLookup, next.location != old.location {
+            return !lookupEcho(newer,after:older)
+        }
+        let tail = RequestContinuity.latest(newer)
+        if locationOnly(tail) != nil { return true }
+        let prior = RequestContinuity.latest(older)
+        guard tail.hasPrefix(prior) else { return false }
+        let rest = String(tail.dropFirst(prior.count)).trimmed
+        return rest.range(of:#"^[，,、]\s*(在|从)"#,options:.regularExpression) != nil
+    }
+
     static func changing(_ newer:String, after older:String) -> Bool {
         guard newer.utf8.starts(with:older.utf8), let a = Self.inRequest(older), let b = Self.inRequest(newer),
-              a.scope == b.scope, b.original.hasPrefix(a.original), b.value.hasPrefix(a.value),
+              a.scope == b.scope, a.location == b.location, b.original.hasPrefix(a.original), b.value.hasPrefix(a.value),
               b.value != a.value, !LiveRevision.isCorrection(newer) else { return false }
         return true
     }
@@ -178,8 +264,9 @@ struct SpokenSubject {
         let hints = alternatives(history:history,labels:labels)
         let mixed = Self.mixedSpelling(value)
         let number = value.range(of:#"\p{Han}[0-9]+"#,options:.regularExpression) != nil
-        guard mixed || number || !hints.isEmpty else { return nil }
+        guard mixed || number || !hints.isEmpty || location != nil else { return nil }
         var result:[String:Any] = ["asHeard":value]
+        if let location { result["location"] = location }
         if mixed { result["mixedScripts"] = true }
         if number { result["spokenNumber"] = true }
         if !hints.isEmpty { result["similarSound"] = hints }

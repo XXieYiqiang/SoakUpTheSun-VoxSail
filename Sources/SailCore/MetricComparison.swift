@@ -36,6 +36,14 @@ public struct MetricComparison: Sendable {
     public let winners: [MetricCandidate]
     public let reviewAreas: [Patch]
     private let order: MetricOrder
+    let unresolved: LatencyStage?
+
+    static func benefitsFromVision(_ words: String) -> Bool {
+        guard let field = MetricOrder(words)?.field else { return false }
+        // Glyph-only counters require a visual pass even when Vision reads
+        // every digit. Keep tables and ordinary amounts local by default.
+        return [.plays, .likes, .comments].contains(field)
+    }
 
     public static func supports(goal: String) -> Bool { MetricOrder(goal) != nil }
 
@@ -50,14 +58,22 @@ public struct MetricComparison: Sendable {
         candidates = layout.candidates
         var doubts = layout.uncertain
         let sorted = candidates.sorted { order.ascending ? $0.value < $1.value : $0.value > $1.value }
-        if Set(candidates.compactMap(\.currency)).count > 1 {
-            doubts.append(contentsOf: candidates.map(\.valueArea))
+        let mixedUnits = Set(candidates.compactMap(\.currency)).count > 1
+        let clipped = candidates.filter {
+            let r = $0.valueArea
+            return r.y < 0.002 || r.y+r.h > 0.998 || r.x < 0.001 || r.x+r.w > 0.999
         }
-        if sorted.count < max(2, order.rank) {
+        if mixedUnits || !clipped.isEmpty {
+            unresolved = mixedUnits ? .metricUnit : .metricClipped
+            doubts.append(contentsOf:(mixedUnits ? candidates : clipped).map(\.valueArea))
+            winners = []
+        } else if sorted.count < max(2, order.rank) {
+            unresolved = .metricIncomplete
             winners = []
         } else {
             // Use competition ranking. A tie for first occupies positions 1
             // and 2; a request for number 2 must not silently select number 3.
+            let beforeRanking = doubts.count
             let pivot = sorted[order.rank - 1]
             if order.rank > 1, sorted[order.rank - 2].value == pivot.value {
                 doubts.append(pivot.valueArea)
@@ -69,6 +85,7 @@ public struct MetricComparison: Sendable {
                     doubts += tied.map(\.valueArea) + [other.valueArea]
                 }
             }
+            unresolved = doubts.isEmpty ? nil : doubts.count > beforeRanking ? .metricPrecision : .metricAmbiguous
             winners = doubts.isEmpty ? tied : []
         }
         reviewAreas = Self.merged(doubts)
@@ -78,7 +95,10 @@ public struct MetricComparison: Sendable {
     /// scope. Reordering or lazy loading must never select a different winner.
     public func relocated(in words: [WordBox]) -> [MetricCandidate]? {
         guard !winners.isEmpty else { return nil }
-        let fresh = MetricLayout(field: order.field, words: words)
+        // Finding yesterday's winner in the new layout is not sufficient:
+        // another card may now outrank it or share its rank.
+        let fresh = Self(order:order,words:words)
+        guard fresh.winners.count == winners.count else { return nil }
         var result = [MetricCandidate]()
         for original in winners {
             let key = original.title.normalized
@@ -86,15 +106,23 @@ public struct MetricComparison: Sendable {
             func sameIdentity(_ item: MetricCandidate) -> Bool {
                 item.title.normalized == key && (original.author == nil || original.author == item.author)
             }
-            let matches = fresh.candidates.filter(sameIdentity)
+            let matches = fresh.winners.filter(sameIdentity)
             guard candidates.filter(sameIdentity).count == 1, matches.count == 1,
                   let match = matches.first, !match.requiresReview, match.value == original.value,
-                  match.currency == original.currency,
-                  !fresh.uncertain.contains(where: { $0.contains(match.valueArea.center) || match.valueArea.contains($0.center) })
+                  match.currency == original.currency, fresh.candidates.filter(sameIdentity).count == 1
             else { return nil }
             result.append(match)
         }
         return result
+    }
+
+    func sameReadings(as other:Self) -> Bool {
+        guard candidates.count == other.candidates.count, reviewAreas == other.reviewAreas else { return false }
+        return zip(candidates,other.candidates).allSatisfy { a,b in
+            a.title == b.title && a.author == b.author && a.display == b.display &&
+                a.value == b.value && a.currency == b.currency && a.valueArea == b.valueArea &&
+                a.requiresReview == b.requiresReview
+        }
     }
 
     public var answer: String? {

@@ -151,7 +151,28 @@ enum PlanningFocus {
         return LiveRevision.continues(b,after:a)
     }
 
+    /// A status question about a still-running comparison does not supersede
+    /// its requested rank. A number, qualifier or different operation does.
+    static func comparisonReminder(_ update:String, of previous:String) -> Bool {
+        guard ExecutionFeatures.prepareFields, let view = ViewRequirement(previous), view.comparison,
+              !LiveRevision.literal(update), !Boundary.sensitive(update), !ConversationCue.cutsLiveInput(update),
+              !ConversationCue.hasReplacement(update) else { return false }
+        let delta = update.hasPrefix(previous) ? String(update.dropFirst(previous.count)) : update
+        let phrase = delta.normalized.trimmingCharacters(in:SpeechLexicon.edge.union(CharacterSet(charactersIn:"?？")))
+        if update.hasPrefix(previous), !previous.isEmpty, view.singleScreen,
+           MetricComparison.supports(goal:view.words),
+           phrase.captures(#"的?(?:那|这)一?[个项条张款部](?:呢|啊|呀|嘛)?"#) != nil { return true }
+        return phrase.captures(#"(?:到底|所以|究竟)?(?:是|指的是)?哪一?[个项条张款部](?:呢|啊|呀|嘛)?"#) != nil
+    }
+
     static func fieldExtension(_ next:String, after old:String) -> Bool {
+        guard !SpokenSubject.changesLocation(next,after:old) else { return false }
+        if ExecutionFeatures.prepareFields, let a = SpokenSubject.inRequest(old), a.isLookup,
+           let b = SpokenSubject.inRequest(next), b.isLookup, a.location == b.location,
+           a.scope == b.scope, a.value != b.value, b.value.hasPrefix(a.value),
+           !LiveRevision.hasFollowup(next), !LiveRevision.isCorrection(next),
+           !a.scope.hasAny(["打开","切换","新建","地址栏"]), !b.value.hasAny(["取消","提交","不要","改为","换成"]),
+           RequestContinuity.latest(next).hasPrefix(RequestContinuity.latest(old)) { return true }
         if growing(next,after:old), SpokenSubject.changing(next,after:old),
            let subject = SpokenSubject(old), subject.scope.hasAny(["搜索","搜查","查找","检索","搜"]),
            !subject.scope.hasAny(["然后","新建","切换","打开","地址栏"]) { return true }

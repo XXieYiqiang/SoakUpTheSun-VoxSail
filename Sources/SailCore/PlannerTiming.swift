@@ -108,6 +108,9 @@ import os
         guard let value, let n = Double(value), (0...600_000).contains(n) else { return }
         wire.withLock { $0.serverMS = Int(n.rounded()) }
     }
+    private var handshake: SocketClock?
+    private var written: ContinuousClock.Instant?
+    private var handshakeRecorded = false
     private var writeCompleted = false
     // A local write alone is not an acknowledgement. Until the first event,
     // a silent WebSocket may be holding the entire request behind an outage.
@@ -120,6 +123,7 @@ import os
     func socketWritten() {
         guard !ended, transport == .socket, let sent else { return }
         writeCompleted = true
+        written = .now
         record(.socketWrite, LatencyTrace.ms(since:sent))
     }
     func networkIntervals(_ values: [(LatencyStage,Int)], reused:Bool = false) {
@@ -132,6 +136,13 @@ import os
         func elapsed(_ a:ContinuousClock.Instant, _ b:ContinuousClock.Instant) -> Int {
             let parts = a.duration(to:b).components
             return max(0,Int(parts.seconds*1000 + parts.attoseconds/1_000_000_000_000_000))
+        }
+        if let handshake, !handshakeRecorded, let opened = handshake.opened {
+            handshakeRecorded = true
+            record(.handshakeWait,elapsed(sent,opened))
+        }
+        if outcome != nil, let written, let event = times.event, event >= written {
+            record(.writeToEvent, elapsed(written,event))
         }
         if let event = times.event, !eventLogged {
             eventLogged = true
@@ -225,12 +236,16 @@ import os
         queueMS = nil
     }
 
-    func start(_ kind: LatencyKind, rotated: Bool = false) {
+    func start(_ kind: LatencyKind, rotated: Bool = false, handshake: SocketClock? = nil) {
         guard !ended else { return }
         transport = kind
         if let building { record(.requestBuild, LatencyTrace.ms(since: building), kind: category) }
         building = nil
+        self.handshake = handshake
         sent = .now
+        if let handshake, let sent {
+            record(handshake.opened.map { $0 <= sent } == true ? .socketReused : .socketJoined)
+        }
         if let origin, origin.turn == turn {
             record(origin.stage, outcome: .started)
             self.origin = nil
@@ -244,6 +259,10 @@ import os
         record(.fallback, LatencyTrace.ms(since: sent ?? building ?? queued), outcome: reason, kind: .socket, status: status)
         if sent != nil { building = .now }
         milestones(reason)
+        handshake = nil
+        written = nil
+        writeCompleted = false
+        handshakeRecorded = false
         wire.withLock { $0 = WireTimes() }
         eventLogged = false
         contentLogged = false
@@ -338,6 +357,6 @@ import os
     private func record(_ stage: LatencyStage, _ ms: Int? = nil, outcome: LatencyOutcome = .ok,
                         kind: LatencyKind? = nil, step: Int? = nil, status: Int? = nil) {
         LatencyTrace.record(stage, ms, outcome: outcome, task: task, turn: turn, request: request,
-                            step: step, kind: kind ?? transport ?? category, status: status)
+                            step: step, kind: kind ?? transport ?? category, status: status, connection:handshake?.id)
     }
 }

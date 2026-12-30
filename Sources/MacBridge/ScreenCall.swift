@@ -51,6 +51,7 @@ public enum DuplexStatus: Sendable {
     public var speechTurn: Int { conversation?.turn ?? 0 }
     package var collectingArgument:Bool { stream?.argumentInterval != nil }
     public var awaitingDecision: Bool { conversation?.awaitingDecision == true }
+    package var speechTraceID: ((Int) -> UUID?)?
     public var localTurn: ((DuplexConversation.Signal) -> Void)?
     public var reviewPrompt: (() -> Checkpoint?)?
     public var hasQuickMarks: (() -> Bool)?
@@ -611,6 +612,11 @@ public enum DuplexStatus: Sendable {
         do {
             syncSpeechContext()
             let automatic = state == .sharing && quietOperation?() == true && conversation?.acceptsUpdates == true
+            let priorDraft = stream?.draftSpelling
+            let priorAdmission = stream?.admittedLength
+            let priorRevision = stream?.spellingRevision
+            let priorTurn = speechTurn
+            let held = stream?.waitingOnCoverage == true
             let wasCollecting = stream?.collectingFragment == true
             guard let effect = try stream?.consume(packet, automaticAfterPause:automatic,
                                                     claimOnset: claimSpeechOnset) else { return }
@@ -618,6 +624,28 @@ public enum DuplexStatus: Sendable {
                 localInputStatus?(.collecting,speechTurn)
             }
             handle(effect, run: run)
+            if let stream, generation == run {
+                let sameTurn = priorTurn == speechTurn
+                let revised = priorRevision != stream.spellingRevision || !sameTurn
+                let judged = stream.assessedRevision != nil
+                let waiting = stream.waitingOnCoverage
+                let stage:LatencyStage?
+                if !held && waiting { stage = .speechGap }
+                else if held && !waiting && sameTurn && judged &&
+                    ["directed","growingArgument","pendingEvidence","missingObject"].contains(stream.routingReason ?? "") {
+                    stage = .speechRecovered
+                }
+                else if sameTurn, let priorDraft, !stream.draftSpelling.hasPrefix(priorDraft) { stage = .speechRollback }
+                else if judged && stream.routingReason == "earlierSpelling" && effect == .none { stage = .speechVerdictIgnored }
+                else if revised || judged || priorAdmission != stream.admittedLength { stage = .speechSpan }
+                else { stage = nil }
+                if let stage {
+                    LatencyTrace.record(stage, outcome:stage == .speechRollback ? .superseded : waiting ? .paused : .ok,
+                        turn:speechTraceID?(speechTurn), revision:stream.spellingRevision,
+                        span:SpeechSpan(source:stream.sourceLength,draft:stream.draftLength,
+                                        admitted:stream.admittedLength,eventRevision:judged ? stream.assessedRevision : nil))
+                }
+            }
             if handoffJob != nil, stream?.handoffDeadline == nil {
                 handoffJob?.cancel()
                 handoffJob = nil

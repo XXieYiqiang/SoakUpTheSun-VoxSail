@@ -48,6 +48,12 @@ struct RequestContinuity {
         let words = Self.latest(request)
         let key = words.normalized.trimmingCharacters(in: .punctuationCharacters)
         let prior = previous.map(Self.latest) ?? ""
+        if SpokenSubject.locationOnly(words) != nil, let active = SpokenSubject.inRequest(prior),
+           active.isLookup, !active.value.isEmpty, active.location == nil {
+            link = .usesResult
+            independent = false
+            return
+        }
         if key.isEmpty || SpokenContinuation.preamble(words) || ScreenReference.isIncomplete(words) {
             link = .undecided
             independent = false

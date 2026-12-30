@@ -17,6 +17,12 @@ enum StepContinuity {
     }
 
     static func ongoing(_ words: String, goal: String) -> BrowserClause.Echo {
+        // This is only called with a live unfinished owner. A question
+        // about the pending winner must not start a second comparison.
+        if PlanningFocus.comparisonReminder(words,of:goal) { return .same }
+        if ExecutionFeatures.prepareFields, words.count < 10,
+           commandBody(words).captures(#"(?:是|是哪|是哪一|哪|哪一|到底是|指的是)"#) != nil,
+           ViewRequirement(goal)?.comparison == true { return .growing }
         if SpokenSubject.refersToLookup(words), let active = SpokenSubject(goal), active.isLookup,
            !active.value.isEmpty, !LiveRevision.hasFollowup(goal), SpeechAct(goal) == .request {
             return .same

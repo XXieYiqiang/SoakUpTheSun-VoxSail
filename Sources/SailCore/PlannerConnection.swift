@@ -14,6 +14,7 @@ import Foundation
     static let inactivityLimit: Duration = .seconds(75)
     private let session: URLSession
     private let socket: URLSessionWebSocketTask
+    let handshake = SocketClock()
     private let reportsHandshakeStatus: Bool
     init(_ handshake: URLRequest, reportsHandshakeStatus: Bool = true) {
         self.reportsHandshakeStatus = reportsHandshakeStatus
@@ -23,9 +24,10 @@ import Foundation
         config.urlCache = nil
         config.urlCredentialStorage = nil
         config.timeoutIntervalForRequest = handshake.timeoutInterval
-        session = URLSession(configuration:config, delegate:NoRedirects(webSocketStarted:.now), delegateQueue:nil)
+        session = URLSession(configuration:config, delegate:NoRedirects(handshake:self.handshake), delegateQueue:nil)
         socket = session.webSocketTask(with:handshake)
         socket.maximumMessageSize = Self.messageLimit
+        LatencyTrace.record(.socketCreated,outcome:.started,kind:.socket,connection:self.handshake.id)
         socket.resume()
     }
     private func handshakeFailure(_ error: Error) -> Error {
@@ -509,7 +511,7 @@ import Foundation
                 slot.checkAt = slot.last + .milliseconds(1600)
                 self.schedule()
             }
-            timing?.start(.socket, rotated: replacingFullWire)
+            timing?.start(.socket, rotated: replacingFullWire, handshake:(wire as? PlannerSocket)?.handshake)
             do {
                 try await wire.send(text)
                 timing?.socketWritten()

@@ -1,4 +1,20 @@
 import Foundation
+import os
+
+/// One per physical connection. Keep the callback timestamp, not the
+/// potentially much later time the main actor renders the trace.
+final class SocketClock: Sendable {
+    let id = UUID()
+    let created = ContinuousClock.now
+    private let state = OSAllocatedUnfairLock(initialState:ContinuousClock.Instant?.none)
+    var opened: ContinuousClock.Instant? { state.withLock { $0 } }
+    func didOpen() {
+        let stamp = ContinuousClock.now
+        state.withLock { if $0 == nil { $0 = stamp } }
+        let ms = LatencyTrace.ms(since:created)
+        Task { @MainActor [id] in LatencyTrace.record(.socketOpen,ms,kind:.socket,connection:id) }
+    }
+}
 
 public protocol ServiceTransport: Sendable {
     func fetch(_ request: URLRequest, api: ModelAPI, update: @escaping @MainActor @Sendable (PlanProgress) -> Void)
@@ -91,17 +107,15 @@ public struct StatusFailure: LocalizedError, Equatable, Sendable {
 
 final class NoRedirects: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
     private let timing: PlannerTiming?
-    private let webSocketStarted: ContinuousClock.Instant?
-    init(timing: PlannerTiming? = nil, webSocketStarted: ContinuousClock.Instant? = nil) {
+    private let handshake: SocketClock?
+    init(timing: PlannerTiming? = nil, handshake: SocketClock? = nil) {
         self.timing = timing
-        self.webSocketStarted = webSocketStarted
+        self.handshake = handshake
     }
 
     func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask,
                     didOpenWithProtocol protocolName: String?) {
-        guard let webSocketStarted else { return }
-        let elapsed = LatencyTrace.ms(since:webSocketStarted)
-        Task { @MainActor in LatencyTrace.record(.socketOpen, elapsed, kind:.socket) }
+        handshake?.didOpen()
     }
 
     // Reduce metrics on the delegate queue. Never retain URLs, headers or bodies.

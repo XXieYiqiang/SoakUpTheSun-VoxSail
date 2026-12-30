@@ -184,6 +184,9 @@ public struct VoiceLog: Sendable {
     }
 
     public private(set) var rows = [Entry]()
+    package func traceID(for number:Int) -> UUID? {
+        rows.first { $0.speech == number }?.id
+    }
     private var pending: UUID?
     private var current: UUID?
     private var speech: Int?

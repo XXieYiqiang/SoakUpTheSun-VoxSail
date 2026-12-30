@@ -81,7 +81,12 @@ struct ViewRequirement: Sendable, Equatable {
         case .sort: line += "只允许选择指定排序一次，核实选中状态与列表更新后比较。"
         case .openMarked: line += "先标注，核实仍是原对象后才可打开它。"
         }
-        if comparison { line += "按卡片或行列核对指标、图标、单位与数值。不要把其他指标、日期或时长混入。说明实际覆盖范围和并列项。" }
+        if comparison {
+            line += "按卡片或行列核对指标、图标、单位与数值。不要把其他指标、日期或时长混入。说明实际覆盖范围和并列项。"
+            if singleScreen {
+                line += "检查画面四边的候选。边缘项目只要指标和归属完整可辨就参与比较，标出可见的指标区域，不推测屏外坐标。"
+            }
+        }
         if mark { line += "必须交付可见图形，不在旁边附加说明文字。无法确认时说明缺失的证据。" }
         return line
     }

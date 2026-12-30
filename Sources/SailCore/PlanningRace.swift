@@ -362,6 +362,10 @@ extension Proposal {
                   !goal.hasAny(["关闭","打开","点击","按下","选择","删除","修改","切换","输入","搜索","保存","发送","提交","移动","滚动","拖动"])
             else { return false }
             let growth = String(goal.dropFirst(previous.goal.count)).trimmed
+            if ExecutionFeatures.prepareFields, let view = ViewRequirement(goal), view.mark || view.comparison,
+               growth.count <= 20, growth.allSatisfy({ $0.isLetter || $0.isNumber }),
+               !growth.hasAny(SpeechLexicon.brakes + SpeechLexicon.links + SpeechLexicon.commands),
+               !ConversationCue.cutsLiveInput(goal), !ConversationCue.hasReplacement(goal) { return true }
             return (1...2).contains(growth.count) && growth.allSatisfy(\.isLetter) &&
                 !SpeechLexicon.command.begins(growth) && !SpeechLexicon.link.begins(growth)
         }
@@ -370,6 +374,7 @@ extension Proposal {
         // appended clause or as a second goal. Treat both the same when
         // reserving a channel and when accepting its response.
         func retains(_ earlier: String) -> Bool {
+            guard !SpokenSubject.changesLocation(goal,after:earlier) else { return false }
             let next = goal.replacingOccurrences(of:LiveRevision.additionSeparator,with:"，")
             let prior = earlier.replacingOccurrences(of:LiveRevision.additionSeparator,with:"，")
             return LiveRevision.ownsStep(prior, in:next)

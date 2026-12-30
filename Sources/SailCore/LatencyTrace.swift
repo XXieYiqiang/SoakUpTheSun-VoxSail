@@ -6,6 +6,9 @@ public enum LatencyStage: String, Codable, Sendable, CaseIterable {
     case callLink, callRecovery, deviceRecovery, callEnd
     case callPreparation, callPermissions, callCredentials, microphoneStart
     case liveOffer, liveAnswer, mediaPath, rtcRoute, rtcHandshake, rtcEvents, rtcSession
+    case speechSpan, speechRollback, speechGap, speechRecovered, speechVerdictIgnored
+    case socketCreated, socketJoined, socketReused, handshakeWait, writeToEvent
+    case metricIncomplete, metricAmbiguous, metricPrecision, metricParallel, metricRefresh, metricRecheck, metricRegion, metricUnit, metricClipped
     case turnStart, onsetToText, captureQueue, mediaQueue, audioBridge
     case decision, decisionQueue, handoff, earlyHandoff, routing, turnLinked
     case speechJoined, speechRenewed, lateSpeech, forecastLead, forecastReady, forecastJoined, forecastDeclined
@@ -60,6 +63,17 @@ public enum LatencyRetention: Int, Sendable, Codable, CaseIterable {
     }
 }
 
+public struct SpeechSpan: Codable, Sendable, Equatable {
+    public let source, draft, admitted: Int
+    public let eventRevision: Int?
+    package init(source:Int, draft:Int, admitted:Int, eventRevision:Int?) {
+        self.source = source
+        self.draft = draft
+        self.admitted = admitted
+        self.eventRevision = eventRevision
+    }
+}
+
 public struct LatencySample: Codable, Sendable, Equatable, Identifiable {
     public let id: UUID
     public let time: Date
@@ -72,6 +86,8 @@ public struct LatencySample: Codable, Sendable, Equatable, Identifiable {
     public let step: Int?
     public let kind: LatencyKind?
     public let status: Int?
+    public internal(set) var connection: UUID? = nil
+    public internal(set) var span: SpeechSpan? = nil
     public internal(set) var speechRevision: Int? = nil
     public internal(set) var evidenceCount: Int? = nil
 
@@ -114,7 +130,7 @@ public struct LatencySummary: Identifiable, Sendable {
     public static func recent(_ samples: [LatencySample]) -> [Self] {
         let stages: [LatencyStage] = [
             .callLink, .onsetToText, .textToHandoff, .decision, .handoffToAction, .onsetToAction,
-            .packetBuild, .requestQueue, .requestBuild, .socketOpen, .socketRTT, .socketWrite, .requestWait,
+            .packetBuild, .requestQueue, .requestBuild, .socketOpen, .handshakeWait, .writeToEvent, .socketRTT, .socketWrite, .requestWait,
             .firstEvent, .eventToContent, .contentToStep, .firstStep,
             .preflight, .dispatch, .settling
         ]
@@ -141,9 +157,19 @@ extension LatencySample {
             if let id = row.turn { turns.insert(id) }
             if let id = row.request { requests.insert(id) }
         }
-        return rows.filter { row in
+        func belongs(_ row: Self) -> Bool {
             if let owner = row.task { return owner == task }
             return row.turn.map(turns.contains) == true || row.request.map(requests.contains) == true
+        }
+        // Prewarm may predate the task. Link only the shared connection's
+        // creation and handshake, never another request's activity.
+        let sockets = Set(rows.lazy.filter(belongs).compactMap(\.connection))
+        return rows.filter { row in
+            if belongs(row) { return true }
+            guard row.task == nil, row.request == nil,
+                  row.stage == .socketCreated || row.stage == .socketOpen,
+                  let socket = row.connection else { return false }
+            return sockets.contains(socket)
         }
     }
 }
@@ -158,10 +184,13 @@ extension LatencySample {
     public static func record(_ stage: LatencyStage, _ milliseconds: Int? = nil,
                               outcome: LatencyOutcome = .ok, task: UUID? = nil, turn: UUID? = nil,
                               request: UUID? = nil, step: Int? = nil, kind: LatencyKind? = nil,
-                              status: Int? = nil, count: Int? = nil, revision: Int? = nil) {
+                              status: Int? = nil, count: Int? = nil, revision: Int? = nil,
+                              connection: UUID? = nil, span: SpeechSpan? = nil) {
         guard let destination, destination.retention != .disabled else { return }
         var row = LatencySample(stage, milliseconds, outcome: outcome, task: task,
                                 turn: turn, request: request, step: step, kind: kind, status: status)
+        row.connection = connection
+        row.span = span
         row.speechRevision = revision
         row.evidenceCount = count.map { max(0,min(9999,$0)) }
         destination.append(row)

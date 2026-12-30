@@ -3,12 +3,20 @@ import Foundation
 /// Distinguish where a search belongs separately from the spelling of
 /// the query. In particular, bare "search" is not a choice of address bar.
 enum SearchSurface {
-    case web, site, page, unspecified
+    case web, site, page, workspace, unspecified
     init(_ goal:String) {
-        let text = RequestContinuity.latest(goal).normalized
+        let spelling = SpokenSubject.scopedInput(goal)
+        let text = spelling.normalized
         self = .unspecified
         guard !LiveRevision.literal(text), !Boundary.sensitive(text),
               text.hasAny(["搜","查找","检索","查一下","search","find"]) else { return }
+        if let query = SpokenSubject.inRequest(spelling), query.isLookup, let place = query.location?.normalized {
+            if place.hasAny(["文件夹","文档","表格","工作簿","工作表","目录","文本","当前文件","本地磁盘"]) { self = .workspace }
+            else if place.hasAny(["本页","当前页","网页内","页内","网页中"]), query.scope.hasSuffix("查找") { self = .page }
+            else if place.hasAny(["地址栏","浏览器","全网","搜索引擎"]) { self = .web }
+            else { self = .site }
+            return
+        }
         if text.hasAny(["页内查找","页内搜","在本页查找","在当前页面查找","在当前页查找","在网页中查找","findinpage"]) {
             self = .page
         } else if text.hasAny(["地址栏","网址栏","浏览器里","浏览器中","浏览器搜","全网搜","上网搜","搜索引擎","网上搜"]) {
@@ -19,11 +27,11 @@ enum SearchSurface {
         } else if BrowserClause(text) != nil { self = .web }
     }
     func excludes(_ action:SailAction) -> Bool {
-        guard self == .page || self == .site else { return false }
+        guard self == .page || self == .site || self == .workspace else { return false }
         switch action {
         case .key(let chord): return chord.focusesBrowserAddress || (self == .site && chord.description == "command+f")
         case .webSearch: return true
-        case .visit: return self == .page
+        case .visit: return self == .page || self == .workspace
         default: return false
         }
     }

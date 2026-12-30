@@ -94,7 +94,7 @@ struct SpeechEnvelope {
               let start = fragments.firstIndex(where:{ $0.revision == gap.first }),
               fragments[start...].allSatisfy({ $0.source != nil && $0.revision == $0.previous + 1 }),
               raw.utf8.elementsEqual(spelling.utf8), !gap.head.isEmpty,
-              spelling.utf8.starts(with:gap.head.utf8), !Boundary.sensitive(spelling),
+              spelling.utf8.starts(with:gap.head.utf8), !SpokenSubject.restrictedSpelling(spelling),
               !LiveRevision.literal(spelling), SpeechAct(spelling) == .request,
               !SpokenContinuation.needsObject(spelling),
               !LocalIntent.isAsideOrRefusal(spelling) else { return false }
@@ -114,7 +114,12 @@ struct SpeechEnvelope {
             tail.captures(#"(?:一?[个项条部张款家种]的?|的)?(?:播放量|观看量|浏览量|访问量|点击量|点赞数|点赞量|评论数|收藏量|转发量|弹幕数|价格|销量|评分|时长|数量|金额|收入|占比|增长率)(?:是|为)?(?:最|更)(?:高|低|多|少|长|短|大|小|贵|便宜)的?(?:那一?[个项条]|视频|产品|商品)?(?:呢|啊)?"#) != nil
         let quantity = gap.head.hasAny(["比较","圈","找出","标出","筛选","进度","音量","亮度"]) &&
             tail.captures(#"[0-9零一二三四五六七八九十百千两]+(?:[点.][0-9零一二三四五六七八九]+)?(?:万|亿|秒|分钟|小时|元|％|%)(?:以上|以下|的)?"#) != nil
-        guard comparison || quantity else { return false }
+        // An intermediate verdict cannot authorize the newer value. Recover
+        // only with a newer keyed positive verdict, continuous audio, and
+        // exactly one growing, previously directed retrieval argument.
+        let lookup = SpokenSubject.unfinishedValue(spelling,in:raw,following:gap.head) &&
+            !LiveRevision.hasFollowup(spelling) && !ConversationCue.hasReplacement(spelling)
+        guard comparison || quantity || lookup else { return false }
         self.gap = nil
         return true
     }

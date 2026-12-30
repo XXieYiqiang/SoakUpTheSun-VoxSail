@@ -11,7 +11,7 @@ package enum NameAgreement {
                   !ConversationHistory.privateContent(s), !LocalIntent.isAsideOrRefusal(s),
                   !s.hasAny(SpeechLexicon.brakes + SpeechLexicon.revisions + SpeechLexicon.changes) else { return nil }
             if let query = SpokenSubject.inRequest(s), query.isLookup, (2...32).contains(query.value.count),
-               query.value.captures(#"[\p{Han}a-zA-Z ]+"#) != nil {
+               query.value.captures(#"[\p{Han}a-zA-Z0-9 ]+"#) != nil {
                 action = "lookup"
                 noun = query.value
                 return

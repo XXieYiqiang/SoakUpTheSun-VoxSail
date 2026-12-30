@@ -173,7 +173,7 @@ public struct LiveOperator {
     // an object to a paid text or visual forecast.
     package static func canPreview(_ phrase: String) -> Bool {
         !SpokenContinuation.preamble(phrase) && !SpokenContinuation.needsObject(phrase)
-            && !SpokenContinuation.growingRefinement(phrase)
+            && !SpokenContinuation.growingRefinement(phrase) && !SpokenSubject.pendingLocation(phrase)
     }
 
     /// Look at the current spelling while its own verdict is in flight.
@@ -335,6 +335,14 @@ public struct LiveOperator {
     private var end: Int?
     private var lastTimedEnd: Int?
     private var turn = 0, revision = 0
+    // Numeric-only deltas for this event. No audio, text or remote IDs.
+    package private(set) var assessedRevision: Int?
+    package var spellingRevision: Int { revision }
+    package var sourceLength: Int { envelope.raw.count }
+    package var draftLength: Int { words.count }
+    package var draftSpelling: String { words }
+    package var admittedLength: Int { committed.count }
+    package var waitingOnCoverage: Bool { envelope.awaitingCoverage }
     // Source media time only. Never substitute arrival or a later syllable.
     package var heardSpan:TimeInterval? {
         guard let start = turnStartMS, let end, start >= 0, end > start else { return nil }
@@ -705,10 +713,15 @@ public struct LiveOperator {
         directed = fragment
         leadingContext = context
     }
+    private func possibleExtension(of head:String) -> Bool {
+        ExecutionFeatures.reconnectSpeech && !head.isEmpty && words.hasPrefix(head) &&
+            SpokenSubject.unfinishedValue(words,in:envelope.raw,following:head)
+    }
+
     private mutating func declineTail(preservingHead:Bool = false, possibleSubject:String? = nil) {
         let kept = committed
         let link = words.hasPrefix(kept) && SpeechEnvelope.linking(String(words.dropFirst(kept.count)))
-        let checkpoint = preservingHead && (kept.isEmpty || link) ? words :
+        let checkpoint = preservingHead && (kept.isEmpty || link || possibleExtension(of:kept)) ? words :
             (directed != words && directed.hasPrefix(kept) ? directed : kept)
         // Keep the grammatical scope of a rejected interruption within
         // this breath. Dropping a negator turns its verb into a command.
@@ -927,6 +940,7 @@ public struct LiveOperator {
         }
         guard result != nil || verdict.source_event_id != nil,
               let source = source(for: verdict, now: now), latest != nil || speech.collecting else { return .none }
+        assessedRevision = envelope.fragments.last(where: { $0.source == source })?.revision
         envelope.assessed(source,signal:result)
         if source != latest && !equivalentIDs.contains(source) {
             routingReason = "earlierSpelling"
@@ -1043,11 +1057,13 @@ public struct LiveOperator {
                 ? RepairCue.parse(words,following:repairLink?.cue) : nil
             let connector = result?.stage == .background && words.hasPrefix(committed)
                 && SpeechEnvelope.linking(String(words.dropFirst(committed.count)))
-            let pendingNoun = automaticAfterPause && topicEligible && committed.isEmpty &&
+            let pendingNoun = automaticAfterPause && topicEligible &&
+                (committed.isEmpty || possibleExtension(of:committed)) &&
                 leadingContext.isEmpty && repairLink == nil && !speech.isAnswer(words) &&
                 result?.vocabulary == .current && result?.stage == .unfinished &&
-                (result?.scores.addressed ?? 1) < SpeechDecision.audienceFloor &&
-                SpokenSubject.unfinishedValue(words,in:envelope.raw,following:directed)
+                ((result?.scores.addressed ?? 1) < SpeechDecision.audienceFloor || ExecutionFeatures.reconnectSpeech) &&
+                (SpokenSubject.unfinishedValue(words,in:envelope.raw,following:directed) ||
+                 possibleExtension(of:committed))
             if pendingNoun { routingReason = "unfinishedValue" }
             declineTail(preservingHead:pendingNoun || connector || SpeechDecision.grammaticalPrefix(result,text:words),
                         possibleSubject:subject ? words : nil)
@@ -1156,6 +1172,7 @@ public struct LiveOperator {
         activeDecisionAt = nil
         focusRevision = nil
         routingReason = nil
+        assessedRevision = nil
         guard !closed else { return .none }
         guard data.count < 180000, let packet = try? JSONDecoder().decode(Packet.self, from: data) else {
             throw SailError("通话事件格式错误。")

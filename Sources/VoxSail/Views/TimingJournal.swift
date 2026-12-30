@@ -171,6 +171,12 @@ struct TimingJournal: View {
                             .buttonStyle(.plain).foregroundStyle(Color.tide).help("只看这一次请求的各阶段")
                     }
                 }
+                if let rev = row.speechRevision { Text("语音版本 \(rev)") }
+                if let span = row.span {
+                    Text("原始 \(span.source) · 当前 \(span.draft) · 交接 \(span.admitted) 字")
+                    if let n = span.eventRevision { Text("判定版本 \(n)") }
+                }
+                if let link = row.connection { Text("连接 \(link.shortLabel)") }
                 if let step = row.step, step > 0 { Text("步骤 \(step)") }
                 if let code = row.status { Text(row.kind == .socket ? "状态 \(code)" : "HTTP \(code)") }
             }.font(.system(size: 11.5)).foregroundStyle(Color.subtle)
@@ -195,12 +201,14 @@ struct TimingJournal: View {
             return row.outcome.needsAttention || [.fallback, .retry, .backup, .callRecovery, .deviceRecovery].contains(row.stage)
         }
         switch row.stage {
-        case .packetBuild, .socketOpen, .socketRTT, .socketWrite, .httpReused, .requestDNS, .requestConnect, .requestTLS, .requestUpload, .requestWait,
+        case .socketCreated, .socketJoined, .socketReused, .handshakeWait, .writeToEvent,
+             .packetBuild, .socketOpen, .socketRTT, .socketWrite, .httpReused, .requestDNS, .requestConnect, .requestTLS, .requestUpload, .requestWait,
              .reportedServer, .firstEvent, .firstGenerated, .eventToContent, .contentToStep, .noContent,
              .backupArmed, .backupSkipped, .backupWon, .revisionBatch, .focusReused, .entryRetained, .goalReduced: return filter == .model
         case .requestQueue, .requestBuild, .socketRotation, .requestStart, .firstResponse, .firstStep, .requestEnd,
              .fallback, .retry, .backup: return filter == .model
-        case .scopePrevented, .evidenceRead, .evidenceKept, .targetRebound, .methodExhausted,
+        case .metricIncomplete, .metricAmbiguous, .metricPrecision, .metricParallel, .metricRecheck, .metricRefresh, .metricRegion, .metricUnit, .metricClipped,
+             .scopePrevented, .evidenceRead, .evidenceKept, .targetRebound, .methodExhausted,
              .inputVerified, .resultChecked, .scrollProgress, .annotationMounted,
              .run, .planning, .observation, .preflight, .dispatch, .settling, .replayBlocked: return filter == .desktop
         default: return filter == .speech
@@ -320,6 +328,25 @@ private extension LatencyStage {
         case .socketRotation: "切换规划连接"
         case .requestStart: "请求发出"
         case .packetBuild: "准备画面与上下文"
+        case .speechSpan: "语音片段与交接范围"
+        case .speechRollback: "语音草稿发生回退"
+        case .speechGap: "暂存片段，等待连续判定"
+        case .speechRecovered: "完整判定已覆盖暂存片段"
+        case .speechVerdictIgnored: "未采用旧版本判定"
+        case .socketCreated: "创建规划连接"
+        case .socketJoined: "使用正在握手的连接"
+        case .socketReused: "使用已连通的连接"
+        case .handshakeWait: "发送开始后剩余握手时间"
+        case .writeToEvent: "写入完成到首事件（网络与服务合计）"
+        case .metricIncomplete: "可比较的候选不足"
+        case .metricAmbiguous: "指标归属、单位或覆盖不确定"
+        case .metricPrecision: "排名或数值精度不确定"
+        case .metricParallel: "读数与视觉准备并行"
+        case .metricRefresh: "候选仍在加载，已更新规划画面"
+        case .metricRegion: "仅重读变化行并重算排名"
+        case .metricUnit: "数值单位不一致"
+        case .metricClipped: "候选贴近截屏边缘，需核对完整性"
+        case .metricRecheck: "重新核对候选与排名"
         case .socketOpen: "规划 WebSocket 握手完成（可能与发送重叠）"
         case .socketRTT: "通道心跳往返（参考）"
         case .socketWrite: "通道发送完成"

@@ -102,7 +102,7 @@ struct BrowserClause {
     }
 
     init?(_ raw: String) {
-        guard (3...180).contains(raw.count), !raw.contains(where:\.isNewline),
+        guard (3...180).contains(raw.count), SpokenSubject(raw)?.location == nil, !raw.contains(where:\.isNewline),
               !Boundary.sensitive(raw), !LocalIntent.isAsideOrRefusal(raw) else { return nil }
         let text = raw.trimmingCharacters(in:CharacterSet(charactersIn:"。！! \t"))
         let tail = Self.link + "?" + Self.preface + Self.search

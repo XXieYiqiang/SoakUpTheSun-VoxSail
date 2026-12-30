@@ -48,6 +48,7 @@ import Foundation
     private var liveEntries = LiveEntryReceipts()
     private var automaticInputs = AutomaticInputReceipts()
     private var viewCache: ComparisonFrame?
+    private var comparisonLeadMS = 110
     private var listEvidence = ListEvidence()
     private var markOrigin: (task:UUID, frame:Snapshot, area:Patch)?
     private var awaitingMount = [UUID:UInt32]()
@@ -1924,9 +1925,13 @@ extension Navigator {
         let together =
             trip.viewRule?.needsSortLabel != true && policy.cadence.pipeline && planner.requestsImageFirst && reader != nil && returning == nil
             && verifyAfterReturn == nil && crop == nil && !hintsOnly && policy.mode != .coach
-        let planningRead = together && !retrying && !trip.inspectionOnly && !trip.checkingPosition &&
+        // Reading a previously captured planning frame and starting OCR on
+        // a fresh inspection are separate capabilities. The latter needs
+        // no permission to operate the underlying desktop.
+        let parallelLabels = together && !retrying && !trip.forcedInspection && !trip.checkingPosition &&
             !readOnlyReturn && typing == nil && draftCompletion == nil &&
             held == nil && !surface.inputIsHeld && !awaitingScreenAfterInput && !awaitingPartial
+        let planningRead = parallelLabels && !trip.inspectionOnly
         var scene = try await observe(together ? .image : .words, token, planning:planningRead)
         if together, scene.image == nil { scene = try await observe(.words, token) }
         try verifyAfterReturn?.check(scene, text: true)
@@ -1954,6 +1959,8 @@ extension Navigator {
             scene = CaptionCheck.combining(additional, term: candidate, scene: scene)
         }
         var metricFrame: ComparisonFrame?
+        var parallelRead: ComparisonRead?
+        defer { parallelRead?.job.cancel() }
         let scope = trip.viewRule
         let compare = ExecutionFeatures.compareLocally && scope.map { $0.comparison && MetricComparison.supports(goal:$0.words) } == true &&
             !hintsOnly && !readOnlyReturn && verifyAfterReturn == nil && !trip.checkingPosition && !awaitingPartial
@@ -1965,14 +1972,47 @@ extension Navigator {
                 scene = scene.withLabels(cached.scene.words)
                 LatencyTrace.record(.evidenceKept,task:trip.id,kind:.observe)
             } else if scene.words.isEmpty, let reader, scene.image != nil {
-                // Fail open to the ordinary *visual* reader, never to input.
-                if let labels = try? await reader.readLabels(in:scene) { scene = scene.withLabels(labels) }
+                if ExecutionFeatures.overlapReading, parallelLabels, policy.continuousLive,
+                   scope.singleScreen, MetricComparison.benefitsFromVision(scope.words),
+                   (planner as? PixelComparisonPlanner)?.canDeferComparisonLabels == true {
+                    let read = ComparisonRead(reader:reader,scene:scene)
+                    parallelRead = read
+                    let result = await read.within(.milliseconds(comparisonLeadMS))
+                    try check(token)
+                    guard addition == nil else { throw CancellationError() }
+                    // A dense page can finish layout after the first paint
+                    // even without placeholders. Sample once during OCR,
+                    // before committing the frame to a remote request.
+                    if result == nil || scene.sample?.hasPlaceholders == true {
+                        let latest = try await observe(.image,token,confirmingWith:surface as? any SettlingSurface)
+                        guard addition == nil else { throw CancellationError() }
+                        guard latest.canKeepCue(from:scene), latest.browserTitleID == scene.browserTitleID,
+                              latest.image != nil else { throw UpdatedWindow(change:.content) }
+                        if latest.sample != scene.sample || latest.sample == nil {
+                            read.job.cancel()
+                            scene = latest
+                            parallelRead = ComparisonRead(reader:reader,scene:latest)
+                            LatencyTrace.record(.metricRefresh,task:trip.id,kind:.observe)
+                        }
+                    }
+                    if let result = read.result, parallelRead === read {
+                        scene = scene.withLabels(result)
+                        parallelRead = nil
+                    } else {
+                        LatencyTrace.record(.metricParallel,LatencyTrace.ms(since:begin),task:trip.id,kind:.visual)
+                    }
+                } else if let labels = try? await reader.readLabels(in:scene) {
+                    scene = scene.withLabels(labels)
+                }
                 try check(token)
             }
             try check(token)
             guard addition == nil else { throw CancellationError() }
-            if let metric = MetricComparison.evaluate(goal:scope.words,words:scene.words) {
+            if parallelRead == nil, let metric = MetricComparison.evaluate(goal:scope.words,words:scene.words) {
                 let frame = ComparisonFrame(task:trip.id,scene:scene,intent:scope,comparison:metric)
+                if let reason = metric.unresolved {
+                    LatencyTrace.record(reason,outcome:.unverified,task:trip.id,kind:.observe,count:metric.reviewAreas.count)
+                }
                 metricFrame = frame
                 viewCache = frame
                 LatencyTrace.record(.evidenceRead,LatencyTrace.ms(since:begin),
@@ -2000,7 +2040,8 @@ extension Navigator {
         let source = scene
         let reading: Task<[WordBox], Error>?
         var labelsReady = false
-        if together, !compare, let reader, source.image != nil {
+        if let parallelRead { reading = parallelRead.job }
+        else if together, !compare, let reader, source.image != nil {
             reading = Task(priority: .userInitiated) {
                 defer { labelsReady = true }
                 return try await reader.readLabels(in: source)
@@ -2409,7 +2450,20 @@ extension Navigator {
         }
         if let reading {
             let words: [WordBox]
-            if !labelsReady, policy.continuousLive, policy.runsDirectly, response.independentOfTextReading,
+            if let parallelRead {
+                words = try await parallelRead.job.value
+                try check(token)
+                guard addition == nil else { throw CancellationError() }
+                if let scope, let metric = MetricComparison.evaluate(goal:scope.words,words:words) {
+                    viewCache = ComparisonFrame(task:trip.id,scene:source.withLabels(words),intent:scope,comparison:metric)
+                    comparisonLeadMS = metric.unresolved == nil ? min(240,comparisonLeadMS + 45) : max(35,comparisonLeadMS - 30)
+                    if let reason = metric.unresolved {
+                        LatencyTrace.record(reason,outcome:.unverified,task:trip.id,kind:.observe,count:metric.reviewAreas.count)
+                    }
+                    LatencyTrace.record(.evidenceRead,parallelRead.elapsedMS, outcome:metric.winners.isEmpty ? .unverified : .ok,
+                                        task:trip.id, step:trip.steps.count+1,kind:.observe,count:metric.candidates.count)
+                }
+            } else if !labelsReady, policy.continuousLive, policy.runsDirectly, response.independentOfTextReading,
                context.visualOpening == nil, !readOnlyReturn, typing == nil, verifyAfterReturn == nil,
                draftCompletion == nil, spokenForm == nil, !localReturn {
                 reading.cancel()
@@ -2631,16 +2685,22 @@ extension Navigator {
 
     /// Reconcile exactly once at a step boundary. A final reply only adds
     /// the suffix we have not queued. It never resets the scene or receipts.
-    private func renewUnsentPlan(_ change:UpdatedWindow, token:UUID) throws {
+    private func renewUnsentPlan(_ change:UpdatedWindow, token:UUID, reviewingMark:Bool = false) throws {
         try check(token)
         guard change.recoverable else { throw SailError("目标应用、显示器或受保护窗口已切换，本步已停止。") }
         guard addition == nil else { return }
+        if reviewingMark, let current = trip, current.viewRule?.comparison == true,
+           current.requests >= policy.requests {
+            throw SailError("比较画面已变化，本轮规划次数已用完，未按旧位置标注。")
+        }
         guard policy.continuousLive, policy.runsDirectly,
               policy.visualOpening == nil, !localReturn, !readOnlyReturn, verifyAfterReturn == nil,
               held == nil, !surface.inputIsHeld, !awaitingPartial, !awaitingScreenAfterInput,
               interruptedAction == nil, typing == nil, draftCompletion == nil, spokenForm == nil,
               let current = trip, current.requests < policy.requests, !current.checkingPosition,
-              !current.inspectionOnly, !Boundary.sensitive(current.goal) else {
+              !current.inspectionOnly || (reviewingMark && change.change == .content &&
+                  current.viewRule?.comparison == true && !current.forcedInspection && !current.deliveredGraphic),
+              !Boundary.sensitive(current.goal) else {
             throw SailError("当前窗口或输入状态已改变，未继续旧方案。")
         }
         if viewRecovery.step != current.steps.count { viewRecovery = (current.steps.count,0) }
@@ -3283,7 +3343,14 @@ extension Navigator {
                 finalMessage = (action == .manageWorkspace || trip?.rangeVerified == true) ? feedback : ""
                 stalled = 0
             } else {
-                let detail = try await interpret(item, scene: scene, token: token)
+                let detail: String?
+                do { detail = try await interpret(item, scene: scene, token: token) }
+                catch let change as UpdatedWindow {
+                    releaseStream()
+                    try renewUnsentPlan(change,token:token,reviewingMark:true)
+                    finalMessage = ""
+                    continue
+                }
                 try check(token)
                 if let message = detail { finalMessage = message }
                 if fromModel && !policy.continuousLive { stalled += 1 }
@@ -4719,24 +4786,62 @@ extension Navigator {
         let now = try await observe(.image,token)
         guard now.canKeepCue(from:original), now.browserTitleID == original.browserTitleID,
               addition == nil, task.id == trip?.id else { throw SailError("目标窗口已切换，没有在新页面沿用标注。") }
-        if let a = now.sample, let b = original.sample, a.width == b.width, a.height == b.height,
+        // A stable bounding box proves position, not rank. Recheck the
+        // complete source set if the rest of the ranking may have changed.
+        let ranked = task.viewRule?.comparison == true
+        let proof = viewCache.flatMap { frame -> ComparisonFrame? in
+            guard ranked, frame.matches(now,task:task.id), frame.intent == task.viewRule,
+                  frame.scene.taken == original.taken else { return nil }
+            return frame
+        }
+        let localRank = proof?.localAnswer != nil && proof?.comparison.winners.map(\.area) == areas
+        var band:Patch = .full
+        if ranked {
+            let changed = await ComparisonFrame.changedBand(now,original)
+            try check(token)
+            guard addition == nil else { throw CancellationError() }
+            guard let changed else { return (item,original) }
+            band = changed
+        }
+        if !ranked, let a = now.sample, let b = original.sample, a.width == b.width, a.height == b.height,
            areas.allSatisfy({ $0.valid && now.localChange(near:$0.center,from:original) == false &&
                a.difference(from:b,area:$0) < 0.025 }) {
             return (item,original)
         }
-        if let cached = viewCache, cached.matches(now,task:task.id), cached.intent == task.viewRule,
-           cached.localAnswer != nil, cached.scene.taken == original.taken, let reader = surface as? any ScreenTextReading,
-           case .paint(let pins,let replace,let follow) = item.action,
-           pins.map(\.area) == cached.comparison.winners.map(\.area) {
-            let words = try await reader.readLabels(in:now)
+        if localRank, let cached = proof, let reader = surface as? any ScreenTextReading,
+           case .paint(let pins,let replace,let follow) = item.action {
+            LatencyTrace.record(.metricRecheck,task:task.id,kind:.annotation)
+            let words = try await cached.refreshed(now,band:band,using:reader)
             try check(token)
-            guard addition == nil, let targets = cached.comparison.relocated(in:words) else {
-                throw SailError("原结果已重排，无法唯一确认同一对象，没有在旧位置画圈。")
+            guard addition == nil else { throw CancellationError() }
+            guard let targets = cached.comparison.relocated(in:words) else {
+                viewCache = nil
+                throw UpdatedWindow(change:.content)
             }
             item.action = .paint(zip(pins,targets).map { pin,target in var p = pin; p.area = target.area; return p },
                                  replace:replace,follow:follow)
             LatencyTrace.record(.targetRebound,task:task.id,kind:.annotation,count:targets.count)
             return (item,now.withLabels(words))
+        }
+        if ranked {
+            // For a visual result, compare all visible measurements. A
+            // moving thumbnail alone is not a reason to resend the request.
+            if let proof, let reader = surface as? any ScreenTextReading, let rule = task.viewRule {
+                let words = try await proof.refreshed(now,band:band,using:reader)
+                try check(token)
+                guard addition == nil else { throw CancellationError() }
+                LatencyTrace.record(.metricRecheck,task:task.id,kind:.annotation)
+                if let fresh = MetricComparison.evaluate(goal:rule.words,words:words),
+                   proof.comparison.sameReadings(as:fresh), !fresh.candidates.isEmpty,
+                   // Matching boxes alone say nothing about an unreadable
+                   // digit. A change through that row needs new evidence.
+                   fresh.reviewAreas.allSatisfy({ $0.y + $0.h <= band.y || $0.y >= band.y + band.h }),
+                   areas.allSatisfy({ now.localChange(near:$0.center,from:original) == false }) {
+                    return (item,now.withLabels(words))
+                }
+            }
+            viewCache = nil
+            throw UpdatedWindow(change:.content)
         }
         // A model-identified card can move as lazy content loads. Require
         // a unique visual patch in both frames, never just its old coordinate.
@@ -5934,7 +6039,8 @@ extension Navigator {
         // locating a control, validating it and watching for its effect.
         if policy.continuousLive, policy.runsDirectly, running, let current = trip,
            current.id == task, addition == nil, checkpoint == nil, !awaitingSpeechRevision,
-           !surface.inputIsHeld, held == nil, !current.inspectionOnly, !hintsOnly, !readOnlyReturn,
+           !surface.inputIsHeld, held == nil, !hintsOnly, !readOnlyReturn,
+           !current.inspectionOnly || (!current.forcedInspection && current.viewRule?.comparison == true),
            interruptedAction == nil, let owner = admittedSpeech(for:task), turn > owner,
            [.reading,.planning,.verifying,.performing,.waiting].contains(phase) {
             let selected = pending.first.map { instruction -> Bool in
@@ -6141,6 +6247,13 @@ extension Navigator {
         let previous = addition?.goal ?? current.goal
         let goal = replacement ? text : previous + LiveRevision.additionSeparator + text
         guard goal.count <= 8000 else { return false }
+        if !renewed, speechHold == nil, policy.continuousLive, policy.runsDirectly,
+           [.planning,.reading,.preparing].contains(phase), !current.forcedInspection,
+           (!replacement || text.hasPrefix(previous)), PlanningFocus.comparisonReminder(text,of:previous) {
+            resolveSpeech()
+            LatencyTrace.record(.revisionBatch,outcome:.unchanged,task:expected,kind:.visual)
+            return true
+        }
         // A status nudge carries no new action. Keep the exact pending
         // plan and its turn, while allowing later words to revise it.
         if !replacement, !renewed, phase == .planning, speechFlights != nil,
@@ -6203,7 +6316,8 @@ extension Navigator {
             let after = RequestContinuity.latest(text)
             let retainField = replacement && owner == turn && !Boundary.sensitive(goal)
                 && StepContinuity.reusableFocus(first) && PlanningFocus.fieldExtension(goal,after:current.goal)
-            finishHead = retainField || StepContinuity.keepsHead(first,previous:before,revised:after,
+            finishHead = retainField || !SpokenSubject.changesLocation(goal,after:current.goal) &&
+                StepContinuity.keepsHead(first,previous:before,revised:after,
                 replacing:replacement && !text.hasPrefix(current.goal + LiveRevision.additionSeparator))
         } else { finishHead = false }
         let limit: Int
@@ -6212,7 +6326,9 @@ extension Navigator {
         } else if policy.continuousLive {
             // Preserve a pending app launch but don't drain an old keyboard
             // batch with a shorter query before the next look.
-            let starting = !fromModel && liveOperation == nil && (current.liveOpening != nil || current.searchFocus != nil)
+            let starting = !fromModel && liveOperation == nil &&
+                (current.liveOpening != nil || (current.searchFocus != nil &&
+                    !SpokenSubject.changesLocation(goal,after:current.goal)))
             limit = current.steps.count + (starting ? pending.count : 0)
         } else {
             limit = waitingForPage ? current.steps.count : (addition?.through ?? current.steps.count + min(pending.count,2))
