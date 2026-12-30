@@ -82,6 +82,20 @@ enum ModelRequest {
             let activeGoal = settings.privateSession && direct && !specialized && !inspecting && !context.duringSpeech
                 ? PlanningFocus.current(liveGoal, after:trip.speechCoverage.observedNavigation) : liveGoal
             data["goal"] = activeGoal
+            if let rule = trip.viewRule {
+                instruction += "\n" + rule.instruction
+                if let hint = context.metricHint { data["visibleMeasurements"] = hint }
+                if rule.mark { data["requireGraphic"] = true }
+                if trip.selectedSort { instruction += "\n已尝试选排序。必须核实当前选中状态，不能重复切换。" }
+            }
+            switch SearchSurface(activeGoal) {
+            case .site: instruction += "\n使用用户指定网站内部的搜索入口，保留当前标签内容；不可把查询发给浏览器地址栏或页内查找。"
+            case .page: instruction += "\n用户只要在当前页面查找文字，不得发起网络检索或更换标签。"
+            case .web,.unspecified: break
+            }
+            if SliderRangeRequest(activeGoal) != nil {
+                instruction += "\n定位真正可调的滑杆，区分音量与时间轴。只给定位该滑杆的一步，不发送备用按键或盲试坐标。本机按实际量程核对读数。"
+            }
             if settings.privateSession, direct, context.canAct, !inspecting, !specialized,
                let hint = conversation?.lookup, context.incomingSpeechTurn == hint.turn,
                RequestContinuity.latest(activeGoal) == hint.admitted {
@@ -270,6 +284,15 @@ enum ModelRequest {
                         try (marked ?? image).jpeg(
                             maxSide: size, quality: encoding.quality)
                     ))
+                if context.crop == nil && context.trip.viewRule != nil {
+                    for region in context.metricRegions where region.valid {
+                        try Task.checkCancellation()
+                        if let band=image.part(region) {
+                            images.append(("指标复核，坐标以整屏为准 \(rect(region))",
+                                           try band.jpeg(maxSide:1536,quality:quality)))
+                        }
+                    }
+                }
                 for detail in WidePicture.details(image,frame:raster,context:context,settings:settings,inspecting:inspecting) {
                     try Task.checkCancellation()
                     if let part = image.part(detail.area) {
@@ -357,7 +380,7 @@ enum ModelRequest {
         } else if context?.verifyReceiptOnly == true {
             data["verifyReceiptOnly"] = true
             instruction += "\n上次操作可能已生效。只观察和说明当前可见的结果，标明不能确定的部分。禁止重放、点击、输入或新操作。"
-        } else if inspecting {
+        } else if inspecting && context?.trip.viewRule == nil {
             instruction += "\n仅观察当前画面。前半句已经处理，不要重复。对新增要求只允许指出位置、画图、查看细节或简短回答。不得点击、输入或操作电脑。"
         }
         if let position {
@@ -836,6 +859,8 @@ struct UpdatedWindow: Error {
             // request must not disarm the next turn at admission.
             let live = service as? LivePlannerAPI
             guard context.allowHedge, context.canAct, context.scene.image != nil,
+                  context.trip.viewRule == nil || (!context.duringSpeech && context.metricHint == nil),
+                  !context.trip.rangeVerified,
                   let reserve = context.requestAnother, let connection = service as? any PrivateSessionTransport,
                   live?.hedgeEnabled ?? connection.canHedge,
                   !context.trip.planFirst || (live != nil && !context.duringSpeech && context.automaticOperation)
@@ -1015,8 +1040,7 @@ struct UpdatedWindow: Error {
                     meter.finish(ticket, usage: turn.reply.usage)
                     try Task.checkCancellation()
                     let proposal = try packet.decode(turn.reply.content)
-                    try stream?.claimFinal(attempt)
-                    try stream?.validate(proposal)
+                    try stream?.claimFinal(attempt,checked:proposal)
                     channel.commit(turn.parent,cap:settings.tuning.contextLimit)
                     return proposal
                 } catch ResponseChannel.Problem.lostContext where parent != nil && stream?.owns(attempt) != true {
@@ -1086,7 +1110,7 @@ struct UpdatedWindow: Error {
             }
             var decoded = try early ?? verified.decode(reply.content)
             decoded.privateReply = nextTurn
-            try stream?.claimFinal(attempt)
+            try stream?.claimFinal(attempt,checked:decoded)
             return decoded
         } catch {
             if (error as? ProposalError) == .invalidMark, !Task.isCancelled {

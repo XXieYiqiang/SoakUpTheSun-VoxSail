@@ -14,13 +14,109 @@ struct SpeechEnvelope {
     private var latestAt:ContinuousClock.Instant?
     private var mayRefine = false
 
-    mutating func append(turn:Int, revision:Int, delta:String, end:Int?, at now:ContinuousClock.Instant) {
+    // Byte ranges refer to the original microphone stream, never the
+    // normalized or accepted spelling. Keep only the live association window.
+    struct Fragment {
+        let source:String?
+        let revision:Int
+        let previous:Int
+        let startMS:Int?
+        let endMS:Int?
+        let bytes:Range<Int>
+        var assessedThrough:Int?
+        var stage:LiveDecision.Stage?
+    }
+    private(set) var fragments:[Fragment] = []
+    private var totalBytes = 0
+    private(set) var missingSource = false
+
+    mutating func append(turn:Int, revision:Int, delta:String, end:Int?, at now:ContinuousClock.Instant,
+                         source:String? = nil, start:Int? = nil) {
         if self.turn != turn { self = SpeechEnvelope(); self.turn = turn }
         guard revision > self.revision else { return }
+        if source == nil && !delta.allSatisfy({ $0.isWhitespace || SpeechLexicon.separators.contains($0) }) {
+            missingSource = true
+        }
+        let endByte = totalBytes + delta.utf8.count
+        if fragments.count == 256 { fragments.removeFirst() }
+        fragments.append(Fragment(source:source,revision:revision,previous:self.revision,
+                                  startMS:start,endMS:end,bytes:totalBytes..<endByte))
+        totalBytes = endByte
         self.revision = revision
         raw = String((raw + delta).suffix(LiveOperator.speechLimit))
         mediaEnd = end ?? mediaEnd
         latestAt = now
+    }
+
+    mutating func assessed(_ source:String, signal:LiveDecision.Speech?) {
+        guard let i = fragments.lastIndex(where:{ $0.source == source }),
+              fragments[i].assessedThrough == nil else { return }
+        let through = fragments[i].bytes.upperBound
+        fragments[i].assessedThrough = through
+        fragments[i].stage = signal?.stage
+    }
+
+    // A negative stage in the middle of an object is a hole in the
+    // authorization, not a deletion from the transcript. No handoff, pause
+    // or preliminary look can cross it. Keep just the bounds and owner.
+    private struct Gap {
+        let head:String
+        let first:Int
+        var through:Int
+        let owner:SpeechDecision.Progress
+        let began:ContinuousClock.Instant
+        var eligible:Bool
+    }
+    private var gap:Gap?
+    var awaitingCoverage:Bool { gap != nil }
+
+    mutating func withhold(after head:String, through revision:Int, progress:SpeechDecision.Progress,
+                           signal:LiveDecision.Speech?, now:ContinuousClock.Instant) {
+        let addressed = signal?.stage == .background && (signal?.scores.addressed ?? 0) >= 0.90
+        if var open = gap {
+            open.through = max(open.through,revision)
+            open.eligible = open.eligible && addressed
+            gap = open
+        } else {
+            gap = Gap(head:head,first:revision,through:revision,owner:progress,began:now,eligible:addressed)
+        }
+    }
+
+    mutating func confirm(_ spelling:String, source:String, signal:LiveDecision.Speech,
+                          progress:SpeechDecision.Progress, now:ContinuousClock.Instant) -> Bool {
+        guard let gap else { return true }
+        guard ExecutionFeatures.reconnectSpeech, gap.eligible, gap.owner.task == progress.task, gap.owner.step <= progress.step,
+              gap.began.duration(to:now) < LiveOperator.chatterLifetime, revision > gap.through,
+              signal.vocabulary == .current, signal.stage == .ready || signal.stage == .needsPlan,
+              signal.scores.addressed >= SpeechDecision.audienceFloor,
+              signal.scores.actionable >= SpeechDecision.audienceFloor,
+              let current = fragments.last, current.source == source, current.assessedThrough == totalBytes,
+              let start = fragments.firstIndex(where:{ $0.revision == gap.first }),
+              fragments[start...].allSatisfy({ $0.source != nil && $0.revision == $0.previous + 1 }),
+              raw.utf8.elementsEqual(spelling.utf8), !gap.head.isEmpty,
+              spelling.utf8.starts(with:gap.head.utf8), !Boundary.sensitive(spelling),
+              !LiveRevision.literal(spelling), SpeechAct(spelling) == .request,
+              !SpokenContinuation.needsObject(spelling),
+              !LocalIntent.isAsideOrRefusal(spelling) else { return false }
+        for (a,b) in zip(fragments[start...],fragments[(start+1)...]) {
+            if let end = a.endMS, let next = b.startMS, next - end > SpeechRechecks.quietMS { return false }
+        }
+        let tail = String(spelling.dropFirst(gap.head.count)).normalized.trimmingCharacters(in:.punctuationCharacters.subtracting(CharacterSet(charactersIn:"%％")))
+        let addition = String(decoding:raw.utf8.suffix(current.bytes.count),as:UTF8.self)
+        guard (2...64).contains(tail.count), addition.contains(where:{ $0.isNumber || $0.isLetter }),
+              !tail.hasAny(SpeechLexicon.links + SpeechLexicon.brakes),
+              !tail.hasAny(["不","别","改","换","停","如果","假设","比如","或者","还是","说","删","发送","支付","购买","提交","授权","执行"]),
+              tail.captures(#"[\p{Han}a-z0-9.％%]+"#) != nil else { return false }
+
+        // A complete comparison must resolve both the missing noun and
+        // its qualifier. Never promote an isolated verb such as 播放.
+        let comparison = gap.head.hasAny(["哪","找出","圈","标出","比较","对比","选出","筛选","查看"]) &&
+            tail.captures(#"(?:一?[个项条部张款家种]的?|的)?(?:播放量|观看量|浏览量|访问量|点击量|点赞数|点赞量|评论数|收藏量|转发量|弹幕数|价格|销量|评分|时长|数量|金额|收入|占比|增长率)(?:是|为)?(?:最|更)(?:高|低|多|少|长|短|大|小|贵|便宜)的?(?:那一?[个项条]|视频|产品|商品)?(?:呢|啊)?"#) != nil
+        let quantity = gap.head.hasAny(["比较","圈","找出","标出","筛选","进度","音量","亮度"]) &&
+            tail.captures(#"[0-9零一二三四五六七八九十百千两]+(?:[点.][0-9零一二三四五六七八九]+)?(?:万|亿|秒|分钟|小时|元|％|%)(?:以上|以下|的)?"#) != nil
+        guard comparison || quantity else { return false }
+        self.gap = nil
+        return true
     }
 
     mutating func admit(_ spelling:String, owner:UUID?) {
@@ -41,6 +137,7 @@ struct SpeechEnvelope {
         } else if owner != task { retire() }
     }
     mutating func retire() {
+        gap = nil
         owner = nil
         valid = false
         mayRefine = false

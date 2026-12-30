@@ -16,6 +16,8 @@ public enum LatencyStage: String, Codable, Sendable, CaseIterable {
     case packetBuild, socketOpen, socketRTT, socketWrite, httpReused, requestDNS, requestConnect, requestTLS, requestUpload, requestWait
     case reportedServer, firstEvent, firstGenerated, eventToContent, contentToStep, noContent
     case backupArmed, backupSkipped, backupWon, revisionBatch, focusReused, entryRetained, goalReduced
+    case scopePrevented, evidenceRead, evidenceKept, targetRebound, methodExhausted
+    case inputVerified, resultChecked, scrollProgress, annotationMounted
     case run, planning, observation, preflight, dispatch, settling, replayBlocked
 
     public var belongsToCall: Bool {
@@ -70,6 +72,8 @@ public struct LatencySample: Codable, Sendable, Equatable, Identifiable {
     public let step: Int?
     public let kind: LatencyKind?
     public let status: Int?
+    public internal(set) var speechRevision: Int? = nil
+    public internal(set) var evidenceCount: Int? = nil
 
     init(_ stage: LatencyStage, _ milliseconds: Int? = nil, outcome: LatencyOutcome = .ok,
          task: UUID? = nil, turn: UUID? = nil, request: UUID? = nil, step: Int? = nil,
@@ -154,10 +158,13 @@ extension LatencySample {
     public static func record(_ stage: LatencyStage, _ milliseconds: Int? = nil,
                               outcome: LatencyOutcome = .ok, task: UUID? = nil, turn: UUID? = nil,
                               request: UUID? = nil, step: Int? = nil, kind: LatencyKind? = nil,
-                              status: Int? = nil) {
+                              status: Int? = nil, count: Int? = nil, revision: Int? = nil) {
         guard let destination, destination.retention != .disabled else { return }
-        destination.append(LatencySample(stage, milliseconds, outcome: outcome, task: task,
-                                         turn: turn, request: request, step: step, kind: kind, status: status))
+        var row = LatencySample(stage, milliseconds, outcome: outcome, task: task,
+                                turn: turn, request: request, step: step, kind: kind, status: status)
+        row.speechRevision = revision
+        row.evidenceCount = count.map { max(0,min(9999,$0)) }
+        destination.append(row)
     }
 
     public nonisolated static func ms(since start: ContinuousClock.Instant) -> Int {

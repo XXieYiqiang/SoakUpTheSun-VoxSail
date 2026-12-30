@@ -120,7 +120,13 @@ public struct LiveRevision: Sendable {
         switch compare(words, after:first) {
         case .unchanged: return first
         case .added(let more):
-            return SpokenContinuation.needsObject(more) || SpokenContinuation.preamble(more) ? first : nil
+            if SpokenContinuation.needsObject(more) || SpokenContinuation.preamble(more) { return first }
+            // A named location plus an unfinished search verb cannot
+            // supply a query. Keep this rule identical on both routes.
+            let site = SpokenContinuation.afterLead(more)
+            guard !site.hasAny(["或者","还是","如果","取消","不要","先别","例如","比如"]),
+                  site.captures(#"(?:在|从)(?:[^,，。；;!?！？]{0,36}?)(?:网站|页面|网页|这里|站内|搜索框|搜索栏)(?:里|中|上)?(?:帮我)?(?:查|找|搜|搜索|搜索一|查找|搜索一下)"#) != nil else { return nil }
+            return first
         case .replaced: return nil
         }
     }

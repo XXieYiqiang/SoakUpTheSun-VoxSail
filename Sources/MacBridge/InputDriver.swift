@@ -204,6 +204,7 @@ package enum CursorFeedback {
         _ action: SailAction, on display: Monitor, speed: Pace,
         native: NativeInput? = nil, keepCursor: Bool = false,
         beforeFirstPress: (@MainActor (CGPoint) throws -> Void)? = nil,
+        beforeDrag: (@MainActor (CGPoint) async throws -> Void)? = nil,
         guardInput: @escaping @MainActor () throws -> Void,
         progress: @escaping @MainActor (Int) -> Void
     ) async throws {
@@ -341,6 +342,11 @@ package enum CursorFeedback {
             try await Task.sleep(for: path.approach)
             try check()
             try ensurePosition(a)
+            if let beforeDrag {
+                try await beforeDrag(a)
+                try check()
+                try ensurePosition(a)
+            }
             try mouseDown(a, kind: .single)
             try await Task.sleep(for: path.pickup)
             try await drag(path, right: false, check: check)

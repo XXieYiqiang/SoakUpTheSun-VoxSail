@@ -233,9 +233,10 @@ import Foundation
 
     /// The regular final decoder can win before any row is produced.
     /// A different response can never replace a row in progress.
-    func claimFinal(_ attempt: UUID) throws {
+    func claimFinal(_ attempt: UUID, checked proposal: Proposal? = nil) throws {
         checkDeadline(at: .now)
-        guard mayFinish(attempt) else { throw CancellationError() }
+        guard mayFinish(attempt), !sealed || stoppedWaiting else { throw CancellationError() }
+        if let proposal { try validate(proposal) }
         elect(attempt, action:false)
         sealed = true
     }
@@ -253,7 +254,7 @@ import Foundation
     }
     func accepts(_ attempt: UUID) -> Bool { mayFinish(attempt) && !sealed }
 
-    /// A visible sketch selects one producer, just like a first aim. The
+    /// A visible sketch selects one display-only producer. The
     /// channel then remains display-only for the rest of that response.
     func acceptPreview(_ progress: PlanProgress, from attempt: UUID) -> Bool {
         guard accepts(attempt), !Task.isCancelled else { return false }
@@ -274,8 +275,9 @@ import Foundation
         case .aim(let index,let point):
             guard group != false, index == items.count, index < min(12,remaining), point.valid,
                   aimed.insert(index).inserted else { return }
-            // Aim claims the originating response but cannot issue input.
-            elect(attempt)
+            // A speculative pointer is not an action. A stalled aim must
+            // not cancel a valid row already in flight on the other path.
+            // The first fully checked row (or final reply) owns dispatch.
             if index > 0 { pulse = max(instant, pulse ?? instant) }
             if !superseded && !prefixCandidate { show?(self,index,point) }
         case .more(let index):

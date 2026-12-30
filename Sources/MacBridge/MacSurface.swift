@@ -128,7 +128,7 @@ import SailCore
     }
 }
 
-@MainActor public final class MacSurface: WorkspaceManaging, BrowserChecking, SettlingSurface, PointerPresenting, AdaptiveCaptureSurface, PlanningSurface {
+@MainActor public final class MacSurface: SliderRangeSurface, WorkspaceManaging, BrowserChecking, SettlingSurface, PointerPresenting, AdaptiveCaptureSurface, PlanningSurface {
     package weak var mediaSource: ScreenCall?
     package var usesSystemCursor: Bool { automaticOperation() && sharedDisplay != nil }
     package var suppressPointerMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
@@ -411,6 +411,31 @@ import SailCore
                 automaticOperation() && (sharedDisplay == nil || sharedDisplay == scene.monitor) &&
                 hypot(mouse.x - origin.x,mouse.y - origin.y) < 2
         }
+    }
+
+    package func adjustRange(_ request: SliderRangeRequest, hint: SailAction, in scene: Snapshot,
+                             current: @escaping @MainActor () -> Bool) async throws -> SliderRangeResult {
+        guard let origin = beforeValidation, !driver.sustained, driver.pressedCount == 0,
+              hardwareIsIdle, !scene.focus.secure, scene.focus.process != SystemView.thisPID,
+              scene.sameRangeWindow(as:scene), let spot = hint.point else {
+            throw SailError("缺少滑杆输入前的窗口或键鼠检查。")
+        }
+        beforeValidation = nil
+        idleSample = nil
+        lastOpening = nil
+        defer { reader.invalidatePlanningFrames() }
+        let hover: Bool
+        if case .hover = hint { hover = true } else { hover = false }
+        let operation = SliderRangeDrive(request:request, scene:scene, hint:scene.monitor.position(spot), hover:hover,
+            origin:origin, driver:driver, speed:speed,
+            ready:{ [self] point in
+                current() && readyForInput() && automaticOperation() && !IsSecureEventInputEnabled()
+                    && SystemView.canControl() && !covered(point) && !driver.sustained
+                    && (hardwareIsIdle || driver.pressedCount > 0) && (sharedDisplay == nil || sharedDisplay == scene.monitor)
+            }, capture:{ [self] in
+                try await observe(.words,displayID:scene.monitor.id,requireFresh:true)
+            })
+        return try await operation.run()
     }
 
     public func perform(_ item: PlanItem, verified: Snapshot, progress: @escaping @MainActor (Int) -> Void) async throws

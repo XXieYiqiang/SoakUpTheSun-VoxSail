@@ -109,7 +109,7 @@ import Foundation
                     meter.finish(id, usage: response.usage)
                     try Task.checkCancellation()
                     let valid = try packet.decode(response.content)
-                    try stream?.claimFinal(attempt)
+                    try stream?.claimFinal(attempt,checked:valid)
                     finish(.success(valid))
                 } catch {
                     let noCharge = (error as? StatusFailure)?.rejectedBeforeGeneration == true

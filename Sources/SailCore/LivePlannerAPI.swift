@@ -63,8 +63,6 @@ import Foundation
     }
     private var branches = [Branch]()
     private var channel = PlannerConnection()
-    private var warm:Task<Void,Never>?
-    private var warmed = false
     private var attemptSocket:Bool {
         socketEnabled && channel.health.shouldOpen(lastFailure:channel.lastFailure)
     }
@@ -141,31 +139,15 @@ import Foundation
         return outgoing
     }
 
-    /// Called only once the user has actually started a call. No caption,
-    /// screen or device information is used. Never interpret its answer.
-    public func warmSession() {
-        guard !warmed, attemptSocket, officialAPI else { return }
-        warmed = true
-        channel.keepForCall = true
-        do { try channel.open(ticket()) } catch { return }
-        guard prices.tuning.warmQuick == true, meter.today.calls + 1 < prices.dailyLimit else { return }
-        warm = Task { [weak self] in
-            guard let self, !Task.isCancelled else { return }
-            defer { warm = nil }
-            do {
-                var request = URLRequest(url:try ModelSettings.forSession().endpoint())
-                request.httpMethod = "POST"
-                request.httpBody = try LocalIntent.request("暂时没有指令，请等待。",launchOnly:true)
-                _ = try await fetch(request,api:.chat,update:{ _ in })
-            } catch { /* a warm-up must not fail the user's call */ }
-        }
-    }
-    // Overlap the transport handshake with media setup. Reopen a retired
-    // wire on speech onset. Neither path sends a model request.
+    /// The same idempotent path runs during media setup, after join and
+    /// after a retired lane. It only opens the transport. The first model
+    /// request must contain actual work from the active session.
+    public func warmSession() { prepareSpeechTransport() }
     func prepareSpeechTransport() {
-        guard officialAPI, !channel.ready, channel.count == 0,
-              activeVisual.isEmpty, attemptSocket, meter.today.calls < prices.dailyLimit else { return }
+        guard officialAPI, attemptSocket else { return }
         channel.keepForCall = true
+        guard prices.tuning.warmQuick == true, !channel.ready, channel.count == 0,
+              activeVisual.isEmpty, meter.today.calls < prices.dailyLimit else { return }
         try? channel.open(ticket())
     }
 
@@ -173,8 +155,6 @@ import Foundation
         pace = ResponsePace()
         visualLatency = ResponsePace()
         activeVisual.removeAll()
-        warm?.cancel()
-        warm = nil
         channel.keepForCall = false
         channel.reset()
         branches.removeAll()
@@ -460,7 +440,7 @@ import Foundation
             try Task.checkCancellation()
             if socket {
                 do {
-                    // A quick decision or warm-up cannot become an adopted
+                    // A quick decision cannot become an adopted
                     // visual ancestor. Keep the context budget for branches.
                     let result = try await channel.fetch(outgoing,parent:ancestor,cap:contextLimit,
                                                          retainContext:linked,update:update,steps:steps,prepared:prepared,

@@ -7,7 +7,7 @@ enum PlanningFocus {
 
     static func urgency(_ words:String) -> Bool {
         let body = words.normalized.trimmingCharacters(in:SpeechLexicon.edge)
-        return body.captures(#"(?:你|请|麻烦)?(?:快点|快一点|赶紧|快些|抓紧)+(?:啊|呀|吧)?"#) != nil
+        return body.captures(#"(?:你|请|麻烦)?(?:再|稍微)?(?:快点|快一点|赶紧|快些|抓紧)+(?:啊|呀|吧)?"#) != nil
     }
 
     // Only whole status questions about the pending work are reminders.

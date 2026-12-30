@@ -1,0 +1,47 @@
+import Foundation
+
+/// Distinguish where a search belongs separately from the spelling of
+/// the query. In particular, bare "search" is not a choice of address bar.
+enum SearchSurface {
+    case web, site, page, unspecified
+    init(_ goal:String) {
+        let text = RequestContinuity.latest(goal).normalized
+        self = .unspecified
+        guard !LiveRevision.literal(text), !Boundary.sensitive(text),
+              text.hasAny(["搜","查找","检索","查一下","search","find"]) else { return }
+        if text.hasAny(["页内查找","页内搜","在本页查找","在当前页面查找","在当前页查找","在网页中查找","findinpage"]) {
+            self = .page
+        } else if text.hasAny(["地址栏","网址栏","浏览器里","浏览器中","浏览器搜","全网搜","上网搜","搜索引擎","网上搜"]) {
+            self = .web
+        } else if text.hasAny(["站内","网站里","网站中","页面里","站里","站中","在这里搜","在这搜","这个网站"]) ||
+                    text.range(of:#"(?:在|进入).{1,20}(?:里|里面|上|中)(?:去|再|面|帮我|给我|直接){0,3}(?:搜|检索)"#,options:.regularExpression) != nil {
+            self = .site
+        } else if BrowserClause(text) != nil { self = .web }
+    }
+    func excludes(_ action:SailAction) -> Bool {
+        guard self == .page || self == .site else { return false }
+        switch action {
+        case .key(let chord): return chord.focusesBrowserAddress || (self == .site && chord.description == "command+f")
+        case .webSearch: return true
+        case .visit: return self == .page
+        default: return false
+        }
+    }
+}
+
+extension ViewRequirement {
+    static func afterSubmission(_ goal:String,action:SailAction) -> Self? {
+        let part = RequestContinuity.latest(goal)
+        guard !LiveRevision.literal(part), !Boundary.sensitive(part),
+              let split = part.range(of:#"(?:然后|接着|之后|并且|再帮我|(?=再圈|再找|再看|并圈|并标))"#,options:[.regularExpression,.backwards]),
+              !split.isEmpty || split.lowerBound > part.startIndex else { return nil }
+        let earlier = String(part[..<split.lowerBound])
+        switch action {
+        case .webSearch,.visit: break
+        case .key(let key) where key.description == "return" && earlier.hasAny(["搜","查找","检索"]): break
+        case .click(_, .single) where earlier.hasAny(["点开","打开","进入"]) && !earlier.contains("搜"): break
+        default: return nil
+        }
+        return Self(String(part[split.upperBound...]))
+    }
+}

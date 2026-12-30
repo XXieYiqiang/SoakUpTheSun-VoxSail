@@ -261,6 +261,9 @@ final class HaloPanel: NSPanel {
                 layers[id] = window
             }
             if !window.isVisible { window.orderFrontRegardless() }
+            if window.isVisible && window.screen?.quartzID == id && window.contentView != nil {
+                nav.overlayMounted(on:id)
+            }
         }
         if captionKey != layout { updateCaptions(layout) }
     }

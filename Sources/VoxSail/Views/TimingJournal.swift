@@ -151,6 +151,7 @@ struct TimingJournal: View {
                 Text(row.time, format: .dateTime.month().day().hour().minute().second().secondFraction(.fractional(3)))
                     .monospacedDigit().foregroundStyle(Color.subtle)
                 Text(row.stage.label).fontWeight(.medium)
+                if let n = row.evidenceCount { Text("\(n) 项").foregroundStyle(Color.subtle) }
                 if let kind = row.kind { Text(kind.label(for:row.stage)).foregroundStyle(Color.subtle) }
                 Spacer()
                 Text(outcomeLabel(row)).foregroundStyle(row.outcome.needsAttention ? Color.sunset : Color.bodyInk)
@@ -199,7 +200,9 @@ struct TimingJournal: View {
              .backupArmed, .backupSkipped, .backupWon, .revisionBatch, .focusReused, .entryRetained, .goalReduced: return filter == .model
         case .requestQueue, .requestBuild, .socketRotation, .requestStart, .firstResponse, .firstStep, .requestEnd,
              .fallback, .retry, .backup: return filter == .model
-        case .run, .planning, .observation, .preflight, .dispatch, .settling, .replayBlocked: return filter == .desktop
+        case .scopePrevented, .evidenceRead, .evidenceKept, .targetRebound, .methodExhausted,
+             .inputVerified, .resultChecked, .scrollProgress, .annotationMounted,
+             .run, .planning, .observation, .preflight, .dispatch, .settling, .replayBlocked: return filter == .desktop
         default: return filter == .speech
         }
     }
@@ -293,6 +296,15 @@ private extension LatencyStage {
         case .forecastDeclined: "未采用提前规划"
         case .openingKept: "补充语音时保留首步"
         case .revisionViewChanged: "补充语音后画面变化，重新规划"
+        case .scopePrevented: "操作超出当前范围"
+        case .evidenceRead: "读取可见候选"
+        case .evidenceKept: "复用同帧候选"
+        case .targetRebound: "按对象重新定位"
+        case .methodExhausted: "相同证据下停止重复尝试"
+        case .inputVerified: "动作效果核对"
+        case .resultChecked: "任务交付核对"
+        case .scrollProgress: "列表位置核对"
+        case .annotationMounted: "标注已挂载"
         case .annotationPlaced: "图形已交给标注层"
         case .textToHandoff: "首段文字到交接"
         case .onsetToAction: "声音到首动作（估算）"

@@ -124,7 +124,7 @@ struct ServiceSettings: View {
                 if limits.acceptsSocket {
                     SwitchLine("复用规划连接", "同一次通话内并行请求，各任务沿用自己的上下文。", on:$limits.tuning.socket)
                     if limits.tuning.socket {
-                        SwitchLine("通话时预热", "接通后发一次空任务快问，不含语音和屏幕，计入用量。", on:Binding(
+                        SwitchLine("预先连接规划服务", "建立通话时提前连接，不发送空任务。关闭后在实际请求时连接。", on:Binding(
                             get:{ limits.tuning.warmQuick == true }, set:{ limits.tuning.warmQuick = $0 }))
                     }
                 }

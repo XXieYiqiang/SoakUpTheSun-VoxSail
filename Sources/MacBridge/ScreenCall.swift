@@ -767,6 +767,14 @@ public enum DuplexStatus: Sendable {
                     do { try await Task.sleep(until:start.advanced(by:valueInterval),clock:.continuous) }
                     catch { return }
                     guard let self, !Task.isCancelled, generation == run, speechTurn == turn, state == .sharing else { return }
+                    // The microphone can still be active when the spelling
+                    // settles. Catch its trailing edge before the general
+                    // recheck. New speech cancels this revision's quietJob.
+                    let limit = start.advanced(by:SpeechRechecks.first)
+                    while voiceContinues, stream?.argumentInterval != nil, ContinuousClock.now < limit {
+                        do { try await Task.sleep(for:.milliseconds(40)) } catch { return }
+                        guard !Task.isCancelled, generation == run, speechTurn == turn, state == .sharing else { return }
+                    }
                     if !voiceContinues, quietOperation?() == true, conversation?.acceptsUpdates == true {
                         syncSpeechContext()
                         if let action = stream?.closeArgument(for:turn) { handle(action,run:run) }

@@ -23,7 +23,7 @@
 
 ## 安装
 
-声帆 0.8.4 需要 macOS 14 或更高版本，以及带 Swift 6 的 Xcode 或 Command Line Tools。下面的构建方式使用系统 WebKit 通话，无需安装 Rust。
+声帆 0.8.6 需要 macOS 14 或更高版本，以及带 Swift 6 的 Xcode 或 Command Line Tools。下面的构建方式使用系统 WebKit 通话，无需安装 Rust。
 
 先运行 `swift --version` 查看版本。**使用 Swift 6.3.3 时，请按[兼容构建步骤](docs/BUILDING.md#兼容构建)安装**，以解决类型重名和编译超时问题。其他环境可在终端运行以下命令。
 

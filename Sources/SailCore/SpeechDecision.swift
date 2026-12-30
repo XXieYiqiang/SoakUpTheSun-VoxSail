@@ -49,6 +49,11 @@ struct SpeechDecision {
         var sentenceEnd = false
         var fragmentDirected = false
         var varyingObject = false
+        var detachedValue = false
+        // Only the verdict on this exact spelling may be delayed. Nil means
+        // there is no affirmative result to release at the next quiet gap.
+        var deferredPlan:Bool?
+        var awaitsGap:Bool { !sentenceEnd && (varyingObject || detachedValue) }
     }
 
     /// Inspected once for a scored spelling. In particular, the wait timer
@@ -86,7 +91,8 @@ struct SpeechDecision {
                 || SpokenContinuation.objectInProgress(request))
             continuation = SpeechLexicon.link.begins(key) || key.hasPrefix("继续") ||
                 key.hasPrefix("刚才") || meaning == .correction
-            needsObject = !answer && (meaning == .unfinished || SpokenContinuation.needsObject(request))
+            let selection = context.selecting && context.task != nil && RequestContinuity.selectionModifier(text)
+            needsObject = !answer && !selection && (meaning == .unfinished || SpokenContinuation.needsObject(request))
             preamble = !answer && SpokenContinuation.preamble(request)
             sensitive = Boundary.sensitive(text)
             // A named document or a location can be useful context for the
@@ -204,7 +210,7 @@ struct SpeechDecision {
     func corroboratedRequest(referencingTopic:Bool, liveHandoff:Bool) -> Bool {
         guard case .directed(let source,let signal,let reading) = state,
               context.stillOwns(source.context), source.context.step == context.step,
-              !source.extending, !source.varyingObject, !reading.sensitive, !reading.forbidden,
+              !source.extending, !source.awaitsGap, !reading.sensitive, !reading.forbidden,
               !reading.answer, reading.meaning == .request, !reading.refining,
               signal.vocabulary == .current, signal.stage == .ready || signal.stage == .needsPlan,
               Self.directed(signal), signal.scores.actionable > 0 else { return false }
@@ -260,6 +266,14 @@ struct SpeechDecision {
         guard reading.belongs(to: context, since: source.context), !reading.forbidden,
               !(signal.legacyWait && reading.sensitive) else { return .decline }
         if signal.stage == .unfinished || reading.preamble { return .collect }
+        if RequestContinuity.selectionModifier(text) &&
+            (reading.meaning == .correction || SpokenContinuation.scopeOnly(text) || source.context.selecting) {
+            guard context.selecting, source.context.selecting, context.task != nil,
+                  context.stillOwns(source.context), context.step == source.context.step,
+                  signal.vocabulary == .current, signal.stage == .ready || signal.stage == .needsPlan,
+                  signal.scores.actionable >= Self.audienceFloor else { return .collect }
+            return .admit(plan:true)
+        }
         if source.extending, let owner = source.context.task,
            context.task != owner || context.step < source.context.step { return .decline }
         if reading.needsObject || reading.preamble || (reading.refining && !source.sentenceEnd) { return .prepare }
@@ -354,7 +368,14 @@ struct SpeechDecision {
         item.varyingObject = true
         state = .pending(item)
     }
-    var holdingArgument: Bool { source?.varyingObject == true && source?.sentenceEnd != true }
+    mutating func trackSearchValue(_ text:String) {
+        guard case .pending(var item) = state, context.permitsEarlyWork, !item.extending,
+              !context.selecting, BrowserClause.possibleSearchValue(text) != nil else { return }
+        item.detachedValue = true
+        state = .pending(item)
+    }
+    var holdingArgument: Bool { source?.awaitsGap == true }
+    var delayedSearchValue:Bool { source?.deferredPlan != nil }
     var id: Key? { source?.id }
     var collectingID: Key? {
         guard case .collecting(let fragment) = state else { return nil }
@@ -424,7 +445,7 @@ struct SpeechDecision {
     }
 
     private func stable(_ source: Source, _ reading: Reading, paused: Bool) -> Bool {
-        if (reading.refining || source.varyingObject) && !paused && !source.sentenceEnd { return false }
+        if !paused && (source.awaitsGap || (reading.refining && !source.sentenceEnd)) { return false }
         return context.stillOwns(source.context) &&
             (!(reading.continuation || source.extending) || context.step == source.context.step) &&
             (paused || source.punctuated || !unstable || reading.scope == .reversible)
@@ -488,8 +509,26 @@ struct SpeechDecision {
             (context.phase != .paused || origin.context.phase == .paused)
     }
 
+    // A sequence marker closes a known, stand-alone launch even if the
+    // next clause is still missing its noun. Never truncate a complete
+    // second clause or treat an unfinished verdict as approval.
+    func independentLaunch(_ words:String, signal:LiveDecision.Speech) -> String? {
+        guard case .pending(let source) = state, !source.extending,
+              signal.vocabulary == .current, signal.stage == .ready || signal.stage == .needsPlan,
+              Self.directed(signal), signal.scores.actionable > 0,
+              context.stillOwns(source.context), context.step == source.context.step,
+              !context.applicationNames.isEmpty, !LiveRevision.literal(words),
+              let head = LiveRevision.firstBeforeFragment(words), SpeechAct(words) == .request,
+              let app = LiveOpening.match(head,names:context.applicationNames),
+              app.prefix == head.trimmed, source.context.applicationNames.contains(app.name.normalized),
+              let rest = LiveOpening.remainder(in:words,after:head),
+              !rest.hasAny(["或者","还是","如果","取消","不要","先别","例如","比如"]),
+              canClaimPrefix(head,signal:signal,reversibleOnly:true) else { return nil }
+        return head
+    }
+
     mutating func closeSpelling() {
-        if case .pending(let source) = state { state = .collecting(source) }
+        if let source { state = .collecting(source) }
     }
 
     func canClaimPrefix(_ text: String, signal: LiveDecision.Speech? = nil, reversibleOnly: Bool = false) -> Bool {
@@ -537,6 +576,13 @@ struct SpeechDecision {
             guard let signal, Self.directed(signal), !text.trimmed.isEmpty else { return .decline }
             let reading = Reading(text, context: context)
             let result = assessment(signal, reading, source: source, text:text)
+            if case .admit(let plan) = result, source.detachedValue, !source.sentenceEnd,
+               !reading.sensitive, !reading.answer {
+                var held = source
+                held.deferredPlan = plan
+                state = .directed(held,signal,reading)
+                return .prepare
+            }
             if case .collect = result {
                 var fragment = source
                 fragment.fragmentDirected = signal.vocabulary == .current
@@ -554,10 +600,15 @@ struct SpeechDecision {
             }
             let reading = Reading(text, context: context)
             guard reading.belongs(to:context,since:source.context),
-                  !(reading.refining || source.varyingObject) || source.sentenceEnd,
+                  !source.awaitsGap, !reading.refining || source.sentenceEnd,
                   !reading.forbidden, !reading.needsObject, !reading.preamble else { return .none }
             return .admit(plan: plan)
         case .look(let paused):
+            if case .directed(let held,_,let reading) = state, let plan = held.deferredPlan {
+                guard paused, context.stillOwns(held.context), context.step == held.context.step,
+                      reading.belongs(to:context,since:held.context) else { return .none }
+                return .admit(plan:plan)
+            }
             guard case .directed(let source, let signal, let reading) = state, reading.canRevisit,
                   stable(source, reading, paused: paused),
                   corroborated(signal,reading,source,paused:paused) else { return .none }

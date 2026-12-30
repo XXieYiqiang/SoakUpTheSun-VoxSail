@@ -9,7 +9,7 @@ struct PreviousResult: Sendable {
     let summary: String
 
     init?(_ trip: Trip) {
-        guard !trip.inspectionOnly, trip.searchFocus == nil,
+        guard !trip.forcedInspection, trip.searchFocus == nil,
               !trip.goal.isEmpty, !LiveRevision.literal(trip.goal),
               !ConversationHistory.privateContent(trip.goal), !Boundary.sensitive(trip.goal),
               !trip.steps.contains(where: { $0.delivery == .unverified || $0.delivery == .partialInput }),

@@ -118,7 +118,7 @@ struct TripView: View {
                         }.font(.system(size: 12)).foregroundStyle(Color.subtle)
                     }
                     Spacer()
-                    Flag(trip.phase.title, trip.phase.tint)
+                    Flag(trip.deliveryStatus, trip.phase.tint)
                     Image(systemName: "chevron.down").rotationEffect(.degrees(selected ? 180 : 0)).foregroundStyle(
                         Color.subtle)
                 }.padding(.horizontal, 18).padding(.vertical, 16).contentShape(Rectangle())

@@ -137,17 +137,25 @@ struct BrowserClause {
     /// A separate Live turn may contain only the object of a previously
     /// admitted search. Keep the actual spelling for the final admission check.
     static func completingSearch(_ raw:String, provider:BrowserSearch.Provider) -> String? {
+        guard let term = possibleSearchValue(raw),
+              let joined = SpokenContinuation.joined("搜索一下 ",term),
+              let clause = BrowserClause(joined), clause.query == term, clause.acceptsWebQuery(provider)
+        else { return nil }
+        return joined
+    }
+
+    // Lexical shape only. Scheduling a quiet check must not presume that
+    // the browser is still focused, or confer permission to submit.
+    static func possibleSearchValue(_ raw:String) -> String? {
         let term = raw.trimmed.trimmingCharacters(in:CharacterSet(charactersIn:"，,。！! "))
         guard (1...96).contains(term.count), SpeechAct(term) == .request,
               !LiveRevision.hasFollowup(term), !LiveRevision.isCorrection(term),
               !SpokenContinuation.preamble(term), !SpokenContinuation.needsObject(term),
               !PlanningFocus.urgency(term), !term.hasAny(SpeechLexicon.commands + SpeechLexicon.brakes),
               !term.hasAny(["为什么","为啥","怎么","干嘛","你在","不用","算了","不搜","等等","已经","改为","如果","比如","重新","还没","不要","能不能"]),
-              !["好","嗯","对","是的","没错","继续","一下","好的","okay","ok"].contains(term.normalized),
-              let joined = SpokenContinuation.joined("搜索一下 ",term),
-              let clause = BrowserClause(joined), clause.query == term, clause.acceptsWebQuery(provider)
+              !["好","嗯","对","是的","没错","继续","一下","好的","okay","ok"].contains(term.normalized)
         else { return nil }
-        return joined
+        return term
     }
 
     func echo(_ raw: String) -> Echo {

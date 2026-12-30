@@ -23,7 +23,13 @@ public struct LiveOperator {
     }
     static func trigger(planning: Bool) -> [String: Any] {
         let keys: [LiveDecision.Question] = planning ? [.userRequest, .firstStep, .stage] : [.userRequest, .firstStep]
-        return LiveDecision.trigger(keys.map(\.definition))
+        return LiveDecision.trigger(keys.map { key in
+            var item = key.definition
+            if key == .stage, let prompt = item["instructions"] as? String {
+                item["instructions"] = prompt + "判定范围是本轮截至当前转写的连续原话，保留跨片段的专名、数字、单位、比较条件及否定。中间仅听到半个词时选 unfinished。只有完整上下文确认属于同一对象时才按补全后的要求判断，不得拼接旁人讲话两侧的词。"
+            }
+            return item
+        })
     }
     private struct Event: Decodable {
         struct Session: Decodable {
@@ -68,6 +74,12 @@ public struct LiveOperator {
                                              automatic: Bool, reviewing: Bool, selecting: Bool = false,
                                              applicationNames:Set<String> = []) {
         let previous = speech.progress
+        if envelope.awaitingCoverage && (previous.task != task || step < previous.step || reviewing ||
+            !automatic || [.failed,.paused,.stopped,.approval,.guiding].contains(phase)) {
+            invalidate()
+            words = ""
+            quiet = true
+        }
         envelope.synchronize(task:task,phase:phase,enabled:automatic && !reviewing)
         speech.receive(.context(.init(task: task, step: step, phase: phase,
                                       automatic: automatic, reviewing: reviewing, selecting: selecting,
@@ -86,6 +98,7 @@ public struct LiveOperator {
                 topic = nil
             }
             topicEligible = false
+            followsSearchLead = false
             resumeSpelling?.repair = nil
             repairLink = nil
         }
@@ -189,7 +202,11 @@ public struct LiveOperator {
     private var previewed: SpeechKey?
     private var cadence = SpeechCadence()
     package var argumentInterval: Duration? {
-        speech.holdingArgument ? cadence.argumentInterval : nil
+        guard speech.holdingArgument else { return nil }
+        // With no leading verb there is no packet history for the new
+        // breath yet. Don't submit a lone initial syllable as a full term.
+        let gap = cadence.argumentInterval
+        return followsSearchLead && words.trimmed.count <= 2 ? max(.milliseconds(340),gap) : gap
     }
     package mutating func closeArgument(for number:Int) -> Effect {
         guard ready, !closed, turn == number, speech.holdingArgument,
@@ -247,7 +264,7 @@ public struct LiveOperator {
     public var scoredRevision: Int { prefixDecision?.revision ?? 0 }
     package var scoredAt: ContinuousClock.Instant? { prefixDecision?.heard }
     public var awaitingVerdict: Bool { speech.id != nil }
-    package var collectingFragment: Bool { speech.collecting }
+    package var collectingFragment: Bool { speech.collecting || envelope.awaitingCoverage }
     package var hasAssessment: Bool { speech.assessed || prefixDecision != nil || focusRevision != nil }
     public static let speechLimit = 8000
     public static let chatterLifetime = Duration.seconds(8)
@@ -420,6 +437,7 @@ public struct LiveOperator {
     // A declined tail must not be resurrected by the next positive delta.
     private var directed = ""
     private var committed = ""
+    private var followsSearchLead = false
     private var carry = ""
     private var burst = ""
     public private(set) var leadingContext = ""
@@ -484,7 +502,7 @@ public struct LiveOperator {
     }
     private var resumeSpelling: SpellingRemainder?
     private var unfinishedSpeech: String {
-        guard !directed.isEmpty, directed.hasPrefix(committed) else { return "" }
+        guard !envelope.awaitingCoverage, !directed.isEmpty, directed.hasPrefix(committed) else { return "" }
         return String(directed.dropFirst(committed.count)).trimmed
     }
     public init(id: String, decisions: Bool = true, afterTurn:Int = 0, currentProtocol: Bool = false) {
@@ -495,6 +513,7 @@ public struct LiveOperator {
     }
 
     private mutating func admitted(think: Bool, proactive: ContinuousClock.Instant? = nil) -> Effect {
+        guard !envelope.awaitingCoverage, vocabulary != .current || !envelope.missingSource else { return .none }
         let context = leadingContext
         let repair = repairLink
         let reference = referencedTopic
@@ -521,10 +540,11 @@ public struct LiveOperator {
         return .admit(turn, revision, words, think || subjectContext != nil)
     }
 
-    /// A quiet look can complete an already addressed phrase. It cannot
-    /// start another clause, override a refusal, or repeat a resolved turn.
+    /// The old two-score protocol inferred a continuation from a pause.
+    /// A staged session always needs the verdict for the new spelling.
     public mutating func lookAfterPause(for number: Int) -> Effect {
-        guard number == turn, ready, !closed, !speech.holdingArgument, latest != nil, let admittedPrefix,
+        guard vocabulary == .legacy, number == turn, ready, !closed, !speech.holdingArgument,
+              latest != nil, let admittedPrefix,
               LiveRevision.continues(words, after:admittedPrefix),
               LiveRevision.compare(words, after:admittedPrefix) == .replaced,
               speech.canFinishSpelling(words)
@@ -580,8 +600,12 @@ public struct LiveOperator {
     // An addressed request can get another look even below the immediate
     // threshold. Never turn an unscored change or an explicit wait into input.
     public mutating func reconsiderSpeech(for number:Int, paused:Bool) -> Effect {
-        guard ready, !closed, number == turn else { return .none }
+        guard ready, !closed, number == turn, !envelope.awaitingCoverage else { return .none }
         if paused, directed == words, addressedDraft {
+            if speech.delayedSearchValue,
+               case .admit(let plan) = speech.receive(.look(paused:true)) {
+                return admitted(think:plan)
+            }
             if speech.canUseSelection(words) { return admitted(think:true) }
             if referencedTopic != nil, speech.corroboratedRequest(referencingTopic:true,liveHandoff:false) {
                 return admitted(think:true)
@@ -626,7 +650,7 @@ public struct LiveOperator {
     }
 
     public func unseenClause(for number:Int) -> String? {
-        guard ready, !closed, number == turn, latest != nil, let admittedPrefix,
+        guard ready, !closed, number == turn, latest != nil, !envelope.awaitingCoverage, let admittedPrefix,
               LiveRevision.continues(words,after:admittedPrefix),
               case .added(let tail) = LiveRevision.compare(words,after:admittedPrefix),
               !LocalIntent.isAsideOrRefusal(tail), !LiveRevision.literal(tail),
@@ -718,6 +742,7 @@ public struct LiveOperator {
         topic = nil
         subjectContext = nil
         topicEligible = false
+        followsSearchLead = false
         envelope.retire()
         observedPause = nil
         previewed = nil
@@ -882,6 +907,11 @@ public struct LiveOperator {
     // This is a reason code for a single event, never another authorization.
     package private(set) var routingReason: String?
 
+    private static func hasInterruption(_ text:String) -> Bool {
+        let syntax = SpeechSyntax(SpeechLexicon.controlSpelling(text))
+        return syntax.negative || syntax.brake != nil || syntax.replacement
+    }
+
     private mutating func route(_ verdict: LiveDecision, now: ContinuousClock.Instant,
                                 automaticAfterPause: Bool) -> Effect {
         routingReason = "unbound"
@@ -889,8 +919,15 @@ public struct LiveOperator {
         // An unkeyed handoff, manual verdict or malformed frame must not
         // consume the only outstanding transcript. A keyed refusal still
         // closes its own spelling so a later reply cannot reverse it.
+        // Legacy two-score sessions can infer a single unambiguous source.
+        // The current protocol needs a microphone ID. Leave the actual
+        // token live for a keyed result or a separately anchored handoff.
+        if result?.vocabulary == .current, verdict.source_event_id == nil || envelope.missingSource {
+            return .none
+        }
         guard result != nil || verdict.source_event_id != nil,
               let source = source(for: verdict, now: now), latest != nil || speech.collecting else { return .none }
+        envelope.assessed(source,signal:result)
         if source != latest && !equivalentIDs.contains(source) {
             routingReason = "earlierSpelling"
             guard let prior = versions.removeValue(forKey:source),
@@ -902,7 +939,18 @@ public struct LiveOperator {
             // Even a refusal must retire a still-unspent proposal for it.
             if pending?.anchor?.revision == prior.revision { cancelHandoff() }
             if splitLink?.revision == prior.revision { splitLink = nil }
-            guard let result else { return .none }
+            guard let result, !envelope.awaitingCoverage else { return .none }
+            if result.stage == .background, result.vocabulary == .current,
+               prefix.count > committed.count, !SpeechEnvelope.linking(String(prefix.dropFirst(committed.count))),
+               !Self.hasInterruption(prefix) {
+                let head = directed.count > committed.count ? directed : committed
+                envelope.withhold(after:head,through:prior.revision,progress:speech.progress,signal:result,now:now)
+                cancelHandoff()
+                prefixDecision = nil
+                splitLink = nil
+                addressedDraft = false
+                return .none
+            }
             return preparePrefix(prefix, revision:prior.revision, decision:result, heard:prior.heard)
         }
         if let result { vocabulary = result.vocabulary }
@@ -913,6 +961,28 @@ public struct LiveOperator {
         for id in equivalentIDs { versions.removeValue(forKey:id) }
         equivalentIDs.removeAll()
         scores = result?.scores
+        let head = directed.count > committed.count ? directed : committed
+        let declinedObject = vocabulary == .current && !head.isEmpty && words.hasPrefix(head) && words != head &&
+            (result == nil || result?.stage == .background) &&
+            !SpeechEnvelope.linking(String(words.dropFirst(head.count))) &&
+            !Self.hasInterruption(words)
+        if declinedObject || envelope.awaitingCoverage {
+            // Hold the original spelling in place. A new final, keyed
+            // judgment must cover the whole object before normal scoring.
+            if declinedObject {
+                envelope.withhold(after:head,through:revision,progress:speech.progress,signal:result,now:now)
+            }
+            guard let result, envelope.confirm(words,source:source,signal:result,progress:speech.progress,now:now) else {
+                routingReason = "awaitingCoverage"
+                cancelHandoff()
+                splitLink = nil
+                addressedDraft = false
+                versions.removeAll()
+                speech.receive(.clear)
+                return .none
+            }
+        }
+        let opening = result.flatMap { speech.independentLaunch(words,signal:$0) }
         let outcome = speech.receive(.verdict(result, words))
         switch outcome {
         case .none: routingReason = "resolved"
@@ -929,6 +999,17 @@ public struct LiveOperator {
         if !speech.collecting {
             versions.removeAll()
             splitLink = nil
+        }
+        // A fully identified application is independent of a following
+        // incomplete site or search term. Only the prefix owns this score.
+        if let opening, admittedPrefix == nil, committed.isEmpty, leadingContext.isEmpty,
+           repairLink == nil, automaticAfterPause, let result {
+            directed = words
+            addressedDraft = true
+            prefixDecision = (opening, revision, result.planFirst, lastInput ?? now)
+            speech.closeSpelling()
+            cancelHandoff()
+            return .prepare(turn,opening)
         }
         switch outcome {
         case .none: return .none
@@ -1168,7 +1249,7 @@ public struct LiveOperator {
                 // fragment even when the audio is contiguous.
                 boundary = true
             } else if let mediaGap, !words.isEmpty, speech.id != nil || speech.canJoinAudio ||
-                      !committed.isEmpty || heldConnector || resumeSpelling?.isBrake == true {
+                      !committed.isEmpty || envelope.awaitingCoverage || heldConnector || resumeSpelling?.isBrake == true {
                 boundary = mediaGap > SpeechRechecks.quietMS
             } else {
                 boundary = quiet || (e.start_ms.flatMap { start in end.map { start - $0 > SpeechRechecks.quietMS } }
@@ -1210,10 +1291,12 @@ public struct LiveOperator {
                     && !LocalIntent.isAsideOrRefusal(previous) && !LiveRevision.literal(previous)
                     && !ConversationCue.hasReplacement(previous) && ConversationCue.recognize(previous) == nil
                 let adjacent = topic
+                let searchLead = !committed.isEmpty && SpokenContinuation.opensSearchField(committed)
                 invalidate()
                 if !restarting, scope == nil, !detachedFragment, !detachedRemainder,
-                   automaticAfterPause, age < SpeechCadence.associationLimit, adjacent?.turn == turn {
-                    topic = adjacent
+                   automaticAfterPause, age < SpeechCadence.associationLimit {
+                    if adjacent?.turn == turn { topic = adjacent }
+                    followsSearchLead = searchLead
                 }
                 topicEligible = scope == nil && automaticAfterPause
                 turn += 1
@@ -1241,7 +1324,8 @@ public struct LiveOperator {
                 self.resumeSpelling = nil
             }
             revision += 1
-            envelope.append(turn:turn,revision:revision,delta:delta,end:e.end_ms,at:now)
+            envelope.append(turn:turn,revision:revision,delta:delta,end:e.end_ms,at:now,
+                            source:e.event_id,start:e.start_ms)
             end = e.end_ms
             if let end { lastTimedEnd = end }
             let token = e.event_id ?? UUID().uuidString
@@ -1267,9 +1351,26 @@ public struct LiveOperator {
                 burst += delta
                 words = SpokenContinuation.joined(carry,burst) ?? burst
             } else { words += delta }
+            if followsSearchLead, !punctuation {
+                if automaticAfterPause, committed.isEmpty, carry.isEmpty,
+                   !speech.isAnswer(words), !ConversationCue.cutsLiveInput(words) {
+                    speech.trackSearchValue(words)
+                }
+                followsSearchLead = speech.holdingArgument
+            }
             if automaticAfterPause, !punctuation, !boundary, !previous.isEmpty,
-               !speech.isAnswer(words), !LiveRevision.hasFollowup(words) {
-                speech.trackArgument(words,after:previous)
+               !speech.isAnswer(words) {
+                if !LiveRevision.hasFollowup(words) {
+                    speech.trackArgument(words,after:previous)
+                } else if !committed.isEmpty, !LiveRevision.literal(words),
+                          let tail = LiveOpening.remainder(in:words,after:committed),
+                          let oldTail = LiveOpening.remainder(in:previous,after:committed),
+                          !oldTail.isEmpty, let term = SpokenSubject(tail), term.isLookup {
+                    // A committed first step is immutable. Inspect the following
+                    // clause for growth, but keep the original utterance and
+                    // its full revision key for both verdict and handoff.
+                    speech.trackArgument(tail,after:oldTail)
+                }
             }
             let rewritten = !previous.isEmpty && !words.hasPrefix(previous)
             if rewritten { speech.receive(.interruption) }
@@ -1317,7 +1418,8 @@ public struct LiveOperator {
             if verdict.delegation_id != nil { return resolve(verdict, now: now) }
             return route(verdict, now: now, automaticAfterPause: automaticAfterPause)
         case "session.delegation.created":
-            guard handback == nil, let d = e.delegation, d.target == (decisions ? "decisions" : "client"),
+            guard handback == nil, !envelope.awaitingCoverage, !envelope.missingSource || speech.id == nil,
+                  let d = e.delegation, d.target == (decisions ? "decisions" : "client"),
                 (1...300).contains(d.id.count),
                 seen.insert("delegation/" + d.id).inserted
             else { return .none }

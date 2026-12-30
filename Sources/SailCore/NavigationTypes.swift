@@ -113,7 +113,25 @@ public struct TravelStep: Hashable, Identifiable, Sendable {
 
 public struct Trip: Identifiable, Sendable {
     public let id: UUID
-    public var goal: String
+    public var goal: String {
+        didSet {
+            guard oldValue != goal else { return }
+            let updated = ViewRequirement(goal)
+            if updated != nil || !goal.hasPrefix(oldValue) { resumedComparison = nil }
+            if updated != requestedView {
+                selectedSort = false
+                markedTarget = nil
+            }
+            requestedView = updated
+            if RequestContinuity.latest(goal) != RequestContinuity.latest(oldValue) { rangeVerified = false }
+        }
+    }
+    private(set) var requestedView: ViewRequirement?
+    var selectedSort = false
+    var markedTarget: Patch?
+    var resumedComparison:ViewRequirement?
+    var rangeVerified = false
+    var attempts = AttemptMemory()
     public var title: String
     static func defaultTitle(for goal: String) -> String { String(goal.prefix(40)) }
 
@@ -158,6 +176,9 @@ public struct Trip: Identifiable, Sendable {
     mutating func retireRequest() {
         requestBoundary = steps.count
         revisedAfterStep = requestBoundary
+        attempts = AttemptMemory()
+        resumedComparison = nil
+        rangeVerified = false
         previousResult = nil
         preparedQuery = nil
         speechCoverage = SpeechCoverage()
@@ -175,6 +196,15 @@ public struct Trip: Identifiable, Sendable {
     }
     /// Keep step indices intact for plan receipts. A zoom, a wait or a
     /// reply is useful context but is not a dispatched desktop operation.
+    public var deliveryStatus: String {
+        guard mode == .automatic, !rehearsal, phase == .failed || phase == .finished else { return phase.title }
+        if steps.contains(where: { $0.delivery == .unverified }) { return "未能验证" }
+        if phase == .failed, steps.contains(where: {
+            $0.delivery == .partialInput || $0.delivery == .desktop || $0.delivery == .annotation
+        }) { return "已执行部分" }
+        return phase.title
+    }
+
     public var deliverySummary: String {
         let inputs = steps.filter { $0.delivery == .desktop }.count
         let marks = steps.filter { $0.delivery == .annotation }.count
@@ -237,10 +267,23 @@ public struct Trip: Identifiable, Sendable {
             (latest == earlier || LiveRevision.trailingOnly(latest,after:earlier) ||
              ScreenReference.repeatsDrawingVerb(latest,after:earlier))
     }
-    var missingGraphic: Bool { !deliveredGraphic && ScreenReference.requestsAnnotation(goal) }
+    var missingGraphic: Bool { !deliveredGraphic && (viewRule?.mark ?? ScreenReference.requestsAnnotation(goal)) }
     // A missing judgment can only request an observation after the
     // authorized prefix. It cannot enable input or a new task.
-    var inspectionOnly = false
+    var forcedInspection = false
+    var inspectionOnly: Bool {
+        get {
+            if forcedInspection { return true }
+            guard let viewRule else { return false }
+            switch viewRule.scope {
+            case .visible: return true
+            case .sort: return selectedSort
+            case .list: return false
+            case .openMarked: return markedTarget == nil
+            }
+        }
+        set { forcedInspection = newValue }
+    }
     // A revised, still unissued instruction can take the same language-only
     // path as a new request. Never erase the prior model accounting for it.
     var recheckIntent = false
@@ -267,6 +310,7 @@ public struct Trip: Identifiable, Sendable {
     public init(goal: String, mode: DriveMode, rehearsal: Bool) {
         self.id = UUID()
         self.goal = goal
+        self.requestedView = ViewRequirement(goal)
         self.title = Self.defaultTitle(for: goal)
         self.started = Date()
         self.mode = mode
@@ -359,6 +403,8 @@ public struct PlanningContext: Sendable {
     public var comparison: [RememberedPage] = []
     var historyFrames: [RememberedPage] = []
     var labelReading: Task<[WordBox], Error>?
+    var metricHint:String?
+    var metricRegions:[Patch] = []
     var returnView: Data?
     var markReview: MarkReview.Reason?
     var verifyReceiptOnly = false

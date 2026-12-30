@@ -47,6 +47,50 @@ import Foundation
     private var priorText = Set<String>()
     private var liveEntries = LiveEntryReceipts()
     private var automaticInputs = AutomaticInputReceipts()
+    private var viewCache: ComparisonFrame?
+    private var listEvidence = ListEvidence()
+    private var markOrigin: (task:UUID, frame:Snapshot, area:Patch)?
+    private var awaitingMount = [UUID:UInt32]()
+    package var checksOverlay = false
+
+    /// Only the live overlay host can acknowledge a visible screen.
+    package func overlayMounted(on display: UInt32) {
+        guard !awaitingMount.isEmpty else { return }
+        let ready = ink.visible.filter {
+            $0.monitor.id == display && !$0.hidden && awaitingMount[$0.revision] == display
+        }
+        for item in ready { awaitingMount[item.revision] = nil }
+        if !ready.isEmpty {
+            LatencyTrace.record(.annotationMounted,task:trip?.id,step:trip?.steps.count,kind:.annotation,count:ready.count)
+        }
+    }
+    private func confirmMarks(_ items:[OverlayItem], in frame:Snapshot, token:UUID) async throws {
+        let shapes = items.filter { !$0.hidden && $0.monitor == frame.monitor && $0.pin.style != .label }
+        guard !shapes.isEmpty, let task = trip?.id else { return }
+        if checksOverlay && !rehearsal {
+            for shape in shapes { awaitingMount[shape.revision] = frame.monitor.id }
+            defer { for shape in shapes { awaitingMount[shape.revision] = nil } }
+            onChange?()
+            let deadline = ContinuousClock.now.advanced(by:.milliseconds(350))
+            while shapes.contains(where:{ awaitingMount[$0.revision] != nil }), ContinuousClock.now < deadline {
+                try await Task.sleep(for:.milliseconds(12))
+                try check(token)
+            }
+            guard shapes.allSatisfy({ shape in
+                awaitingMount[shape.revision] == nil && ink.visible.contains { !$0.hidden && $0.revision == shape.revision }
+            }) else {
+                LatencyTrace.record(.annotationMounted,outcome:.unverified,task:task,kind:.annotation)
+                throw SailError("标注没有在目标显示器上显示，未确认完成。")
+            }
+        }
+        guard trip?.id == task, addition == nil else { return }
+        trip?.deliveredGraphic = true
+        if shapes.count == 1, trip?.viewRule?.scope == .openMarked {
+            let area = shapes[0].pin.area
+            markOrigin = (task,frame,area)
+            trip?.markedTarget = area
+        }
+    }
     private var inputRun = InputRun()
     private var selectionTrail = SelectionTrail()
     // Paused/uncertain operations keep their original hard replay fence.
@@ -358,6 +402,11 @@ import Foundation
     /// records this action before the next request can enter any text.
     public func focusLiveSearch(_ words: String, policy limits: NavigationPolicy, planner model: ModelPlanner,
                                 continuing id: UUID?, hasWindow: Bool = true, existingBrowserOnly:Bool = false) -> Bool {
+        // A bare verb can still grow a site qualifier. Prepare the view,
+        // but only place focus early in a freshly opened browser or under
+        // an explicit address-bar request.
+        guard (id != nil && id == openTurn && trip?.liveOpening != nil) ||
+              words.normalized.hasAny(["地址栏","网址栏","浏览器里搜","浏览器搜索","全网搜索"]) else { return false }
         guard limits.continuousLive, limits.runsDirectly, model.isPrivateSession,
               let desk = surface as? BrowserChecking, let chord = try? Chord("cmd+l"),
               (try? limits.boundary.validate(.key(chord))) != nil else { return false }
@@ -1304,7 +1353,6 @@ import Foundation
         if fromModel {
             let edits = placed.map(\.revision)
             if placed.contains(where: { !$0.hidden && $0.monitor == scene.monitor && $0.pin.style != .label }) {
-                trip?.deliveredGraphic = true
                 LatencyTrace.record(.annotationPlaced, outcome:.ok, task:trip?.id, step:trip?.steps.count, kind:.annotation)
             }
             shareableMarks.formUnion(edits)
@@ -1447,6 +1495,14 @@ import Foundation
             let elapsed = firstRunStarts.removeValue(forKey: trip.id).map { LatencyTrace.ms(since: $0) }
             let outcome: LatencyOutcome = phase == .finished ? .ok : (phase == .stopped ? .cancelled : .failed)
             LatencyTrace.record(.run, elapsed, outcome: outcome, task: trip.id, step: trip.steps.count)
+            if trip.viewRule != nil || trip.rangeVerified || SliderRangeRequest(trip.goal) != nil {
+                LatencyTrace.record(.resultChecked,elapsed,outcome:phase == .finished && trip.unmetDelivery == nil ? .ok :
+                    (phase == .stopped ? .cancelled : .unverified),task:trip.id,step:trip.steps.count)
+            }
+            viewCache = nil
+            listEvidence = ListEvidence()
+            markOrigin = nil
+            awaitingMount.removeAll()
         }
         recentCompletion = nil
         if phase == .finished, let trip, policy.continuousLive, policy.runsDirectly,
@@ -1866,7 +1922,7 @@ extension Navigator {
         transition(.reading, "查看当前屏幕")
         let reader = surface as? any ScreenTextReading
         let together =
-            policy.cadence.pipeline && planner.requestsImageFirst && reader != nil && returning == nil
+            trip.viewRule?.needsSortLabel != true && policy.cadence.pipeline && planner.requestsImageFirst && reader != nil && returning == nil
             && verifyAfterReturn == nil && crop == nil && !hintsOnly && policy.mode != .coach
         let planningRead = together && !retrying && !trip.inspectionOnly && !trip.checkingPosition &&
             !readOnlyReturn && typing == nil && draftCompletion == nil &&
@@ -1897,10 +1953,54 @@ extension Navigator {
             try check(token)
             scene = CaptionCheck.combining(additional, term: candidate, scene: scene)
         }
+        var metricFrame: ComparisonFrame?
+        let scope = trip.viewRule
+        let compare = ExecutionFeatures.compareLocally && scope.map { $0.comparison && MetricComparison.supports(goal:$0.words) } == true &&
+            !hintsOnly && !readOnlyReturn && verifyAfterReturn == nil && !trip.checkingPosition && !awaitingPartial
+        if compare, let scope {
+            let begin = ContinuousClock.now
+            transition(.reading,"正在比较可见结果")
+            if let cached = viewCache, await cached.unchanged(scene,task:trip.id) {
+                try check(token)
+                scene = scene.withLabels(cached.scene.words)
+                LatencyTrace.record(.evidenceKept,task:trip.id,kind:.observe)
+            } else if scene.words.isEmpty, let reader, scene.image != nil {
+                // Fail open to the ordinary *visual* reader, never to input.
+                if let labels = try? await reader.readLabels(in:scene) { scene = scene.withLabels(labels) }
+                try check(token)
+            }
+            try check(token)
+            guard addition == nil else { throw CancellationError() }
+            if let metric = MetricComparison.evaluate(goal:scope.words,words:scene.words) {
+                let frame = ComparisonFrame(task:trip.id,scene:scene,intent:scope,comparison:metric)
+                metricFrame = frame
+                viewCache = frame
+                LatencyTrace.record(.evidenceRead,LatencyTrace.ms(since:begin),
+                                    outcome:metric.winners.isEmpty ? .unverified : .ok,task:trip.id,
+                                    step:trip.steps.count+1,kind:.observe,count:metric.candidates.count)
+                if let answer = frame.localAnswer, policy.runsDirectly, !trip.forcedInspection,
+                   !trip.deliveredGraphic, !trip.exploredAlternative, held == nil, !surface.inputIsHeld,
+                   !awaitingSpeechRevision, unresolvedSpeech == nil, returning == nil, crop == nil {
+                    let action:SailAction = scope.mark
+                        ? .paint(metric.winners.map { Pin(area:$0.area) },replace:true,follow:true)
+                        : .answer(answer)
+                    try policy.boundary.validate(action)
+                    releaseStream()
+                    fromModel = true
+                    basis = scene
+                    pending = [.direct(PlanItem(action,reason:answer))]
+                    next = .complete
+                    sequence = nil
+                    offeredMarks = []
+                    self.trip?.notePlanning("本机已按同一画面中的指标比较")
+                    return
+                }
+            }
+        } else if scope == nil { viewCache = nil }
         let source = scene
         let reading: Task<[WordBox], Error>?
         var labelsReady = false
-        if together, let reader, source.image != nil {
+        if together, !compare, let reader, source.image != nil {
             reading = Task(priority: .userInitiated) {
                 defer { labelsReady = true }
                 return try await reader.readLabels(in: source)
@@ -1910,7 +2010,7 @@ extension Navigator {
             try await remember(scene, token)
         }
         defer { reading?.cancel() }
-        transition(.planning, "正在决定第 \(trip.steps.count+1) 步")
+        transition(.planning, compare ? "正在核对指标和位置" : "正在决定第 \(trip.steps.count+1) 步")
         let recent: [Trip] = history.filter {
             shareableTrips.contains($0.id) && $0.started.timeIntervalSinceNow > -3600
         }.prefix(4).map { $0 }
@@ -1929,6 +2029,12 @@ extension Navigator {
             markup: ink.visible.filter { shareableMarks.contains($0.revision) },
             pages: pages.filter(eligible),
             recalled: recalled, crop: crop, feedback: feedback)
+        if scope?.scope != .list { listEvidence = ListEvidence() }
+        context.metricHint = metricFrame?.comparison.hint
+        if let frame = metricFrame, let summary = listEvidence.observe(frame) {
+            context.metricHint = frame.comparison.hint + "\n" + summary
+        }
+        context.metricRegions = metricFrame?.regions ?? []
         if (planner as? ModelPlanner)?.isPrivateSession == true {
             context.labelReading = reading
             context.avoidMarks = textRegions[scene.monitor.id] ?? []
@@ -2327,11 +2433,14 @@ extension Navigator {
         if trip.inspectionOnly {
             guard !response.sequence, response.instructions.count == 1,
                   case .direct(let item) = response.instructions.first else {
-                throw ProposalError("补充内容只可查看画面。")
+                throw ProposalError("这一轮仅允许观察或标注。")
             }
             switch item.action {
             case .answer, .paint, .zoom, .awaitChange: break
-            default: throw ProposalError("补充内容尚未确认，未发送键鼠操作。")
+            default:
+                LatencyTrace.record(.scopePrevented,outcome:.blocked,task:trip.id,kind:item.action.latencyKind)
+                throw ProposalError(trip.viewRule == nil ? "补充内容尚未确认，未发送键鼠操作。" :
+                    "这次要求保留原结果。规划尝试改变页面，未执行该操作。")
             }
         }
         if trip.checkingPosition {
@@ -2769,10 +2878,13 @@ extension Navigator {
                         if pending.isEmpty && !woke { finishSpeaking() }
                         continue
                     }
-                    if fromModel, policy.continuousLive, policy.runsDirectly, current.missingGraphic {
+                    if fromModel, policy.runsDirectly, current.missingGraphic {
                         try retryMissingGraphic(current)
                         finalMessage = ""
                         continue
+                    }
+                    if policy.runsDirectly && !hintsOnly, let missing = current.unmetDelivery {
+                        throw SailError(missing)
                     }
                     if policy.continuousLive, policy.runsDirectly, !current.rehearsal,
                        current.steps.isEmpty || (fromModel && !hintsOnly && !current.inspectionOnly &&
@@ -3102,7 +3214,7 @@ extension Navigator {
                 // the query. A later visual plan may start directly with
                 // typing, omitting the address shortcut altogether.
                 if fromModel, case .text = item.action, lastInput == nil,
-                   let prior = inheritedBrowser, prior.task == current.id,
+                   SearchSurface(current.goal) == .web, let prior = inheritedBrowser, prior.task == current.id,
                    (1...2).contains(current.steps.count), browser.browserIsFrontmost(prior.app) {
                     var address = PlanItem(.key(try Chord(BrowserNavigation.address.shortcut)))
                     try address.routeBrowserInput(goal:current.goal, in:scene, on:browser, after:nil, preparing:false)
@@ -3111,11 +3223,25 @@ extension Navigator {
                         continue
                     }
                 }
+                if fromModel, SearchSurface(current.goal).excludes(item.action) {
+                    if trip?.attempts.tried("entry",around:.full,scene:scene) == true {
+                        throw SailError("没有找到符合要求的页面搜索入口，未覆盖当前网页。")
+                    }
+                    reconsiderView("请保留当前页面，按指定范围重新定位页面入口。不可用地址栏替代站内或页内搜索。")
+                    continue
+                }
                 try item.routeBrowserInput(goal:current.goal, in:scene, on:browser, after:lastInput,
                                            preparing:!fromModel && current.searchFocus != nil)
             }
             try policy.boundary.validate(item.action)
             let action = item.action
+            if action.changesDesktop {
+                try requireScope(item,in:scene)
+                if current.attempts.stalls(action,in:scene,goal:current.goal) {
+                    LatencyTrace.record(.methodExhausted,outcome:.unchanged,task:current.id,kind:.scroll)
+                    throw SailError("同一列表没有新内容或已回到先前位置，已停止重复滚动。")
+                }
+            }
             if action.changesDesktop {
                 if let row = incompleteRow, row.run == token, row.inputs.contains(action) {
                     stepTiming(token, kind: action.latencyKind)?.recordReplayBlock()
@@ -3154,7 +3280,7 @@ extension Navigator {
                     if pending.isEmpty { releaseStream() }
                     continue
                 }
-                finalMessage = action == .manageWorkspace ? feedback : ""
+                finalMessage = (action == .manageWorkspace || trip?.rangeVerified == true) ? feedback : ""
                 stalled = 0
             } else {
                 let detail = try await interpret(item, scene: scene, token: token)
@@ -3165,6 +3291,26 @@ extension Navigator {
             }
             guard pending.first == instruction else { throw SailError("步骤已经变更，已中止旧任务。") }
             if item.action.changesDesktop { trip?.screenWait = ScreenWait() }
+            if let view = current.viewRule, action.changesDesktop,
+               view.scope == .list || view.needsSortLabel {
+                // Even a permitted sort/scroll changes the comparison set.
+                // Ask for a new read, dropping streamed old-frame coordinates.
+                releaseStream()
+                pending = Array(pending.prefix(1))
+                sequence = nil
+                basis = nil
+                viewCache = nil
+                next = .observe
+                if view.needsSortLabel {
+                    feedback = "已发出一次排序操作，需用新画面确认选中状态及列表，无法核实时说明原因，不可重复点击。"
+                }
+            }
+            if current.viewRule?.scope == .openMarked && trip?.markedTarget != nil && !action.changesDesktop {
+                next = .observe
+                releaseStream()
+                pending = Array(pending.prefix(1))
+                sequence = nil
+            }
             pending.removeFirst()
             awaitingScreenAfterInput = false
             retries = 0
@@ -3328,6 +3474,24 @@ extension Navigator {
         return try await checked(fresh)
     }
 
+    private func requireScope(_ item:PlanItem,in frame:Snapshot) throws {
+        guard let active = trip, item.action.changesDesktop else { return }
+        let pendingRule = addition.flatMap { $0.task == active.id ? ViewRequirement($0.goal) : nil }
+        for rule in [active.viewRule,pendingRule].compactMap({ $0 }) {
+            var confirmed:Patch?
+            if let mark = markOrigin, mark.task == active.id, active.markedTarget == mark.area,
+               frame.canKeepCue(from:mark.frame), frame.browserTitleID == mark.frame.browserTitleID,
+               frame.localChange(near:mark.area.center,from:mark.frame) == false {
+                confirmed = mark.area
+            }
+            guard rule.allows(item,scene:frame,sorted:active.selectedSort,marked:confirmed) else {
+                LatencyTrace.record(.scopePrevented,outcome:.blocked,task:active.id,step:active.steps.count+1,
+                                    kind:item.action.latencyKind)
+                throw SailError("原操作会改变指定的比较范围或目标已变化，未发送输入。")
+            }
+        }
+    }
+
     private func doInput(_ item: PlanItem, scene: Snapshot, token: UUID, checkPrint: Bool, checkNewAddress: Bool) async throws -> Bool {
         let action = item.action
         let policy = self.policy
@@ -3423,6 +3587,11 @@ extension Navigator {
             visualDelay = max(visualDelay, 440)
         }
         try check(token)
+        let rangeRequest = policy.runsDirectly && !rehearsal &&
+            SliderRangeRequest.ready(goal,delivered:trip?.speechCoverage.acted ?? "") ? SliderRangeRequest(goal) : nil
+        if rangeRequest != nil && !ExecutionFeatures.driveRanges {
+            throw SailError("已停用滑杆控制，未发送输入。")
+        }
         let recheckForm = draftCompletion != nil || previousFields.beforeSubmission(item, in: scene, goal: goal)
         // Only a non-sensitive single field completely filled by this very
         // step can avoid a page-wide OCR pass. Recheck after every await.
@@ -3455,7 +3624,7 @@ extension Navigator {
                 try await waitForInput(token)
             }
             try check(token)
-            updated = try await observe(typing == nil && (!recheckForm || nativeCandidate != nil) && spokenForm == nil ? .image : .words, token)
+            updated = try await observe(trip?.viewRule?.needsSortLabel != true && rangeRequest == nil && typing == nil && (!recheckForm || nativeCandidate != nil) && spokenForm == nil ? .image : .words, token)
             if let value = nativeCandidate, let reader = surface as? any OwnEntryChecking {
                 var evidence:EntryEvidence = updated.sameEditor(as:scene) && canReviewEntry(updated)
                     ? reader.checkOwnEntry(value,in:updated.focus) : .changed
@@ -3561,6 +3730,18 @@ extension Navigator {
                 }
             }
         }
+        // A range locator can only reach the guarded value/knob driver.
+        // Its point must never fall through to a raw event or menu press.
+        let rangeRoute: (SliderRangeRequest, any SliderRangeSurface)?
+        if let rangeRequest {
+            guard directInput(), !recheckForm, !checkNewAddress, !hintsOnly,
+                  trip?.inspectionOnly == false, trip?.viewRule == nil, trip?.rangeVerified == false, !Boundary.sensitive(goal),
+                  let receiver = surface as? any SliderRangeSurface else {
+                throw SailError("未取得滑杆调节条件，已停止坐标输入。")
+            }
+            try rangeRequest.verify(item,proposed:scene,current:updated)
+            rangeRoute = (rangeRequest,receiver)
+        } else { rangeRoute = nil }
         var deliveryItem = item
         if directInput(), fromModel, !recheckForm, !rehearsal, surface is any WorkspaceManaging,
            case .click(let point,.single) = action, updated.changed(near:point,from:scene),
@@ -3577,11 +3758,31 @@ extension Navigator {
             // verifyAll has already checked every field on the new frame.
             // Let only a complete single editor, filled by the immediately
             // preceding input, speak for itself when the background moves.
-            try policy.boundary.verify(deliveryItem, proposed: scene, current: updated,
-                                       automaticEntry: directInput() && !recheckForm,
-                                       reviewedEntry: verifiedEntry, exactEntry:exactEntry,
-                                       rejected:{ rejection = $0 })
+            if rangeRoute == nil {
+                try policy.boundary.verify(deliveryItem, proposed: scene, current: updated,
+                                           automaticEntry: directInput() && !recheckForm,
+                                           reviewedEntry: verifiedEntry, exactEntry:exactEntry,
+                                           rejected:{ rejection = $0 })
+            }
         } catch let stale as SailError {
+            if fromModel && directInput() && rejection == "targetPixels", let point = action.point,
+               scene.monitor == updated.monitor, scene.focus.sameWindow(as:updated.focus),
+               !updated.focus.secure, !Boundary.restricted(updated.focus.bundle),
+               decision == .allow, held == nil, !surface.inputIsHeld, !awaitingPartial,
+               !item.closesBrowserTab(in:scene.focus.bundle), !recheckForm, !checkPrint,
+               !checkNewAddress, !localReturn, !readOnlyReturn, interruptedAction == nil {
+                let area = Patch(around:point,width:0.30,height:0.22)
+                let same = trip?.attempts.tried("pixels",around:area,scene:updated) == true
+                LatencyTrace.record(.methodExhausted,outcome:same ? .repeated : .unverified,
+                                    task:trip?.id,step:trip?.steps.count,kind:action.latencyKind)
+                if same { throw SailError("目标局部仍无法核实，未发出点击。已停止重复尝试相同位置。") }
+                if retries == 0 {
+                    timing?.end(.superseded)
+                    reconsiderView("未按下。请核对局部与控件身份，改用可核实的控件或重新定位，不能重复猜测坐标。")
+                    crop = area
+                    return false
+                }
+            }
             // A new plan on another tab cannot inherit permission to close this one.
             if item.closesBrowserTab(in:scene.focus.bundle) {
                 // A transient failure to identify a tab is not proof of a
@@ -3781,17 +3982,20 @@ extension Navigator {
         // Capture the ordering at dispatch. The final packet can arrive
         // while the driver is still typing. Only record successful sends.
         let activationStart = action.opensApplication ? ProcessInfo.processInfo.systemUptime : nil
+        try requireScope(deliveryItem,in:updated)
         stepStream?.beginDispatch()
         let streamed = action.changesDesktop && stepStream?.finished == false
         let beforeQuiet = action.changesDesktop && trip.map { speakingForTask?($0.id) == true } == true
         timing?.end()
         timing?.begin(.dispatch)
+        let rangeMoment = rangeRoute == nil ? nil : InputMoment()
+        var rangeResult: SliderRangeResult?
         var workspaceResult: WorkspaceResult?
         let previousDispatch = privateDispatch
         let previousFirst = firstDispatchAt
         let sending: SpeechDispatch?
         if policy.continuousLive, let trip, (planner as? ModelPlanner)?.isPrivateSession == true {
-            let moment = InputMoment.tracking(action)
+            let moment = rangeMoment ?? InputMoment.tracking(action)
             let sent = SpeechDispatch(task: trip.id, worker: token, turn: dispatchTurn(for: trip.id),
                                       step: trip.steps.count + 1, moment: moment)
             if previousDispatch?.task != sent.task || previousDispatch?.turn != sent.turn || previousDispatch?.worker != token {
@@ -3807,7 +4011,28 @@ extension Navigator {
             firstDispatchAt = previousFirst
         }
         do {
-            try await InputMoment.$current.withValue(sending?.moment) {
+            try await InputMoment.$current.withValue(rangeMoment ?? sending?.moment) {
+                if let (request,receiver) = rangeRoute {
+                    do {
+                        rangeResult = try await receiver.adjustRange(request,hint:action,in:updated) {
+                            self.run == token && self.trip?.goal == goal && self.trip?.rangeVerified == false && self.trip?.viewRule == nil &&
+                            self.addition == nil && self.unresolvedSpeech == nil && self.phase == .performing &&
+                            !self.stopAfterDispatch && self.stepStream?.hasIssue != true &&
+                            !self.awaitingSpeechRevision && !self.holdingForSpeech
+                        }
+                    } catch {
+                        if rangeMoment?.first != nil { rangeResult = .unknown }
+                        else {
+                            try check(token)
+                            withdrawDispatch()
+                            timing?.end(.unverified)
+                            awaitingPartial = false
+                            trip?.execution?.close()
+                            throw SailError(error.localizedDescription)
+                        }
+                    }
+                    return
+                }
                 if action == .manageWorkspace {
                     guard directInput(), !rehearsal, !hintsOnly, addition == nil, sequence == nil,
                           pending.count == 1, trip?.steps.isEmpty == true, trip?.inspectionOnly == false,
@@ -3901,6 +4126,35 @@ extension Navigator {
         try check(token)
         timing?.end()
         awaitingPartial = false
+        if let result = rangeResult {
+            let issued = rangeMoment?.first != nil
+            if !issued { withdrawDispatch() }
+            if issued {
+                if let receipt = trip?.execution?.record(.sent) {
+                    trip?.execution?.observed(receipt,changed:result.verified)
+                }
+                trip?.speechCoverage.delivered(goal,step:(trip?.steps.count ?? 0)+1,launching:nil)
+                automaticInputs.delivered(item,in:updated,proposed:scene)
+                inputRun.sent(item,in:updated,roster:nil)
+            }
+            LatencyTrace.record(.inputVerified,outcome:result.verified ? .ok : (result == .unchanged ? .unchanged : .unverified),
+                                task:trip?.id,step:(trip?.steps.count ?? 0)+1,
+                                kind:issued ? (rangeMoment?.first?.kind == .control ? .native : .drag) : .observe)
+            releaseStream()
+            sequence = nil
+            pointer = nil
+            pending = Array(pending.prefix(1))
+            basis = nil
+            trip?.execution?.close()
+            trip?.rangeVerified = result.verified
+            feedback = result.detail
+            record("核对滑杆",symbol:"slider.horizontal.3",detail:result.detail,streamed:issued && streamed,
+                   beforeQuiet:issued && beforeQuiet,delivery:issued ? (result.verified ? .desktop : .unverified) : .observation)
+            guard result.verified else { throw SailError(result.detail) }
+            next = .complete
+            fromModel = false
+            return true
+        }
         if let result = workspaceResult {
             let verified = result.count > 0 && result.completed == result.count
             if result.sent == 0 { withdrawDispatch() }
@@ -3929,7 +4183,11 @@ extension Navigator {
                 privateDispatch?.receipt = SpeechDispatch.NavigationReceipt(item, in: updated)
             }
         }
-        if case .click = action { trip?.blockedClick = nil }
+        if case .click = action {
+            trip?.blockedClick = nil
+            if case .sort = trip?.viewRule?.scope { trip?.selectedSort = true }
+            if trip?.viewRule?.scope == .openMarked { trip?.markedTarget = nil; markOrigin = nil }
+        }
         if case .webSearch(let search) = action, let planner {
             inheritedBrowser = nil
             launchedBrowser = nil
@@ -4128,6 +4386,16 @@ extension Navigator {
         }
         var clickEffect:SpeechDispatch.ClickEffect?
         let sceneChanged = after.significantlyDiffers(from:updated)
+        // A single spoken turn can contain both navigation and a read-only
+        // suffix. Arm its scope only after a submitted navigation has evidence.
+        if sceneChanged && trip?.viewRule == nil && policy.runsDirectly,
+           let tail = ViewRequirement.afterSubmission(goal,action:action) {
+            trip?.resumedComparison = tail
+            releaseStream()
+            pending = Array(pending.prefix(1))
+            sequence = nil
+            next = .observe
+        }
         if case .click(let point,.single) = action, let sending,
            privateDispatch?.id == sending.id, !resumingWindow, decision == .allow,
            !item.needsPermission, !checkPrint, !checkNewAddress, !after.focus.secure {
@@ -4197,8 +4465,23 @@ extension Navigator {
         }
         // A broad redraw still invalidates screen assumptions. Only
         // target-specific evidence can consume a later spoken reminder.
-        let changed = changedTab || sceneChanged || clickEffect?.observed == true ||
+        var changed = changedTab || sceneChanged || clickEffect?.observed == true ||
             (effect != .unchanged && effect != .unknown)
+        if case .scroll(let lines,let point) = action, policy.runsDirectly {
+            changed = trip?.attempts.scroll(lines,at:point,from:updated,to:after) == true
+            LatencyTrace.record(.scrollProgress,outcome:changed ? .ok : .unchanged,
+                                task:trip?.id,step:trip?.steps.count,kind:.scroll)
+            if !changed && !AttemptMemory.explicitScroll(goal) {
+                releaseStream()
+                pending = Array(pending.prefix(1))
+                sequence = nil
+                next = .observe
+            }
+        }
+        if let clickEffect {
+            LatencyTrace.record(.inputVerified,outcome:clickEffect.observed ? .ok : .unverified,
+                                task:trip?.id,step:trip?.steps.count,kind:.click)
+        }
         timing?.end(changed ? .ok : .unchanged)
         if policy.runsDirectly { automaticInputs.observed(action, changed: changed, after: after) }
         if let delivered { trip?.execution?.observed(delivered, changed:changed) }
@@ -4385,7 +4668,7 @@ extension Navigator {
     }
 
     private func retryMissingGraphic(_ current: Trip) throws {
-        guard !current.exploredAlternative, !current.inspectionOnly, !current.checkingPosition,
+        guard !current.exploredAlternative, !current.forcedInspection, !current.checkingPosition,
               current.requests < policy.requests, current.steps.count < policy.steps,
               !hintsOnly, !localReturn, !readOnlyReturn, held == nil, !surface.inputIsHeld,
               interruptedAction == nil, !awaitingPartial, policy.visualOpening == nil else {
@@ -4403,7 +4686,7 @@ extension Navigator {
         releaseStream()
         trip?.execution?.record(.skipped)
         guard !current.exploredAlternative, current.requests < policy.requests,
-              current.steps.count < policy.steps, !current.inspectionOnly,
+              current.steps.count < policy.steps, (!current.inspectionOnly || current.missingGraphic && !current.forcedInspection),
               !hintsOnly, !readOnlyReturn, !localReturn, held == nil, !surface.inputIsHeld,
               typing == nil, spokenForm == nil, draftCompletion == nil, policy.visualOpening == nil,
               interruptedAction == nil, !awaitingPartial, !LocalIntent.isAsideOrRefusal(current.goal) else {
@@ -4423,7 +4706,64 @@ extension Navigator {
         LatencyTrace.record(.retry, outcome: .started, task: current.id, step: current.steps.count, kind: .clarification)
     }
 
-    private func interpret(_ item: PlanItem, scene: Snapshot, token: UUID) async throws -> String? {
+    /// Verify the planned object before handing it to the overlay. Fresh
+    /// screen pixels may invalidate a target, never authorize another one.
+    private func checkedMark(_ proposed:PlanItem, scene original:Snapshot, token:UUID) async throws -> (PlanItem,Snapshot) {
+        guard fromModel, let task = trip, task.viewRule != nil, !rehearsal else { return (proposed,original) }
+        var item = proposed
+        let areas:[Patch]
+        if case .paint(let pins,_,_) = item.action { areas = pins.map(\.area) }
+        else if let pin = item.replyPin { areas = [pin.area] }
+        else { return (item,original) }
+        guard !areas.isEmpty else { return (item,original) }
+        let now = try await observe(.image,token)
+        guard now.canKeepCue(from:original), now.browserTitleID == original.browserTitleID,
+              addition == nil, task.id == trip?.id else { throw SailError("目标窗口已切换，没有在新页面沿用标注。") }
+        if let a = now.sample, let b = original.sample, a.width == b.width, a.height == b.height,
+           areas.allSatisfy({ $0.valid && now.localChange(near:$0.center,from:original) == false &&
+               a.difference(from:b,area:$0) < 0.025 }) {
+            return (item,original)
+        }
+        if let cached = viewCache, cached.matches(now,task:task.id), cached.intent == task.viewRule,
+           cached.localAnswer != nil, cached.scene.taken == original.taken, let reader = surface as? any ScreenTextReading,
+           case .paint(let pins,let replace,let follow) = item.action,
+           pins.map(\.area) == cached.comparison.winners.map(\.area) {
+            let words = try await reader.readLabels(in:now)
+            try check(token)
+            guard addition == nil, let targets = cached.comparison.relocated(in:words) else {
+                throw SailError("原结果已重排，无法唯一确认同一对象，没有在旧位置画圈。")
+            }
+            item.action = .paint(zip(pins,targets).map { pin,target in var p = pin; p.area = target.area; return p },
+                                 replace:replace,follow:follow)
+            LatencyTrace.record(.targetRebound,task:task.id,kind:.annotation,count:targets.count)
+            return (item,now.withLabels(words))
+        }
+        // A model-identified card can move as lazy content loads. Require
+        // a unique visual patch in both frames, never just its old coordinate.
+        if areas.count == 1, let old = areas.first, old.w >= 0.025, old.h >= 0.02,
+           original.sample != nil, now.sample != nil {
+            let pair = await Task.detached(priority:.userInitiated) {
+                Landmark(old,in:original.withLabels([])).locate(in:now.withLabels([]))
+            }.value
+            try check(token)
+            if case .shifted(let center) = pair, addition == nil, center.valid {
+                let area = Patch(center.x-old.w/2,center.y-old.h/2,old.w,old.h)
+                guard area.valid else { throw SailError("原目标已离开可见范围。") }
+                if case .paint(var pins,let replace,let follow) = item.action,
+                   pins.count == 1 && pins[0].style == .ring {
+                    pins[0].area = area
+                    item.action = .paint(pins,replace:replace,follow:follow)
+                } else if item.replyPin?.style == .ring { item.replyPin?.area = area }
+                else { throw SailError("原图形的锚点已移动，未绘制旧标注。") }
+                LatencyTrace.record(.targetRebound,task:task.id,kind:.annotation,count:1)
+                return (item,now)
+            }
+        }
+        throw SailError("候选区域已变化，无法确认仍是原结果，没有在旧位置标注。")
+    }
+
+    private func interpret(_ sourceItem: PlanItem, scene sourceScene: Snapshot, token: UUID) async throws -> String? {
+        let (item,scene) = try await checkedMark(sourceItem,scene:sourceScene,token:token)
         var detail = item.reason
         var output: String?
         let action = item.action
@@ -4558,6 +4898,7 @@ extension Navigator {
             }
             let trackingEnabled = follow && policy.followMarks
             let placed = placeMarks(pins, using:rendering, in:scene, replace:replace, follow:trackingEnabled)
+            try await confirmMarks(placed,in:scene,token:token)
             if trackingEnabled {
                 let added = placed.filter(\.follows)
                 let batch = UUID()
@@ -4635,7 +4976,12 @@ extension Navigator {
             try await remember(new, token)
             detail = new.monitor.label
             if !fromModel { page = pages.last }
-        case .zoom(let area): crop = area
+        case .zoom(let area):
+            if trip?.attempts.tried("detail",around:area,scene:scene) == true {
+                LatencyTrace.record(.methodExhausted,outcome:.repeated,task:trip?.id,kind:.observe)
+                throw SailError("已核对同一局部，仍没有足够信息确认目标。")
+            }
+            crop = area
         case .compareHistory(let indexes):
             let group = try indexes.map { number in
                 guard let match = pages.first(where: { $0.id == number && $0.availableLocally }),
@@ -4702,7 +5048,8 @@ extension Navigator {
                 finding = String(text.prefix(140))
             } else { finding = nil }
             if let pin = displayed {
-                placeMarks([pin], using:rendering, in:scene)
+                let posted = placeMarks([pin], using:rendering, in:scene)
+                try await confirmMarks(posted,in:scene,token:token)
                 scheduleFade()
             }
             if let id = trip?.id { (planner as? ModelPlanner)?.presented(text,for:id,question:false) }
@@ -5619,7 +5966,7 @@ extension Navigator {
               current.id == task, phase == .planning || phase == .reading,
               checkpoint == nil, pending.isEmpty, !awaitingPartial, !surface.inputIsHeld,
               liveOperation == nil, held == nil, interruptedAction == nil,
-              !current.inspectionOnly, !awaitingScreenAfterInput, !awaitingSpeechRevision,
+              !current.forcedInspection, !awaitingScreenAfterInput, !awaitingSpeechRevision,
               !staleSpeech(turn,for:task), !LiveRevision.literal(words),
               !Boundary.sensitive(words), !ConversationCue.hasReplacement(words),
               !LocalIntent.isAsideOrRefusal(words) else { return .separate }
@@ -5706,7 +6053,7 @@ extension Navigator {
             // An inspection observed the newer words, but issued no input
             // for them. Only a new admission of that exact revision may
             // reopen it. A different turn cannot promote an unjudged tail.
-            let observed = previous.inspectionOnly ? words : revision.spoken
+            let observed = previous.forcedInspection ? words : revision.spoken
             guard revision.trip == id, previous.goal == revision.goal(for:observed) else { return nil }
             switch revision.compare(words) {
             case .added:
@@ -5714,24 +6061,26 @@ extension Navigator {
             case .replaced:
                 // A growing noun or query can finish *after* the first
                 // action. Preserve its receipts just as for an added clause.
-                guard !previous.inspectionOnly, !previous.steps.isEmpty,
+                guard !previous.forcedInspection, !previous.steps.isEmpty,
                       LiveRevision.continues(words, after: revision.spoken) else { return nil }
             case .unchanged:
                 return nil
             }
             updated = revision.revised(words)
         } else {
-            guard !previous.inspectionOnly,
+            guard !previous.forcedInspection,
                   !RequestContinuity(previous:previous.goal,request:words).independent else { return nil }
             let chained = LiveRevision.linkedClause(words) != nil
+            let refinesView = previous.viewRule != nil && RequestContinuity.comparisonFollowUp(words,after:previous.goal)
             if now <= recent.resultUntil, let turn, let prior = speechAdmission, prior.task == id,
                turn == prior.turn + 1, !surface.inputIsHeld, held == nil, !awaitingPartial,
                !LiveRevision.literal(words), !ConversationHistory.privateContent(words),
-               previous.dependsOnResult(words) || (chained && now <= recent.until) {
+               refinesView || previous.dependsOnResult(words) || (chained && now <= recent.until) {
                 priorResult = PreviousResult(previous)
             }
             guard priorResult != nil || (now <= recent.until && chained) else { return nil }
-            if priorResult != nil, model.hasVisualDraft(words,policy:limits) { return nil }
+            if !refinesView, priorResult != nil, model.hasVisualDraft(words,policy:limits) { return nil }
+            if refinesView { priorResult = nil }
             updated = LiveRevision(trip:id,spoken:words,extending:previous.goal)
         }
         let goal = updated.goal(for:words)
@@ -5773,7 +6122,7 @@ extension Navigator {
         retries = 0
         repeats = 0
         lastInput = nil
-        feedback = previous.inspectionOnly
+        feedback = previous.forcedInspection
             ? "刚才只查看了补充要求，未替它发出操作。现在已收到该要求，请根据当前画面和已有回执完成余下部分。已经做过的标注和操作不要重复。"
             : "前面已完成。只处理新补充的部分，根据当前画面继续，已执行的操作不要重做。"
         fromModel = true

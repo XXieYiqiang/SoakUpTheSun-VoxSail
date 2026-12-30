@@ -17,6 +17,8 @@ public enum SpeechPreparation: Sendable {
         var completed: Proposal?
         var visualStarted: ContinuousClock.Instant?
         var feedback = ""
+        var view:ViewRequirement?
+        var plannedInspection = false
     }
     struct Candidate {
         let generation = Generation()
@@ -137,9 +139,15 @@ public enum SpeechPreparation: Sendable {
 
     func prepare(_ words: String, planner: ModelPlanner, scene: Snapshot?, policy: NavigationPolicy,
                  route: SpeechPreparation, onFirst: (@MainActor (VisualOpening) -> Void)? = nil) {
+        guard ExecutionFeatures.preparePlans else { return }
         if let turn = policy.speechTurn, let prior = previewTurn, turn != prior {
             guard turn > prior else { return }
             clearPreviews()
+        }
+        // A reminder or a reference has no self-contained visual task.
+        // Leave the owner's in-flight request and preview untouched.
+        if policy.continuousLive, PlanningFocus.urgency(words) || RequestContinuity.selectionModifier(words) {
+            return
         }
         guard planner.isPrivateSession, (2...360).contains(words.count),
               !ScreenReference.isIncomplete(words), !LocalIntent.isAsideOrRefusal(words),
@@ -159,7 +167,7 @@ public enum SpeechPreparation: Sendable {
                 return
             }
         }
-        let canLaunch = !policy.continuousLive || destination != nil
+        let canLaunch = !policy.continuousLive || (destination != nil && ViewRequirement(words) == nil)
         let revision = planner.memory.revision
         let key = ForecastGoal.key(words)
         let now = ContinuousClock.now
@@ -320,12 +328,14 @@ public enum SpeechPreparation: Sendable {
         }
         if let screen, startVisual {
             var draft = Trip(goal:words, mode:policy.mode, rehearsal:false)
-            draft.planFirst = route != .screen && policy.visualIntent
+            row.generation.view = draft.viewRule
+            row.generation.plannedInspection = draft.inspectionOnly && (policy.visualIntent || draft.viewRule?.comparison == true)
+            draft.planFirst = (route != .screen && policy.visualIntent) || row.generation.plannedInspection
             let hint = relative ? (policy.previewPositionHint ?? ForecastGoal.positionHint) : ""
             row.generation.feedback = hint
             var context = PlanningContext(trip:draft, scene:screen, feedback:hint)
             context.automaticOperation = policy.runsDirectly
-            if policy.runsDirectly, policy.cadence.pipeline, planner.supportsStepStream, !relative,
+            if !draft.inspectionOnly, policy.runsDirectly, policy.cadence.pipeline, planner.supportsStepStream, !relative,
                DeviceDialogue().interpret(words) != .look, GeneralEntry(context) == nil {
                 row.progress = PreparedSteps(words)
                 context.preparedSteps = row.progress
@@ -482,7 +492,9 @@ public enum SpeechPreparation: Sendable {
               openingID == current.visualOpening?.request, current.stepStream?.superseded != true,
               candidate.current(for:ForecastGoal.key(trip.goal)), candidate.policy.mode == trip.mode,
               candidate.route == .screen || candidate.planning == trip.planFirst,
-              !trip.rehearsal, !trip.inspectionOnly, !trip.checkingPosition, !trip.recheckIntent,
+              !trip.rehearsal, !trip.forcedInspection, !trip.checkingPosition, !trip.recheckIntent,
+              candidate.generation.view == trip.viewRule, !trip.selectedSort, trip.markedTarget == nil,
+              !trip.inspectionOnly || trip.viewRule?.singleScreen == true,
               trip.steps.isEmpty, trip.notes.isEmpty, trip.execution == nil, trip.missingApplication == nil,
               trip.speechCoverage.change(for:trip.goal) == nil, !current.retryingPlan,
               !current.duringSpeech, !current.resumingElsewhere, !current.verifyReceiptOnly,
@@ -512,7 +524,7 @@ public enum SpeechPreparation: Sendable {
     /// win ordinary admission, stream validation, and execution review.
     func hasOpening(_ context: PlanningContext, planner: ModelPlanner) -> Bool {
         guard let candidate = selected, let job = candidate.visual, !job.isCancelled,
-              ownerTask == context.trip.id, !context.trip.planFirst, let scene = candidate.scene,
+              ownerTask == context.trip.id, !context.trip.planFirst, !context.trip.inspectionOnly, let scene = candidate.scene,
               eligible(candidate,for:context,planner:planner) else { return false }
         let first: Instruction
         if let reply = candidate.generation.completed {
@@ -568,7 +580,8 @@ public enum SpeechPreparation: Sendable {
                                     outcome:.skipped, task:current.trip.id, kind:.visual)
             }
         }
-        let needsFullPlan = candidate.route == .screen && current.trip.planFirst && PositionRequest(current) == nil
+        let needsFullPlan = candidate.route == .screen && current.trip.planFirst &&
+            !candidate.generation.plannedInspection && PositionRequest(current) == nil
         // A finished quick look can be reused, but the real request must
         // never queue behind an unfinished draft with a different contract.
         if needsFullPlan && candidate.generation.state == .running {
@@ -604,6 +617,14 @@ public enum SpeechPreparation: Sendable {
                }
                return false
            }) { return nil }
+        if current.trip.inspectionOnly {
+            guard !result.sequence, result.instructions.count == 1,
+                  case .direct(let item) = result.instructions.first else { return nil }
+            switch item.action {
+            case .answer, .paint, .zoom, .awaitChange: break
+            default: return nil
+            }
+        }
         if needsFullPlan {
             // A first look can shorten an unambiguous start. Elaborate
             // edits, an early "done" and long batches still need planning.

@@ -290,6 +290,15 @@ struct SpeechSyntax {
                     replacement = true
                 }
             }
+            // Preserve the correction and the scope together. A range by
+            // itself is not a replacement task. Its owner must be checked
+            // by the decision layer against a live selection.
+            if !replacement, !negative, !literal, !reported,
+               let brake, brake.lowerBound == raw.startIndex,
+               SpeechLexicon.revisions.contains(String(raw[brake])),
+               RequestContinuity.selectionModifier(raw) {
+                replacement = true
+            }
             // A correction may replace only a query argument. Keep the
             // ordered prefix and the next clause, but never turn a negation,
             // quoted command, or a dictation into a new desktop instruction.

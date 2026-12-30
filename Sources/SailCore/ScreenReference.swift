@@ -41,7 +41,9 @@ public enum ScreenReference {
         guard !rest.hasAny(["圈出的", "标出的", "画圈的", "圈起来的", "框出的", "怎么画"]),
               !head.hasAny(["不要", "不用", "别再", "不需要", "取消", "清除", "去掉", "擦掉", "如何", "怎么"]),
               !head.hasSuffix("别"), !head.hasSuffix("不") else { return false }
-        if head.hasAny(["搜索","搜一下","输入","写入","查找","查一下","播放"]),
+        let actionHead = head.replacingOccurrences(of:"播放量",with:"").replacingOccurrences(of:"播放次数",with:"")
+            .replacingOccurrences(of:"搜索结果",with:"")
+        if actionHead.hasAny(["搜索","搜一下","输入","写入","查找","查一下","播放"]),
            !head.hasAny(["然后","之后","并且","再把","接着","帮我把","并将","并把","，",","]),
            !head.hasSuffix("并") && !head.hasSuffix("再") { return false }
         return true
@@ -130,7 +132,7 @@ public struct SpokenContinuation: Sendable {
     /// searches require the visual planner to select their actual field.
     public static func opensSearchField(_ input: String) -> Bool {
         let s = input.normalized.trimmingCharacters(in:.punctuationCharacters)
-        return afterLead(s).captures(#"(?:搜索|搜一搜|搜一下)(?:一|一下)?"#) != nil
+        return afterLead(s).captures(#"(?:(?:在)?(?:浏览器|地址栏|网址栏|全网)(?:里|里面|中)?)?(?:搜索|搜一搜|搜一下)(?:一|一下)?"#) != nil
     }
 
     // Strip conversational lead-ins once, only for classification. Neither
@@ -221,6 +223,10 @@ public struct SpokenContinuation: Sendable {
               !head.hasAny(["，",",","。","；",";","？","?","「","“"]),
               objectPredicate(phrase) == nil else { return false }
         let rest = String(head.dropFirst())
+        if rest.hasAny(["进度条","音量","亮度","播放进度","播放位置","时间轴","滑杆","滑块"]),
+           rest.captures(#".*(?:拉|拖|调整|调节|调|滑|移|设|设置)(?:到|成|为|至)(?:中间|一半|正中间|[0-9]{1,3}(?:[.][0-9]+)?%|[0-9]{1,5}(?:分钟|秒)|百分之[零一二三四五六七八九十百两0-9]{1,3})"#) != nil {
+            return false
+        }
         // Do not treat a single character inside a noun as the verb.
         if rest.hasAny(actions) || rest.hasAny(SpeechLexicon.commands) { return false }
         if rest.hasAny(["都","一起","全部","放大","缩小","全屏","最小化","最大化","置顶","合并","取消","隐藏","显示","整理"]) { return false }
@@ -332,6 +338,7 @@ public struct SpokenContinuation: Sendable {
     // Resolving an omitted object requires a current selection task and a
     // separate positive verdict. This never applies to a standalone "打开".
     package static func usesSelection(_ phrase:String) -> Bool {
+        if RequestContinuity.selectionModifier(phrase) { return true }
         guard !phrase.hasAny(["?","？","如果","比如","不要","不想","能不能","别","刚才","还是"]) else { return false }
         return afterLead(phrase).captures(#"(?:打开|点开|查看|选中|选它)(?:一下)?(?:吧|呀|啊|嘛)?"#) != nil
     }
@@ -339,6 +346,7 @@ public struct SpokenContinuation: Sendable {
         let text = RequestContinuity.latest(goal)
         guard !text.isEmpty, !Boundary.sensitive(text), !LiveRevision.literal(text),
               !LocalIntent.isAsideOrRefusal(text) else { return false }
+        if RequestContinuity.comparisonFollowUp(text,after:goal) { return true }
         // A qualification ("the least expensive one") refines a selection;
         // a different action in the latest clause ends that association.
         if qualifiesSelection(text) {
@@ -400,6 +408,16 @@ public struct SpokenContinuation: Sendable {
               !LiveRevision.literal(words), !LocalIntent.isAsideOrRefusal(words),
               ConversationCue.recognize(words) == nil else { return false }
         if ScreenReference.isIncomplete(words) || waitingForSearch(words) || incompleteHead(words) || scopeOnly(words) { return true }
+        // A classifier or a numeric prefix cannot close a comparison or
+        // an adjustment. Only its own complete spelling may be admitted.
+        if !key.hasAny(["搜索","查询","输入","填写","写入","发送"]),
+           key.hasAny(["认为","觉得","这一页","圈出","选出","比较","对比","告诉我","结果里"]),
+           ["哪","哪一","哪个的","哪一个的","哪个播放","哪一个播放","的播放","量是最"].contains(where:key.hasSuffix) {
+            return true
+        }
+        if key.hasAny(["进度条","音量","亮度","播放进度","播放位置","时间轴","滑杆","滑块"]),
+           !key.hasAny(["搜索","输入","查找","查看"]),
+           words.normalized.trimmingCharacters(in:SpeechLexicon.edge).captures(#".*(?:拉|拖|调整|调节|调|滑|移|设|设置)(?:到|成|为|至)(?:百分之?|[零一二三四五六七八九十百两0-9.:]{0,12})"#) != nil { return true }
         if key.captures(#"(?:然后|请|再|帮我|你|给我|接着|[,，]){0,8}(?:看|看看|看一下|查一下|确认一下|检查一下|帮我找|找|帮我把|把|帮我在|帮我)"#) != nil { return true }
         if ["会不会","是否","有没有","能否","是不是","能不能","可不可以"].contains(where:key.hasSuffix) { return true }
         // A complete first step followed by an unfinished second one

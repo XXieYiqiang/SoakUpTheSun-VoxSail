@@ -61,6 +61,9 @@ struct SpokenSubject {
            old.value != query.value { return true }
         // Match the original verb on both sides. A complete local alias
         // is independent evidence that the name need not wait for a gap.
+        if let app = LiveOpening.match(text,names:names), app.prefix == text.trimmed {
+            return false
+        }
         let launch = #"(打开|启动|切换到|切到)(?:一下|一个)?([\p{Han}a-zA-Z0-9 ]{0,40})"#
         guard let prior = SpokenContinuation.afterLead(head).captures(launch),
               let next = SpokenContinuation.afterLead(text).captures(launch),

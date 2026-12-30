@@ -232,6 +232,7 @@ import SailCore
                   linkedTask == id, liveRevision?.trip == id, linkedSpeech?.turn == call.speechTurn else { return false }
             return nav.ownsSpeakingTurn(call.speechTurn,task:id)
         }
+        nav.checksOverlay = true
         nav.onChange = { [weak self] in
             self?.feedbackForConversation()
             self?.refresh()

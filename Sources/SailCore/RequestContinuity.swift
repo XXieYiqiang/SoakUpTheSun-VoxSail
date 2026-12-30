@@ -13,6 +13,37 @@ struct RequestContinuity {
         return (last.components(separatedBy: "\n补充意见 ").last ?? last).trimmed
     }
 
+    // Whole clauses only. This matcher is also called while scanning a
+    // correction, so it must not call the speech parser recursively.
+    static func selectionModifier(_ words:String) -> Bool {
+        guard (2...64).contains(words.count), !words.contains(where:\.isNewline) else { return false }
+        let key = words.normalized.trimmingCharacters(in:SpeechLexicon.edge.union(CharacterSet(charactersIn:"？?")))
+        let lead = #"(?:不对|不是这个|我说的是|我是说|说错了)?[,，]?(?:那|就|只|还是|请|你|再|帮我){0,3}"#
+        let scope = #"(?:在|从|仅限|只看)?(?:当前的?|原来的?|刚才的?|这个|这|这一|本)?(?:综合排序|默认排序|原排序|排序|这一页|页面|网页|页|屏幕|屏|可见范围|可见结果|列表|搜索结果)(?:里面|里边|当中|里|上|中|内)?(?:找|看|比较|对比)?"#
+        let query = #"(?:到底|究竟|具体|刚才)?(?:是|指的是)?哪一?[个项条张部行款家种](?:视频|结果|商品|产品|卡片|选项)?"#
+        let rank = #"(?:改成|改为|换成|换为|要|找|选)?(?:最高|最低|最多|最少|最贵|最便宜|最早|最晚|最长|最短)的?(?:那一?[个项条])?"#
+        return key.captures(lead + "(?:" + scope + "(?:[,，]?" + query + ")?|" + query + "|" + rank + ")(?:呢|吧|啊|呀)?") != nil
+    }
+
+    static func comparisonFollowUp(_ words:String, after previous:String) -> Bool {
+        guard !previous.isEmpty, !Boundary.sensitive(previous), !LiveRevision.literal(words),
+              selectionModifier(words) || PlanningFocus.urgency(words) else { return false }
+        let clauses = previous.replacingOccurrences(of:"\n补充意见 ",with:LiveRevision.additionSeparator)
+            .components(separatedBy:LiveRevision.additionSeparator)
+        // Walk through refinements only. The first unrelated request ends
+        // the association even if its words happen to repeat an old metric.
+        for clause in clauses.reversed() {
+            if selectionModifier(clause) || PlanningFocus.urgency(clause) { continue }
+            guard !LiveRevision.literal(clause), !LocalIntent.isAsideOrRefusal(clause),
+                  !clause.hasAny(["换个话题","换一个话题","另一个任务","另外一件事"]) else { return false }
+            if ScreenReference.requestsAnnotation(clause) { return true }
+            guard !clause.hasAny(["搜索一下","帮我搜","输入","发送","写入","下载","删除","关闭"]) else { return false }
+            return clause.hasAny(["比较","对比","选出","找出","推荐","哪","排名","挑选"]) &&
+                clause.hasAny(["最","更","排名","比较","对比","选出","挑选"])
+        }
+        return false
+    }
+
     init(previous: String?, request: String) {
         let words = Self.latest(request)
         let key = words.normalized.trimmingCharacters(in: .punctuationCharacters)
@@ -44,7 +75,7 @@ struct RequestContinuity {
             independent = true
             return
         }
-        if edit || (relative && !changeSearch) {
+        if edit || (relative && !changeSearch) || Self.comparisonFollowUp(words,after:previous ?? "") {
             link = .usesResult
             independent = false
             return

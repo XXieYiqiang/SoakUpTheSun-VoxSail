@@ -400,7 +400,7 @@ extension VoiceLog {
         if row.decisionCount != (prior?.decisionCount ?? 0), let decision = row.latestDecision ?? row.decision {
             let kind: LatencyKind = decision.viaTranscript ? .assisted : .native
             if let ms = decision.queueMilliseconds { emit(.decisionQueue, ms, kind: kind) }
-            emit(.decision, decision.milliseconds, kind: kind)
+            LatencyTrace.record(.decision,decision.milliseconds,task:row.task,turn:row.id,kind:kind,revision:decision.revision)
         }
         if prior?.handoffMS == nil, let ms = row.handoffMS { emit(.handoff, ms) }
         if prior?.firstTextGap == nil, let ms = row.firstTextGap { emit(.textToHandoff, ms) }
