@@ -1967,7 +1967,7 @@ extension Navigator {
         if compare, let scope {
             let begin = ContinuousClock.now
             transition(.reading,"正在比较可见结果")
-            if let cached = viewCache, await cached.unchanged(scene,task:trip.id) {
+            if let cached = viewCache, cached.intent == scope, await cached.unchanged(scene,task:trip.id) {
                 try check(token)
                 scene = scene.withLabels(cached.scene.words)
                 LatencyTrace.record(.evidenceKept,task:trip.id,kind:.observe)
@@ -1980,19 +1980,38 @@ extension Navigator {
                     let result = await read.within(.milliseconds(comparisonLeadMS))
                     try check(token)
                     guard addition == nil else { throw CancellationError() }
-                    // A dense page can finish layout after the first paint
-                    // even without placeholders. Sample once during OCR,
-                    // before committing the frame to a remote request.
-                    if result == nil || scene.sample?.hasPlaceholders == true {
+                    // On first paint neighbouring captures can show exactly
+                    // the same unfinished artwork. Spend a bounded portion
+                    // of the ongoing OCR job checking an image-rich list.
+                    // Never repeat this lead on a recovery request.
+                    let loading = scene.sample?.hasPlaceholders == true
+                    let recovering = viewRecovery.attempts > 0 && viewRecovery.step == trip.steps.count
+                    let dense = !recovering && scene.sample?.hasDenseImageRows == true
+                    let checks = dense ? 2 : (result == nil || loading ? 1 : 0)
+                    for pass in 0..<checks {
+                        if pass > 0 {
+                            let remaining = 320 - LatencyTrace.ms(since:begin)
+                            if remaining > 0, read.result == nil {
+                                _ = await read.within(.milliseconds(remaining))
+                                try check(token)
+                                guard addition == nil else { throw CancellationError() }
+                            }
+                            if let labels = read.result,
+                               let metric = MetricComparison.evaluate(goal:scope.words,words:labels),
+                               metric.unresolved == nil, !metric.winners.isEmpty { break }
+                        }
                         let latest = try await observe(.image,token,confirmingWith:surface as? any SettlingSurface)
                         guard addition == nil else { throw CancellationError() }
                         guard latest.canKeepCue(from:scene), latest.browserTitleID == scene.browserTitleID,
                               latest.image != nil else { throw UpdatedWindow(change:.content) }
-                        if latest.sample != scene.sample || latest.sample == nil {
+                        if await ComparisonFrame.changedBand(latest,scene) != nil {
+                            try check(token)
+                            guard addition == nil else { throw CancellationError() }
                             read.job.cancel()
                             scene = latest
                             parallelRead = ComparisonRead(reader:reader,scene:latest)
                             LatencyTrace.record(.metricRefresh,task:trip.id,kind:.observe)
+                            break
                         }
                     }
                     if let result = read.result, parallelRead === read {
@@ -2450,7 +2469,16 @@ extension Navigator {
         }
         if let reading {
             let words: [WordBox]
-            if let parallelRead {
+            if let parallelRead, parallelRead.result == nil, scope?.singleScreen == true,
+               scope?.mark == true, policy.runsDirectly, response.onlyMarks {
+                // Never make a finished visual decision wait on a stalled
+                // recognizer. Without proof, verifyRank requires an exact
+                // fresh frame or discards the result before mounting it.
+                parallelRead.job.cancel()
+                viewCache = nil
+                words = source.words
+                LatencyTrace.record(.metricVisualReady,task:trip.id,kind:.annotation)
+            } else if let parallelRead {
                 words = try await parallelRead.job.value
                 try check(token)
                 guard addition == nil else { throw CancellationError() }
@@ -4773,6 +4801,105 @@ extension Navigator {
         LatencyTrace.record(.retry, outcome: .started, task: current.id, step: current.steps.count, kind: .clarification)
     }
 
+    /// A result is published only once. OCR may finish long after the
+    /// model's frame, and another update can arrive during the re-read.
+    private func verifyRank(_ item:PlanItem, areas:[Patch], original:Snapshot,
+                            now:Snapshot, task:Trip, token:UUID) async throws -> (PlanItem,Snapshot) {
+        let proof = viewCache.flatMap { frame -> ComparisonFrame? in
+            guard frame.matches(now,task:task.id), frame.intent == task.viewRule,
+                  frame.scene.taken == original.taken else { return nil }
+            return frame
+        }
+        func stillOwned() throws {
+            try check(token)
+            guard addition == nil, trip?.id == task.id, trip?.viewRule == task.viewRule else {
+                throw UpdatedWindow(change:.content)
+            }
+        }
+        func stale(keeping fresh:ComparisonFrame? = nil) -> UpdatedWindow {
+            // Reuse measurements only, never the failed proposal. The next
+            // capture must still match task, intent, window and exact pixels.
+            viewCache = fresh
+            LatencyTrace.record(.metricStale,outcome:.superseded,task:task.id,kind:.annotation)
+            return UpdatedWindow(change:.content)
+        }
+        // Protect every numeric cell, including competitors. An identical
+        // OCR string is not proof that a tiny digit edit did not occur.
+        let guardedAreas = areas + (proof?.comparison.reviewAreas ?? [])
+            + (proof?.comparison.candidates.map(\.valueArea) ?? [])
+        let delta = await ComparisonFrame.change(now,original,watching:guardedAreas)
+        try stillOwned()
+        guard let delta else { return (item,now.withLabels(original.words)) }
+        guard let proof, let reader = surface as? any ScreenTextReading else { throw stale() }
+
+        let begin = ContinuousClock.now
+        let words = try await proof.refreshed(now,band:delta.band,using:reader)
+        try stillOwned()
+        LatencyTrace.record(.metricRecheck,LatencyTrace.ms(since:begin),task:task.id,kind:.annotation)
+        guard let updated = MetricComparison.evaluate(goal:proof.intent.words,words:words) else { throw stale() }
+        let population = proof.comparison.population(comparedTo:updated)
+        if population == .replaced {
+            viewCache = nil
+            LatencyTrace.record(.metricReplaced,outcome:.superseded,task:task.id,kind:.annotation)
+            throw SailError("当前列表的比较对象已全部更换，未将原标注移到新列表。")
+        }
+
+        let current = ComparisonFrame(task:task.id,scene:now.withLabels(words),intent:proof.intent,comparison:updated)
+        var verified = item
+        let stage: LatencyStage
+        if !delta.evidenceChanged, !updated.candidates.isEmpty,
+           (updated.unresolved == nil || !delta.motion.isEmpty),
+           proof.comparison.sameReadings(as:updated) {
+            stage = .metricRetained
+        } else if case .paint(let pins,let replace,let follow) = item.action,
+                  proof.localAnswer != nil, proof.comparison.winners.map(\.area) == areas,
+                  let targets = proof.comparison.relocated(in:updated) {
+            verified.action = .paint(zip(pins,targets).map { pin,target in
+                var p = pin
+                p.area = target.area
+                return p
+            },replace:replace,follow:follow)
+            stage = .targetRebound
+        } else if population == .retained, let answer = current.localAnswer, proof.intent.mark,
+                  policy.runsDirectly, !task.forcedInspection, !task.deliveredGraphic,
+                  !task.exploredAlternative, returning == nil, crop == nil,
+                  !awaitingSpeechRevision, unresolvedSpeech == nil, held == nil, !surface.inputIsHeld,
+                  pending.count == 1, case .paint(let pins,let replace,let follow) = item.action,
+                  pins.count == 1, let template = pins.first, template.style == .ring,
+                  template.caption.isEmpty, template.attachedTo == nil, template.path.isEmpty,
+                  template.origin == nil, updated.winners.count == 1, let winner = updated.winners.first {
+            // Only a standalone, plain ring may change its subject. Never
+            // retarget clicks or carry a model caption across a rank change.
+            var pin = template
+            pin.area = winner.area
+            verified.action = .paint([pin],replace:replace,follow:follow)
+            verified.reason = answer
+            verified.target = nil
+            try policy.boundary.validate(verified.action)
+            stage = .metricReranked
+        } else {
+            throw stale(keeping:current)
+        }
+
+        let final = try await observe(.image,token,confirmingWith:surface as? any SettlingSurface)
+        try stillOwned()
+        guard current.matches(final,task:task.id) else {
+            throw SailError("复核期间目标窗口或页面已切换，未发出旧标注。")
+        }
+        // A blinking clock outside the evidence must not keep a task
+        // alive. Allow only the same small moving cells, never a new
+        // change, a text box, the proposed position or an unread area.
+        var protected = current.comparison.reviewAreas + guardedAreas
+        protected.append(contentsOf:words.map(\.area))
+        if case .paint(let pins,_,_) = verified.action { protected += pins.map(\.area) }
+        let last = await ComparisonFrame.change(final,now,watching:protected)
+        try stillOwned()
+        if let last, !last.repeatsMotion(of:delta) { throw stale() }
+        LatencyTrace.record(stage,task:task.id,kind:.annotation,count:areas.count)
+        viewCache = current
+        return (verified,current.scene)
+    }
+
     /// Verify the planned object before handing it to the overlay. Fresh
     /// screen pixels may invalidate a target, never authorize another one.
     private func checkedMark(_ proposed:PlanItem, scene original:Snapshot, token:UUID) async throws -> (PlanItem,Snapshot) {
@@ -4783,65 +4910,18 @@ extension Navigator {
         else if let pin = item.replyPin { areas = [pin.area] }
         else { return (item,original) }
         guard !areas.isEmpty else { return (item,original) }
-        let now = try await observe(.image,token)
+        let now = try await observe(.image,token,confirmingWith:surface as? any SettlingSurface)
         guard now.canKeepCue(from:original), now.browserTitleID == original.browserTitleID,
               addition == nil, task.id == trip?.id else { throw SailError("目标窗口已切换，没有在新页面沿用标注。") }
         // A stable bounding box proves position, not rank. Recheck the
         // complete source set if the rest of the ranking may have changed.
-        let ranked = task.viewRule?.comparison == true
-        let proof = viewCache.flatMap { frame -> ComparisonFrame? in
-            guard ranked, frame.matches(now,task:task.id), frame.intent == task.viewRule,
-                  frame.scene.taken == original.taken else { return nil }
-            return frame
+        if task.viewRule?.comparison == true {
+            return try await verifyRank(item,areas:areas,original:original,now:now,task:task,token:token)
         }
-        let localRank = proof?.localAnswer != nil && proof?.comparison.winners.map(\.area) == areas
-        var band:Patch = .full
-        if ranked {
-            let changed = await ComparisonFrame.changedBand(now,original)
-            try check(token)
-            guard addition == nil else { throw CancellationError() }
-            guard let changed else { return (item,original) }
-            band = changed
-        }
-        if !ranked, let a = now.sample, let b = original.sample, a.width == b.width, a.height == b.height,
+        if let a = now.sample, let b = original.sample, a.width == b.width, a.height == b.height,
            areas.allSatisfy({ $0.valid && now.localChange(near:$0.center,from:original) == false &&
                a.difference(from:b,area:$0) < 0.025 }) {
             return (item,original)
-        }
-        if localRank, let cached = proof, let reader = surface as? any ScreenTextReading,
-           case .paint(let pins,let replace,let follow) = item.action {
-            LatencyTrace.record(.metricRecheck,task:task.id,kind:.annotation)
-            let words = try await cached.refreshed(now,band:band,using:reader)
-            try check(token)
-            guard addition == nil else { throw CancellationError() }
-            guard let targets = cached.comparison.relocated(in:words) else {
-                viewCache = nil
-                throw UpdatedWindow(change:.content)
-            }
-            item.action = .paint(zip(pins,targets).map { pin,target in var p = pin; p.area = target.area; return p },
-                                 replace:replace,follow:follow)
-            LatencyTrace.record(.targetRebound,task:task.id,kind:.annotation,count:targets.count)
-            return (item,now.withLabels(words))
-        }
-        if ranked {
-            // For a visual result, compare all visible measurements. A
-            // moving thumbnail alone is not a reason to resend the request.
-            if let proof, let reader = surface as? any ScreenTextReading, let rule = task.viewRule {
-                let words = try await proof.refreshed(now,band:band,using:reader)
-                try check(token)
-                guard addition == nil else { throw CancellationError() }
-                LatencyTrace.record(.metricRecheck,task:task.id,kind:.annotation)
-                if let fresh = MetricComparison.evaluate(goal:rule.words,words:words),
-                   proof.comparison.sameReadings(as:fresh), !fresh.candidates.isEmpty,
-                   // Matching boxes alone say nothing about an unreadable
-                   // digit. A change through that row needs new evidence.
-                   fresh.reviewAreas.allSatisfy({ $0.y + $0.h <= band.y || $0.y >= band.y + band.h }),
-                   areas.allSatisfy({ now.localChange(near:$0.center,from:original) == false }) {
-                    return (item,now.withLabels(words))
-                }
-            }
-            viewCache = nil
-            throw UpdatedWindow(change:.content)
         }
         // A model-identified card can move as lazy content loads. Require
         // a unique visual patch in both frames, never just its old coordinate.

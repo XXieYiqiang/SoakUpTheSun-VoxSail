@@ -8,6 +8,7 @@ public enum LatencyStage: String, Codable, Sendable, CaseIterable {
     case liveOffer, liveAnswer, mediaPath, rtcRoute, rtcHandshake, rtcEvents, rtcSession
     case speechSpan, speechRollback, speechGap, speechRecovered, speechVerdictIgnored
     case socketCreated, socketJoined, socketReused, handshakeWait, writeToEvent
+    case metricVisualReady, metricReranked, metricRetained, metricStale, metricReplaced
     case metricIncomplete, metricAmbiguous, metricPrecision, metricParallel, metricRefresh, metricRecheck, metricRegion, metricUnit, metricClipped
     case turnStart, onsetToText, captureQueue, mediaQueue, audioBridge
     case decision, decisionQueue, handoff, earlyHandoff, routing, turnLinked

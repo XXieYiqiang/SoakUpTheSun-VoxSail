@@ -17,9 +17,21 @@ struct ComparisonFrame: Sendable {
         return await Self.changedBand(current,scene) == nil
     }
 
-    // Compare full-resolution scan lines. A thumbnail can miss the decimal
-    // point of a counter. Nil means unchanged, full means no safe crop.
-    static func changedBand(_ current:Snapshot, _ scene:Snapshot) async -> Patch? {
+    struct Change: Sendable {
+        let band: Patch
+        let evidenceChanged: Bool
+        // Only a sparse motion footprint is useful. A page-wide update
+        // must never qualify as incidental animation.
+        let motion: Set<Int>
+        func repeatsMotion(of prior:Change) -> Bool {
+            !evidenceChanged && !motion.isEmpty && motion.isSubset(of:prior.motion)
+        }
+    }
+
+    // The enclosing band is for OCR only. Test the actual two-dimensional
+    // footprint of each uncertain cell and pin against full-resolution
+    // bytes, including a single changed decimal point.
+    static func change(_ current:Snapshot, _ scene:Snapshot, watching:[Patch] = []) async -> Change? {
         if current.taken == scene.taken, let image = current.image, image === scene.image { return nil }
         guard let image = current.image, let old = scene.image,
               image.width == old.width, image.height == old.height,
@@ -29,7 +41,9 @@ struct ComparisonFrame: Sendable {
               let x=CFDataGetBytePtr(a), let y=CFDataGetBytePtr(b),
               image.bytesPerRow >= image.width*4, old.bytesPerRow >= old.width*4,
               CFDataGetLength(a)/image.bytesPerRow >= image.height,
-              CFDataGetLength(b)/old.bytesPerRow >= old.height else { return .full }
+              CFDataGetLength(b)/old.bytesPerRow >= old.height else {
+            return Change(band:.full,evidenceChanged:true,motion:[])
+        }
         defer { withExtendedLifetime((a,b)) {} }
         func differs(_ row:Int) -> Bool {
             memcmp(x + row*image.bytesPerRow,y + row*old.bytesPerRow,image.width*4) != 0
@@ -37,7 +51,44 @@ struct ComparisonFrame: Sendable {
         let rows = 0..<image.height
         guard let first = rows.first(where:differs), let last = rows.last(where:differs) else { return nil }
         let h = Double(image.height)
-        return Patch(0,Double(first)/h,1,Double(last-first+1)/h)
+        let band = Patch(0,Double(first)/h,1,Double(last-first+1)/h)
+        let bounds = CGRect(x:0,y:0,width:image.width,height:image.height)
+        let touched = watching.contains { area in
+            guard area.valid else { return true }
+            let rect = area.rect(in:bounds).integral.intersection(bounds)
+            guard !rect.isEmpty else { return true }
+            let top = max(first,Int(rect.minY)), end = min(last+1,Int(rect.maxY))
+            guard top < end else { return false }
+            let offset = Int(rect.minX)*4, bytes = Int(rect.width)*4
+            return (top..<end).contains { row in
+                memcmp(x + (row*image.bytesPerRow + offset), y + (row*old.bytesPerRow + offset), bytes) != 0
+            }
+        }
+        func sparseMotion() -> Set<Int> {
+            guard !watching.isEmpty else { return [] }
+            let side = 16
+            let columns = (image.width + side - 1) / side
+            let limit = image.width * image.height / (side * side * 50)
+            var tiles = Set<Int>()
+            for row in first...last where differs(row) {
+                let left = x + row*image.bytesPerRow, right = y + row*old.bytesPerRow
+                let base = (row/side)*columns
+                for column in 0..<columns {
+                    let start = column * side
+                    let length = min(side,image.width-start)*4
+                    if memcmp(left + start*4,right + start*4,length) != 0 {
+                        tiles.insert(base + column)
+                        if tiles.count > limit { return [] }
+                    }
+                }
+            }
+            return tiles
+        }
+        return Change(band:band,evidenceChanged:touched,motion:sparseMotion())
+    }
+
+    static func changedBand(_ current:Snapshot, _ scene:Snapshot) async -> Patch? {
+        await change(current,scene)?.band
     }
 
     @MainActor func refreshed(_ current:Snapshot, band:Patch, using reader:any ScreenTextReading) async throws -> [WordBox] {
@@ -96,6 +147,32 @@ struct ComparisonFrame: Sendable {
 }
 
 extension Luma {
+    // Texture spread over several rows distinguishes image collections
+    // from a single hero image or a mostly blank table. This is only a
+    // scheduling hint. It cannot establish that two frames are identical.
+    var hasDenseImageRows: Bool {
+        guard width >= 96, height >= 72 else { return false }
+        let w = width / 8, h = height / 6
+        var rows = 0
+        for row in 0..<6 {
+            var busy = 0
+            for col in 0..<8 {
+                var detail = 0
+                for y in row*h+1..<(row+1)*h {
+                    for x in col*w+1..<(col+1)*w {
+                        let i = y*width+x
+                        let p = Int(pixels[i])
+                        if abs(p-Int(pixels[i-1])) + abs(p-Int(pixels[i-width])) > 36 { detail += 1 }
+                    }
+                }
+                if detail * 5 > (h-1)*(w-1) { busy += 1 }
+            }
+            if busy >= 4 { rows += 1 }
+            if rows >= 2 { return true }
+        }
+        return false
+    }
+
     // Repeated, empty panels are a reason to sample once more, never
     // evidence for ranking or a reason to delay a static document.
     var hasPlaceholders:Bool {
@@ -132,6 +209,19 @@ extension ModelPlanner: PixelComparisonPlanner {
     var canDeferComparisonLabels: Bool { isPrivateSession }
 }
 
+extension Proposal {
+    /// An already-decoded, standalone annotation does not consume a
+    /// label. Every other proposal still follows its normal OCR checks.
+    var onlyMarks: Bool {
+        guard !sequence, instructions.count == 1, case .direct(let step) = instructions.first else { return false }
+        switch step.action {
+        case .paint(let pins,_,_): return !pins.isEmpty && pins.allSatisfy { $0.style == .ring }
+        case .answer: return step.replyPin?.style == .ring
+        default: return false
+        }
+    }
+}
+
 /// The OCR job has a single owner. Its completion races only a local timer.
 /// Once the planner starts, the job provides evidence and cannot issue a mark.
 @MainActor final class ComparisonRead {
@@ -156,10 +246,13 @@ extension ModelPlanner: PixelComparisonPlanner {
         if let result { return result }
         let timer = Task { [wake] in
             do { try await Task.sleep(for:limit) } catch { return }
-            wake.continuation.finish()
+            // Expire only this observation. The OCR job owns completion
+            // so a later layout check may still await the same result.
+            wake.continuation.yield(())
         }
         defer { timer.cancel() }
-        for await _ in wake.stream { break }
+        var iterator = wake.stream.makeAsyncIterator()
+        _ = await iterator.next()
         return result
     }
 }

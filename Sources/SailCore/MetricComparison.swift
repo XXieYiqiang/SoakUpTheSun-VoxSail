@@ -97,8 +97,11 @@ public struct MetricComparison: Sendable {
         guard !winners.isEmpty else { return nil }
         // Finding yesterday's winner in the new layout is not sufficient:
         // another card may now outrank it or share its rank.
-        let fresh = Self(order:order,words:words)
-        guard fresh.winners.count == winners.count else { return nil }
+        return relocated(in:Self(order:order,words:words))
+    }
+
+    func relocated(in fresh:Self) -> [MetricCandidate]? {
+        guard !winners.isEmpty, fresh.winners.count == winners.count else { return nil }
         var result = [MetricCandidate]()
         for original in winners {
             let key = original.title.normalized
@@ -114,6 +117,30 @@ public struct MetricComparison: Sendable {
             result.append(match)
         }
         return result
+    }
+
+    enum Population { case retained, replaced, unknown }
+
+    /// A frontmost window can keep its title while switching documents.
+    /// Require multiple independent, unique names for a local re-ranking.
+    func population(comparedTo other: Self) -> Population {
+        struct Identity: Hashable {
+            let title: String
+            let author: String?
+        }
+        func identities(_ values:[MetricCandidate]) -> Set<Identity> {
+            let items = values.compactMap { candidate -> Identity? in
+                let title = candidate.title.normalized
+                guard !title.isEmpty, !title.hasSuffix("..."), !title.hasSuffix("…") else { return nil }
+                return Identity(title:title, author:candidate.author)
+            }
+            return Set(Dictionary(grouping:items,by:{ $0 }).compactMap { $0.value.count == 1 ? $0.key : nil })
+        }
+        let old = identities(candidates), new = identities(other.candidates)
+        guard min(old.count,new.count) >= 2 else { return .unknown }
+        let common = old.intersection(new).count
+        if common == 0 && !winners.isEmpty && !other.winners.isEmpty { return .replaced }
+        return common >= 2 && common * 2 >= max(old.count,new.count) ? .retained : .unknown
     }
 
     func sameReadings(as other:Self) -> Bool {

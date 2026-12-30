@@ -207,7 +207,8 @@ struct TimingJournal: View {
              .backupArmed, .backupSkipped, .backupWon, .revisionBatch, .focusReused, .entryRetained, .goalReduced: return filter == .model
         case .requestQueue, .requestBuild, .socketRotation, .requestStart, .firstResponse, .firstStep, .requestEnd,
              .fallback, .retry, .backup: return filter == .model
-        case .metricIncomplete, .metricAmbiguous, .metricPrecision, .metricParallel, .metricRecheck, .metricRefresh, .metricRegion, .metricUnit, .metricClipped,
+        case .metricVisualReady, .metricReranked, .metricRetained, .metricStale, .metricReplaced,
+             .metricIncomplete, .metricAmbiguous, .metricPrecision, .metricParallel, .metricRecheck, .metricRefresh, .metricRegion, .metricUnit, .metricClipped,
              .scopePrevented, .evidenceRead, .evidenceKept, .targetRebound, .methodExhausted,
              .inputVerified, .resultChecked, .scrollProgress, .annotationMounted,
              .run, .planning, .observation, .preflight, .dispatch, .settling, .replayBlocked: return filter == .desktop
@@ -338,6 +339,11 @@ private extension LatencyStage {
         case .socketReused: "使用已连通的连接"
         case .handshakeWait: "发送开始后剩余握手时间"
         case .writeToEvent: "写入完成到首事件（网络与服务合计）"
+        case .metricVisualReady: "视觉标注已就绪，直接复核原画面"
+        case .metricReranked: "同一批候选，已在本机重新排名"
+        case .metricRetained: "指标和目标未变，沿用已核对的位置"
+        case .metricStale: "排名证据已变化，旧标注未发出"
+        case .metricReplaced: "可辨认的比较对象已全部更换"
         case .metricIncomplete: "可比较的候选不足"
         case .metricAmbiguous: "指标归属、单位或覆盖不确定"
         case .metricPrecision: "排名或数值精度不确定"
