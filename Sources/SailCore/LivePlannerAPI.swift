@@ -204,19 +204,51 @@ import Foundation
         try await perform(request, api: api, update: update, receive: receive)
     }
 
+    // The queue, connection and timeout use the same validated envelope.
+    // A user utterance or a model prompt can itself contain a schema name.
+    @MainActor struct Request {
+        enum Kind { case visual, tool, decision }
+        let kind:Kind
+        let system:String
+        let content:Any
+        let body:[String:Any]
+
+        init(_ request:URLRequest, api:ModelAPI, streamingSteps:Bool) throws {
+            guard api == .chat, request.httpMethod == "POST", request.url == (try ModelSettings.forSession().endpoint()),
+                  request.value(forHTTPHeaderField:"Authorization") == nil,
+                  let data = request.httpBody, let body = try JSONSerialization.jsonObject(with:data) as? Map,
+                  body["model"] as? String == "vl", let messages = body["messages"] as? [Map], messages.count == 2,
+                  messages[0]["role"] as? String == "system", let system = messages[0]["content"] as? String,
+                  messages[1]["role"] as? String == "user", let content = messages[1]["content"]
+            else { throw SailError("规划请求格式无效。") }
+            self.body = body
+            self.system = system
+            self.content = content
+            let parts = content as? [Map]
+            let format = body["response_format"] as? Map
+            let schema = format?["json_schema"] as? Map
+            let name = schema?["name"] as? String
+            if streamingSteps || body["continuation"] != nil ||
+                parts?.contains(where:{ $0["type"] as? String == "image_url" }) == true {
+                kind = .visual
+            } else if body["quick_tools"] as? Bool == true || name == LocalIntent.schemaName ||
+                        name == SpokenValue.schemaName || name == OpenTaskReading.schemaName {
+                kind = .tool
+            } else {
+                kind = .decision
+            }
+        }
+    }
+
     private func perform(
         _ request: URLRequest, api: ModelAPI,
         update: @escaping @MainActor @Sendable (PlanProgress) -> Void,
         receive: StepReceiver?
     ) async throws -> ModelReply {
         try Task.checkCancellation()
-        let payload = request.httpBody ?? Data()
-        let visual = receive != nil || payload.range(of: Data("\"continuation\"".utf8)) != nil
-            || payload.range(of: Data("\"image_url\"".utf8)) != nil
-        let quick = !visual && (payload.range(of:Data("\"quick_tools\"".utf8)) != nil ||
-            payload.range(of:Data("\"\(SpokenValue.schemaName)\"".utf8)) != nil ||
-            payload.range(of:Data("\"mac_task\"".utf8)) != nil)
-        let queue = visual || quick ? planningRequests : decisions
+        let envelope = try Request(request,api:api,streamingSteps:receive != nil)
+        let visual = envelope.kind == .visual
+        let queue = envelope.kind == .decision ? decisions : planningRequests
         let timing = PlannerTiming(visual: visual)
         if visual { activeVisual[ObjectIdentifier(timing)] = timing }
         defer { if visual { activeVisual.removeValue(forKey: ObjectIdentifier(timing)) } }
@@ -224,7 +256,7 @@ import Foundation
             let reply = try await queue.run { [self] in
                 let start = ContinuousClock.now
                 timing.admitted()
-                let reply = try await send(request, api: api, timing: timing, update: { progress in
+                let reply = try await send(envelope, timing: timing, update: { progress in
                     timing.received(progress)
                     update(progress)
                 }, receive: receive.map { timing.forwarding($0) })
@@ -241,18 +273,12 @@ import Foundation
     }
 
     private func send(
-        _ request: URLRequest, api: ModelAPI, timing: PlannerTiming,
+        _ request: Request, timing: PlannerTiming,
         update: @escaping @MainActor @Sendable (PlanProgress) -> Void,
         receive: StepReceiver?
     ) async throws -> ModelReply {
         let invalid = SailError("规划请求格式无效。")
-        guard api == .chat, request.httpMethod == "POST", request.url == (try ModelSettings.forSession().endpoint()),
-            request.value(forHTTPHeaderField: "Authorization") == nil,
-            let data = request.httpBody, let body = try JSONSerialization.jsonObject(with: data) as? Map,
-            body["model"] as? String == "vl", let messages = body["messages"] as? [Map], messages.count == 2,
-            messages[0]["role"] as? String == "system", let system = messages[0]["content"] as? String,
-            messages[1]["role"] as? String == "user"
-        else { throw invalid }
+        let body = request.body, system = request.system
         var parts = [Map]()
         var images = 0
         var textBytes = system.utf8.count
@@ -323,9 +349,9 @@ import Foundation
             return String(
                 decoding: try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]), as: UTF8.self)
         }
-        if let text = messages[1]["content"] as? String {
+        if let text = request.content as? String {
             add(try annotated(text))
-        } else if let list = messages[1]["content"] as? [Map] {
+        } else if let list = request.content as? [Map] {
             for item in list {
                 if item["type"] as? String == "text", let text = item["text"] as? String {
                     add(try annotated(text))
@@ -342,11 +368,7 @@ import Foundation
             throw invalid
         }
         let plan = body["plan_first"] as? Bool == true
-        let format = body["response_format"] as? Map
-        let schema = format?["json_schema"] as? Map
-        let toolRequest = images == 0 && link == nil && (body["quick_tools"] as? Bool == true ||
-            schema?["name"] as? String == SpokenValue.schemaName ||
-            schema?["name"] as? String == "mac_task")
+        let toolRequest = request.kind == .tool
         let limit = max(plan ? 3072 : 256, body["max_tokens"] as? Int ?? 1536)
         let protocolType = prices.api
         var packet: Map = [

@@ -148,6 +148,15 @@ struct SpeechDispatch {
     }
     // Movement elsewhere in the window cannot retire a spoken clause.
     var clickEffect: ClickEffect?
+    struct FocusedEditor {
+        let editor:EmptyEditor
+        let sameElement:@MainActor () -> Bool
+
+        @MainActor func matches(_ scene:Snapshot, on surface:any WorkSurface) -> Bool {
+            editor.matches(scene) && sameElement() && editor.isCurrent(on:surface)
+        }
+    }
+    var focusedEditor: FocusedEditor?
     var enteredPage: SearchSurface.Page?
     var observedSingleClick:Bool { clickEffect?.observed == true }
     // An exact label can disprove a putative reminder of the final

@@ -1,34 +1,20 @@
 import Foundation
 
-/// A disputed transcription can only be answered for the same empty editor.
-/// Keep identity and geometry, never the field contents or a screen image.
-struct EntryQuestion {
-    let worker:UUID
-    let task:UUID
-    let step:Int
-    let original:SpeechRequest
-    let askedAt = ContinuousClock.now
-    let until:TimeInterval
+/// Keep identity and geometry, never field contents or a screen image.
+struct EmptyEditor {
     let monitor:Monitor
     let bounds:CGRect
     let focus:Focus
     let page:Int?
-    var reply:SpeechRequest?
 
-    @MainActor init?(request:SpeechRequest,trip:Trip,worker:UUID,scene:Snapshot,
-                     surface:any WorkSurface,now:TimeInterval) {
+    @MainActor init?(scene:Snapshot,surface:any WorkSurface) {
         let focus = scene.focus
         guard let bounds = scene.windowBounds, !bounds.isEmpty, focus.window != 0, !focus.isDesktop,
               focus.process > 0, focus.field != nil, focus.textFocus == true, !focus.secure,
-              !Boundary.restricted(focus.bundle), !Boundary.sensitive(trip.goal),
+              !Boundary.restricted(focus.bundle),
               !BrowserNavigation.supports(focus.bundle) || scene.browserTitleID != nil,
               let cursor = surface as? any TextCursorChecking,
               cursor.insertionAtEnd(ofUTF16:0,in:focus) else { return nil }
-        self.worker = worker
-        task = trip.id
-        step = trip.steps.count
-        original = request
-        until = now + ConversationCoordinator.lifetime
         monitor = scene.monitor
         self.bounds = bounds
         self.focus = focus
@@ -38,6 +24,37 @@ struct EntryQuestion {
     func matches(_ scene:Snapshot) -> Bool {
         scene.monitor == monitor && scene.windowBounds == bounds && scene.focus == focus && scene.browserTitleID == page
     }
+
+    @MainActor func isCurrent(on surface:any WorkSurface) -> Bool {
+        guard !surface.inputIsHeld, let cursor = surface as? any TextCursorChecking else { return false }
+        return cursor.insertionAtEnd(ofUTF16:0,in:focus)
+    }
+}
+
+/// A disputed transcription can only be answered for the same empty editor.
+struct EntryQuestion {
+    let worker:UUID
+    let task:UUID
+    let step:Int
+    let original:SpeechRequest
+    let askedAt = ContinuousClock.now
+    let until:TimeInterval
+    let editor:EmptyEditor
+    var monitor:Monitor { editor.monitor }
+    var reply:SpeechRequest?
+
+    @MainActor init?(request:SpeechRequest,trip:Trip,worker:UUID,scene:Snapshot,
+                     surface:any WorkSurface,now:TimeInterval) {
+        guard !Boundary.sensitive(trip.goal), let editor = EmptyEditor(scene:scene,surface:surface) else { return nil }
+        self.worker = worker
+        self.editor = editor
+        task = trip.id
+        step = trip.steps.count
+        original = request
+        until = now + ConversationCoordinator.lifetime
+    }
+
+    func matches(_ scene:Snapshot) -> Bool { editor.matches(scene) }
 
     func coversReply(_ request:SpeechRequest, words:String) -> Bool {
         guard request.task == task, request.step == step, request.id != original.id,
@@ -51,8 +68,20 @@ struct EntryQuestion {
     }
 
     @MainActor func isCurrent(on surface:any WorkSurface,now:TimeInterval) -> Bool {
-        guard now < until, !surface.inputIsHeld, let cursor = surface as? any TextCursorChecking else { return false }
-        return cursor.insertionAtEnd(ofUTF16:0,in:focus)
+        now < until && editor.isCurrent(on:surface)
+    }
+}
+
+struct PriorUtterance:Equatable, Sendable {
+    let request:SpeechRequest
+    let words:String
+    let correction:String
+
+    func contains(_ value:String) -> Bool {
+        !value.trimmed.isEmpty && value.utf8.count <= 1024 &&
+            value.rangeOfCharacter(from:.controlCharacters.union(.newlines)) == nil &&
+            !Boundary.sensitive(value) && !ConversationHistory.privateContent(value) &&
+            SpokenValue(.text(value),spoken:words)?.literal == true
     }
 }
 

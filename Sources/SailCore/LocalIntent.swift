@@ -123,6 +123,8 @@ public enum LocalIntent: Equatable, Sendable {
         return s.captures(#"(?:请你|现在|我|请|先|你|帮我|麻烦|暂时){0,4}(?:别|不要|不想|不用|不必|停止|禁止|取消|暂缓|莫|勿|不允许).+"#) != nil
     }
 
+    static let schemaName = "mac_task"
+
     static func request(_ words: String, history: ConversationHistory.Snapshot? = nil, launchOnly: Bool = false,
                         overlays:VoiceMarks.Menu? = nil) throws -> Data {
         guard !words.trimmed.isEmpty, words.utf8.count <= 48000 else { throw SailError("请简短描述要做的事。") }
@@ -154,7 +156,7 @@ public enum LocalIntent: Equatable, Sendable {
         }
         var payload: [String:Any] = [
             "model":"vl","temperature":0,"stream":false,"max_tokens":184,
-            "response_format":["type":"json_schema","json_schema":["name":"mac_task","strict":true,"schema":schema] as [String:Any]] as [String:Any],
+            "response_format":["type":"json_schema","json_schema":["name":schemaName,"strict":true,"schema":schema] as [String:Any]] as [String:Any],
             "messages":[["role":"system","content":guidance],["role":"user","content":content]]
         ]
         if launchOnly {

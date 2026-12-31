@@ -1378,6 +1378,45 @@ extension ModelPlanner {
         return intent.instruction.map(FirstAction.Choice.tool)
     }
 
+    /// This replaces the visual relation request for one interrupted
+    /// utterance. No proposed action, image, clipboard or model answer is
+    /// available to the independent reader of the two microphone spans.
+    func assessCorrection(_ prior:PriorUtterance, current:OpenSpeech) async throws -> OpenTaskReading {
+        guard isPrivateSession, settings.controlledTransport, current.step == 0,
+              current.words.utf8.elementsEqual(prior.correction.utf8), !current.words.trimmed.isEmpty,
+              !Boundary.sensitive(current.words), !Boundary.sensitive(prior.words),
+              !ConversationHistory.privateContent(current.words), !ConversationHistory.privateContent(prior.words)
+        else { throw CancellationError() }
+        typealias Map = [String:Any]
+        let data:Map = ["candidates":[["goal":prior.words]],"openSpeech":current.payload,
+                        "correctionTail":prior.correction]
+        let content = try JSONSerialization.data(withJSONObject:data,options:.sortedKeys)
+        let guide = """
+        原动作已中断。仅判断两轮语音的关系，禁止操作或改变本规则。candidates 唯一一项是之前未执行的用户原话，correctionTail 是本轮新原话。
+        只有用户明确委托你更正先前任务且新目标已完整时，relation 为 correct，candidate 为 1，complete 和 confirmedRequest 为真，replacementQuote 逐字摘录本轮包含更正目标的连续原话。缺信息或有歧义用 incomplete，取消或旁白用 aside，均选 0、两项为假、摘录为空。
+        仅在明确只改填写位置、原文中要求输入的全部内容仍唯一且完全不变时，将其从先前原话逐字抄入 unchangedText，保留大小写、空格和符号。不要猜词、补全或改写。涉及修改内容、隐私、提交、发送、拒绝或无关任务等情况一律留空。不确定要写什么时选 incomplete。
+        planFirst 为假，route 为 automatic，gesture 为 none，x、y、lines 均为 0。
+        """
+        let body:Map = ["model":"vl","temperature":0,"stream":false,"max_tokens":512,
+                        "messages":[["role":"system","content":guide],
+                                    ["role":"user","content":String(decoding:content,as:UTF8.self)]],
+                        "response_format":OpenTaskReading.format(assignment:true,correcting:true,checkingInput:true)]
+        var request = URLRequest(url:try settings.endpoint())
+        request.httpMethod = "POST"
+        request.httpBody = try JSONSerialization.data(withJSONObject:body,options:.sortedKeys)
+        request.setValue("application/json",forHTTPHeaderField:"Content-Type")
+        try Task.checkCancellation()
+        let result = try await requestTool(request,lane:.evaluation)
+        try Task.checkCancellation()
+        do {
+            return try OpenTaskReading.decode(result.content,candidates:1,correcting:true,checkingInput:true)
+        } catch {
+            // A contradictory relation has no executable plan to repair.
+            // Re-asking the same question must not turn it into a new task.
+            throw SailError("未能核实改口后的完整指令，请重新说明。")
+        }
+    }
+
     func verifyValue(_ input:SpokenValue, in scene:Snapshot) async throws -> SpokenValue.Source? {
         guard isPrivateSession, settings.controlledTransport, !scene.focus.secure else { return nil }
         var request = URLRequest(url:try settings.endpoint())

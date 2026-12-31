@@ -502,7 +502,8 @@ struct SpeechSyntax {
 /// Keep this facade shared by local command parsing and the safety checks.
 enum QuoteScanner {
     static let pairs: [Character: Character] = [
-        "“": "”", "‘": "’", "「": "」", "『": "』", "\"": "\"", "《": "》", "'": "'"
+        "“": "”", "‘": "’", "「": "」", "『": "』", "\"": "\"", "《": "》", "'": "'",
+        "«": "»", "‹": "›"
     ]
 
     static func clauses(_ phrase: String) -> [String] {

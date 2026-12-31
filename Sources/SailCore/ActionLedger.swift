@@ -106,6 +106,10 @@ import Foundation
     }
 
     func state(_ action:UUID) -> State? { rows[action]?.state }
+    func hasDeliveryOrClaim(_ task:UUID) -> Bool {
+        rows.values.contains { $0.task == task && $0.state != .notSent }
+    }
+
     func pending(_ task:UUID) -> Bool {
         rows.values.contains { $0.task == task && ($0.state == .unknown || $0.state == .issued) }
     }

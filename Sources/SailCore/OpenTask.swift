@@ -39,6 +39,7 @@ package struct OpenTaskReading: Sendable, Equatable {
     var complete: Bool?
     var confirmsPriorResult = false
     var replacementQuote: String?
+    var unchangedText:String?
     static let assignmentGuide = """
     本轮新增要求只有 openSpeech.transcript 来自用户。candidates 仅为本次通话的短期事实，顺序从 1 开始。若是可独立成立的新要求，选 separate 且 candidate 为 0。extend、correct、duplicate 必须选择唯一匹配的候选。不得猜测指代，无法确认归属选 incomplete，旁白和撤回选 aside，这两项 candidate 为 0。没有候选时也可根据当前画面理解完整、独立的命令。complete 只表示首步的对象和参数已经完整。仅在 separate 或 extend、complete 为真、没有未决操作且无需推理时可同时提出一个明确可见目标的单击或滚动。严格禁止重复操作、提交、支付、删除和授权。其余 gesture 为 none。不得执行旧任务中的待办。
     """
@@ -50,8 +51,10 @@ package struct OpenTaskReading: Sendable, Equatable {
     route 是后续规划路径。仅 extend 且无需分析时可选 ready_tool（单次打开应用或网页搜索）、ready_screen（需要画面）或 ready_parallel（两者都可能完成同一首步），否则选 automatic。
     planFirst 表示新要求需要先分析。仅在 extend 且无需进一步推理、第一步已确定时，可给一个当前画面可见目标的 click 或 scroll。坐标为相对整屏左上角的千分比整数，向下滚动 lines 为负，单次最多 12 行。点击时 lines 为 0。目标只是输入框时仅定位框，禁止代填搜索词。不得重复已执行的动作。其他情况 gesture 选 none 且 x、y、lines 都为 0。只按指定结构返回。
     """
+    static let schemaName = "open_task"
     static var format: [String:Any] { format(assignment:false) }
-    static func format(assignment:Bool, verifying:Bool = false, correcting:Bool = false) -> [String:Any] {
+    static func format(assignment:Bool, verifying:Bool = false, correcting:Bool = false,
+                       checkingInput:Bool = false) -> [String:Any] {
         typealias Map = [String:Any]
         var fields: Map = [
             "relation":["type":"string","enum":Relation.allCases.filter { !assignment || $0 != .unaffected }.map(\.rawValue)] as Map,
@@ -67,15 +70,17 @@ package struct OpenTaskReading: Sendable, Equatable {
             if correcting {
                 fields["confirmedRequest"] = ["type":"boolean"]
                 fields["replacementQuote"] = ["type":"string"]
+                if checkingInput { fields["unchangedText"] = ["type":"string"] }
                 fields["gesture"] = ["type":"string","enum":["none"]] as Map
                 fields["route"] = ["type":"string","enum":["automatic"]] as Map
             }
         }
         let schema: Map = ["type":"object","properties":fields,"required":fields.keys.sorted(),"additionalProperties":false]
-        return ["type":"json_schema","json_schema":["name":"open_task","strict":true,"schema":schema] as Map]
+        return ["type":"json_schema","json_schema":["name":schemaName,"strict":true,"schema":schema] as Map]
     }
 
-    static func decode(_ text:String, candidates:Int? = nil, verifying:Bool = false, correcting:Bool = false) throws -> Self {
+    static func decode(_ text:String, candidates:Int? = nil, verifying:Bool = false, correcting:Bool = false,
+                       checkingInput:Bool = false) throws -> Self {
         let data = Data(text.utf8)
         let invalid = ProposalError("未获得可用的任务补充判断。")
         guard data.count <= 2048 else { throw invalid }
@@ -98,6 +103,7 @@ package struct OpenTaskReading: Sendable, Equatable {
             confirms = visible
         } else { confirms = false }
         let required = (verifying ? 10 : candidates != nil ? 9 : hasRoute ? 7 : 6) + (correcting ? 2 : 0)
+            + (checkingInput ? 1 : 0)
         guard row.raw.count == required, let relation = Relation(rawValue:try row.string("relation")),
               let think = try row.boolean("planFirst") else { throw invalid }
         if let candidate {
@@ -138,8 +144,18 @@ package struct OpenTaskReading: Sendable, Equatable {
                 guard excerpt.isEmpty, complete == false, relation == .aside || relation == .incomplete else { throw invalid }
             }
         }
+        var unchanged:String?
+        if checkingInput {
+            guard correcting, !verifying, candidates == 1, let literal = row.raw["unchangedText"] as? String
+            else { throw invalid }
+            if !literal.isEmpty {
+                guard relation == .correct, candidate == 1, quote != nil, !think,
+                      !literal.trimmed.isEmpty, literal.utf8.count <= 1024 else { throw invalid }
+                unchanged = literal
+            }
+        }
         return Self(relation:relation,planFirst:think,gesture:gesture,route:route,candidate:candidate,
-                    complete:complete,confirmsPriorResult:confirms,replacementQuote:quote)
+                    complete:complete,confirmsPriorResult:confirms,replacementQuote:quote,unchangedText:unchanged)
     }
 }
 

@@ -12,6 +12,7 @@ import Foundation
         var revision: LiveRevision?
         var state: Status
         let sequence: UInt64
+        var retainedInput:Range<Int>?
     }
     struct Fact: Sendable {
         let id: UUID
@@ -140,6 +141,49 @@ import Foundation
         guard let parent = previousTask[child], let fact = recent.first(where:{ $0.id == parent }),
               !fact.uncertain, stillValid(fact,display:display,now:now) else { return nil }
         return fact
+    }
+
+    // Only a directly superseded task with no delivery is a source for
+    // the blind correction review. Its old plan and target are ineligible.
+    func priorUtterance(_ request:SpeechRequest, task:UUID, fact:Fact, display:UInt32?, now:TimeInterval) -> PriorUtterance? {
+        guard request.turn > 0, request.purpose == .repair, request.decisionSource != nil, !request.amendment,
+              request.correctionStart == 0, request.step == 0, !request.scansList,
+              let words = inputSource(request,task:task), let correction = request.correction(in:words),
+              let original = request.task, original != task, !revoked.contains(original),
+              !fact.uncertain, fact.id == original, stillValid(fact,display:display,now:now),
+              !Boundary.sensitive(words), !ConversationHistory.privateContent(words),
+              fact.entry.count == 0, fact.entry.steps.isEmpty else { return nil }
+        let parents = intents.values.filter {
+            $0.state == .superseded(request.id) && $0.revision?.trip == original
+        }
+        guard parents.count == 1, let parent = parents.first, let earlier = parent.revision,
+              parent.request.step == 0, parent.request.turn == request.turn - 1,
+              parent.request.purpose == .plan || parent.request.purpose == .extend,
+              parent.request.decisionSource != nil, parent.request.correctionStart == nil,
+              parent.request.issuedAt <= request.issuedAt,
+              parent.request.issuedAt.duration(to:.now) < .seconds(Self.lifetime),
+              earlier.spoken.trimmed.utf8.elementsEqual(fact.entry.request.trimmed.utf8),
+              !Boundary.sensitive(earlier.spoken), !ConversationHistory.privateContent(earlier.spoken)
+        else { return nil }
+        return .init(request:parent.request,words:earlier.spoken,correction:correction)
+    }
+
+    func retainInput(_ text:String, from source:PriorUtterance, for request:SpeechRequest, task:UUID) {
+        guard owns(request,task:task), source.contains(text),
+              let range = Data(source.words.utf8).range(of:Data(text.utf8),options:.backwards) else { return }
+        intents[request.id]?.retainedInput = range
+    }
+
+    func requiresRetainedInput(_ request:SpeechRequest, task:UUID) -> Bool {
+        owns(request,task:task) && intents[request.id]?.retainedInput != nil
+    }
+
+    func retainedInput(_ request:SpeechRequest, task:UUID, display:UInt32?, now:TimeInterval) -> String? {
+        guard owns(request,task:task), let range = intents[request.id]?.retainedInput,
+              let fact = linkedFact(for:task,display:display,now:now),
+              let prior = priorUtterance(request,task:task,fact:fact,display:display,now:now),
+              range.upperBound <= prior.words.utf8.count else { return nil }
+        return String(bytes:Data(prior.words.utf8)[range],encoding:.utf8)
     }
 
     func candidateFacts(display:UInt32?, now:TimeInterval) -> [Fact] {
