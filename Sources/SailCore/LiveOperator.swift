@@ -78,6 +78,7 @@ public struct LiveOperator {
     package private(set) var refusal:Refusal?
     package var pendingAmendment: Bool { modelStream && timeline.hasAmendment }
     package var preservingFirst:Bool { modelStream && timeline.preservingFirst }
+    package var pendingFirst:SpeechRequest? { modelStream ? timeline.pendingFirst : nil }
     /// A task control may arrive in several deltas after an admitted
     /// clause. Only the complete, delimited suffix can withdraw that job.
     /// Never interpret a quoted value or part of an application label.

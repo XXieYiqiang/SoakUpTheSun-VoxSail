@@ -86,6 +86,7 @@ struct SpeechCadence {
 /// The ordinary review and the utterance boundary are unchanged. ScreenCall
 /// rechecks permission against the current revision when the early timer fires.
 package struct SpeechRechecks: Sendable, Equatable {
+    package static let continuation = PlanCoordinator.Policy().maximum
     static let quietMS = 900
     package static let quiet = Duration.milliseconds(quietMS)
     package static let first = Duration.milliseconds(700)

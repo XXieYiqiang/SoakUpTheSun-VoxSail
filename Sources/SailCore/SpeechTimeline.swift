@@ -74,6 +74,11 @@ struct SpeechTimeline {
     private var rolling: (request:SpeechRequest, signal:LiveDecision.Speech)?
     var hasAmendment:Bool { rolling != nil }
     var preservingFirst:Bool { rolling?.request.preservesFirst == true }
+    var pendingFirst:SpeechRequest? {
+        guard !invalid, !veto, let next = rolling?.request, next.preservesFirst,
+              next.purpose == .extend, next.revision > closedThrough else { return nil }
+        return next
+    }
     mutating func updateContext(_ progress:SpeechDecision.Progress, executing:Bool) {
         guard let next = rolling?.request, next.correctionStart != nil else { return }
         if (next.task != nil && !executing) || progress.task != next.task || progress.step != next.step {

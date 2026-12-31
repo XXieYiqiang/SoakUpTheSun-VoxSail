@@ -73,6 +73,10 @@ public enum DuplexStatus: Sendable {
     package var repeatedRequest: ((UUID,Int) -> Void)?
     package var waitingForContinuation: ((UUID,Int) -> Bool)?
     package var preservingFirst:Bool { stream?.preservingFirst == true }
+    package var pendingFirst:SpeechRequest? { stream?.pendingFirst }
+    package var mayRefreshLocation:Bool {
+        !voiceContinues && lastWords.duration(to:.now) >= SpeechRechecks.continuation
+    }
 
     /// The worker and the decision can become ready in either order.
     /// Query the live waiter, never remember demand after a stop or a rebind.
@@ -874,8 +878,18 @@ public enum DuplexStatus: Sendable {
             // lexical check nor a separate quiet notification may release it.
             let payloadInterval = stream?.payloadInterval
             let valueInterval = payloadInterval == nil ? stream?.argumentInterval : nil
+            let checkContinuation = stream?.usesModelStream == true && payloadInterval == nil && valueInterval == nil
             quietJob = Task { [weak self] in
                 let start = ContinuousClock.now
+                // A waiter without a stable native target can request one
+                // new location after a burst. This does not end speech or
+                // make a missing decision ready. New deltas cancel the job.
+                if checkContinuation {
+                    do { try await Task.sleep(until:start + SpeechRechecks.continuation,clock:.continuous) }
+                    catch { return }
+                    guard let self, !Task.isCancelled, generation == run, speechTurn == turn, state == .sharing else { return }
+                    if pendingFirst != nil { offerContinuation() }
+                }
                 if let valueInterval {
                     do { try await Task.sleep(until:start.advanced(by:valueInterval),clock:.continuous) }
                     catch { return }

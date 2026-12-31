@@ -532,13 +532,29 @@ import Foundation
               update.task == current.id, held == nil, typing == nil, draftCompletion == nil else { return false }
         return pending.isEmpty || current.steps.count >= update.through
     }
-    package func waitingForContinuation(task:UUID, turn:Int, preservingFirst:Bool = false) -> Bool {
+    package func waitingForContinuation(task:UUID, turn:Int, preservingFirst:Bool = false,
+                                        next:SpeechRequest? = nil, refresh:Bool = false) -> Bool {
         guard let evidence = policy.evidence, evidence.turn == turn,
-              listeningAfterLaunch?.isCancelled == false, trip?.id == task, running,
+              trip?.id == task, running, session.conversation.owns(evidence,task:task),
               unresolvedSpeech == task, unreviewedTurn == turn,
               policy.continuousLive, policy.runsDirectly,
               addition == nil || addition?.retainedTarget != nil, checkpoint == nil,
               !holdingForSpeech, !awaitingSpeechRevision, !awaitingPartial, held == nil else { return false }
+        let fresh = preservingFirst && next?.preservesFirst == true && next?.task == task &&
+            next?.step == 0 && next?.continues(evidence) == true && trip?.steps.isEmpty == true &&
+            !evidence.amendment && !policy.needsAssignment && addition == nil &&
+            !session.actions.pending(task) && !surface.inputIsHeld && !awaitingScreenAfterInput &&
+            interruptedAction == nil && !issuedLastControl && !readOnlyReturn && !localReturn &&
+            !hintsOnly && !planRecovery.isRecovering && (trip?.requests ?? policy.requests) < policy.requests
+        // The model changed its route while the text-only planner was
+        // still working. Transfer the current version through the normal
+        // admission path, never a late tool result or a prepared gesture.
+        if fresh, evidence.route == .tools, next?.route == .visual,
+           phase == .planning, pending.isEmpty, let scope = session.plans.foreground,
+           scope.task == task, scope.worker == run, scope.step == 1, scope.turn == turn, scope.awaitingTool {
+            return true
+        }
+        guard listeningAfterLaunch?.isCancelled == false else { return false }
         // A selected payload cannot be retained across revisions. Keep
         // just the newest pending spelling until it is settled, instead of
         // repeatedly asking a planner for a shorter version of that value.
@@ -548,16 +564,29 @@ import Foundation
                 // Pull it early only if the old target can be verified.
                 // Without proof, coalesce the revisions until the pause.
                 guard fromModel, let scene = basis, let trip, !trip.inspectionOnly,
-                      !trip.checkingPosition, !trip.missingGraphic,
-                      let target = retentionCandidate(item,in:scene,independent:true) else { return false }
-                waitingTarget = target
+                      !trip.checkingPosition, !trip.missingGraphic else { return false }
+                if let target = retentionCandidate(item,in:scene,independent:true) {
+                    waitingTarget = target
+                } else {
+                    // Never reuse an unverified pointer target. Once per
+                    // initial request a current model decision can replace
+                    // the proposal with a fresh read instead of waiting for
+                    // end of speech. Do not trigger this for payloads.
+                    guard fresh, refresh, !item.needsPermission, !scene.focus.secure,
+                          !Boundary.sensitive(trip.goal), !item.requiresMenuPress, item.destinationWindow == nil,
+                          item.browserNavigation == nil, !item.reuseLinkTab else { return false }
+                    switch item.action {
+                    case .click(_, .single), .scroll(_, .some): break
+                    default: return false
+                    }
+                }
             }
             switch item.action {
             case .text,.webSearch,.visit,.manageWorkspace,.key: return false
             default: break
             }
         }
-        return session.conversation.owns(evidence,task:task)
+        return true
     }
     public var openingPrefix: String? { trip?.liveOpening?.prefix }
     private func awaitingTail(_ current: Trip) -> Bool {
@@ -3569,16 +3598,29 @@ extension Navigator {
                 finalMessage = ""
                 continue
             }
+            var earlyTarget:RetainedTarget?
             if let evidence = policy.evidence, item.action.changesDesktop, held == nil,
                typing == nil, draftCompletion == nil, !surface.inputIsHeld,
                let spoken = session.conversation.intents[evidence.id]?.revision?.spoken {
                 // Do not dispatch a proposal behind a newer, unclassified
                 // spelling. A wakeup reruns target checks and applies any
                 // replacement before a payload reaches the input driver.
-                let openArgument = speakingForTask?(current.id) == true &&
-                    InputDependency.needsEnd(item.action,spoken:spoken) &&
-                    policy.liveCommand?(spoken) != .ready
-                if unresolvedSpeech == current.id || openArgument {
+                let talking = speakingForTask?(current.id) == true && policy.liveCommand?(spoken) != .ready
+                var needsEnd = talking && InputDependency.needsEnd(item.action,spoken:spoken)
+                if talking, case .click = item.action {
+                    // A very fast planner can return before a second
+                    // syllable. A generic click has no verifiable role
+                    // and may submit or close something. During speech
+                    // allow only an independently identified destination.
+                    if unresolvedSpeech == nil, session.conversation.owns(evidence,task:current.id),
+                       !item.needsPermission, !item.requiresMenuPress, !item.requiresNativePress,
+                       !scene.focus.secure, !Boundary.sensitive(spoken) {
+                        earlyTarget = addition?.retainedTarget ?? retentionCandidate(item,in:scene,
+                            independent:evidence.anchoredFirst || evidence.preservesFirst)
+                    }
+                    needsEnd = earlyTarget == nil
+                }
+                if unresolvedSpeech == current.id || needsEnd {
                     let woke = try await awaitSpeech(token,message:"正在核对最新语音。")
                     guard woke else { throw SailError("未确认完整要求，已停在输入之前。") }
                     continue
@@ -3759,7 +3801,7 @@ extension Navigator {
                     }
                 }
                 let result = try await doInput(item, scene:scene, token:token, checkPrint:checkPrint,
-                                               fieldVersion:fieldVersion,copiedValue:copiedValue)
+                                               fieldVersion:fieldVersion,copiedValue:copiedValue,earlyTarget:earlyTarget)
                 try check(token)
                 if !result {
                     if pending.isEmpty { releaseStream() }
@@ -4004,7 +4046,7 @@ extension Navigator {
         let scope:PlanCoordinator.Scope
         let step = current.steps.count + 1
         if let live = session.plans.foreground, live.task == current.id, live.worker == token, live.step == step {
-            guard live.available else { return nil }
+            guard live.canValidate else { return nil }
             scope = live
         } else {
             // A later item in a previously returned batch has no new
@@ -4024,7 +4066,7 @@ extension Navigator {
     }
 
     private func doInput(_ item: PlanItem, scene: Snapshot, token: UUID, checkPrint: Bool,
-                         fieldVersion: UUID?, copiedValue:Bool) async throws -> Bool {
+                         fieldVersion: UUID?, copiedValue:Bool, earlyTarget:RetainedTarget?) async throws -> Bool {
         let checkSubmission = fieldVersion != nil
         let action = item.action
         let policy = self.policy
@@ -4575,7 +4617,8 @@ extension Navigator {
                       self.trip?.steps.count == number - 1, !self.stopAfterDispatch,
                       !self.holdingForSpeech, !self.awaitingSpeechRevision,
                       self.stepStream?.hasIssue != true else { return false }
-                if let proof = self.addition?.retainedTarget, !proof.matches(deliveryItem,in:updated) { return false }
+                if let proof = self.addition?.retainedTarget ?? earlyTarget,
+                   !proof.matches(deliveryItem,in:updated) { return false }
                 return ledger.owns(actionID) && self.session.permits(dispatchID,revision:stamp,dependency:dependency)
             }
             privateDispatch = sent

@@ -9,7 +9,7 @@ import Foundation
         var maximum: Duration = .milliseconds(250)
         var firstStep: Duration = .seconds(6)
     }
-    enum Lane:String, Sendable { case text, visual, backup, repair, evaluation, prepared }
+    enum Lane:String, Sendable { case text, visual, backup, repair, evaluation, prepared, validation }
     struct Attempt: Sendable {
         let id:UUID
         let proposal:UUID
@@ -24,12 +24,21 @@ import Foundation
         let turn:Int?
         let deadline:ContinuousClock.Instant?
         private(set) var attempts = [Attempt]()
+        private(set) var validation:Attempt?
         private(set) var closed = false
         private(set) var delivered = false
         private var timeout:Task<Void,Never>?
         private var expiry = [UUID:() -> Void]()
         var available:Bool {
-            !closed && !delivered && attempts.count < 2 && deadline.map { .now < $0 } != false
+            canValidate && attempts.count < 2
+        }
+        var canValidate:Bool {
+            !closed && !delivered && validation == nil && deadline.map { .now < $0 } != false
+        }
+        var awaitingTool:Bool {
+            guard available, attempts.count == 1, let attempt = attempts.first,
+                  attempt.lane == .text else { return false }
+            return expiry[attempt.id] != nil
         }
         init(task:UUID,worker:UUID,step:Int,turn:Int?,deadline:ContinuousClock.Instant?) {
             self.task = task
@@ -41,12 +50,19 @@ import Foundation
 
         @discardableResult func reserve(_ lane:Lane) throws -> Attempt {
             try Task.checkCancellation()
-            guard !closed, !delivered else { throw CancellationError() }
+            guard !closed, !delivered, validation == nil else { throw CancellationError() }
             if let deadline, deadline <= .now { throw URLError(.timedOut) }
+            let attempt = Attempt(id:UUID(),proposal:id,lane:lane,began:.now)
+            // A blind value check cannot generate an action. It has one
+            // slot after proposal selection, even when both planning
+            // attempts were needed. No hedge or retry can follow it.
+            if lane == .validation {
+                validation = attempt
+                return attempt
+            }
             guard attempts.count < 2 else {
                 throw SailError("本步的规划请求已用完，已保留执行进度。")
             }
-            let attempt = Attempt(id:UUID(),proposal:id,lane:lane,began:.now)
             attempts.append(attempt)
             return attempt
         }

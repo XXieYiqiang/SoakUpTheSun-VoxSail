@@ -55,8 +55,8 @@ enum InputDependency {
                    spoken.range(of:wrapped,options:.literal) != nil { return false }
             }
             return true
-        case .key(let chord): return chord.description == "return"
-        case .webSearch,.visit,.manageWorkspace: return true
+        case .key,.modifiedClick,.drag,.hold,.sustain,.otherWindow,
+             .webSearch,.visit,.manageWorkspace: return true
         default: return false
         }
     }

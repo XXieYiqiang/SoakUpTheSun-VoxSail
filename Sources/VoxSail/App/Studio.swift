@@ -298,7 +298,8 @@ import SailCore
         nav.requestContinuation = { [weak self] in self?.call.offerContinuation() }
         call.waitingForContinuation = { [weak self] task, turn in
             guard let self, linkedTask == task, assistsLocally else { return false }
-            return nav.waitingForContinuation(task:task,turn:turn,preservingFirst:call.preservingFirst)
+            return nav.waitingForContinuation(task:task,turn:turn,preservingFirst:call.preservingFirst,
+                                              next:call.pendingFirst,refresh:call.mayRefreshLocation)
         }
         call.repeatedRequest = { [weak self] task, turn in
             guard let self, self.assistsLocally, self.call.speechTurn == turn,

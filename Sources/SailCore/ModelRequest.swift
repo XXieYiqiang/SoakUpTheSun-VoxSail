@@ -1385,14 +1385,14 @@ extension ModelPlanner {
         request.httpBody = try input.request()
         request.setValue("application/json",forHTTPHeaderField:"Content-Type")
         try Task.checkCancellation()
-        let result = try await requestTool(request)
+        let result = try await requestTool(request,lane:.validation)
         try Task.checkCancellation()
         return try input.check(result.content,in:scene)
     }
 
-    private func requestTool(_ request:URLRequest) async throws -> ModelReply {
+    private func requestTool(_ request:URLRequest, lane:PlanCoordinator.Lane = .text) async throws -> ModelReply {
         if let scope = PlanCoordinator.current, isPrivateSession {
-            return try await scope.perform(.text) { [self] _ in
+            return try await scope.perform(lane) { [self] _ in
                 try await service.fetch(request,api:.chat) { _ in }
             }
         }
