@@ -4,6 +4,39 @@ import Foundation
 /// the query. In particular, bare "search" is not a choice of address bar.
 enum SearchSurface {
     case web, site, page, workspace, unspecified
+
+    // A bare follow-up lookup inherits a page only from verified
+    // navigation. Explicit browser/provider choices retain their scope.
+    static func unqualified(_ words:String) -> Bool {
+        guard let clause = BrowserClause(words), clause.browser == nil,
+              let subject = SpokenSubject.inRequest(words), subject.isLookup,
+              subject.location == nil, subject.value == clause.query else { return false }
+        return !BrowserSearch.Provider.allCases.contains { $0.named(in:clause.query.normalized) }
+    }
+
+    struct Page: Sendable {
+        let screen:UInt32
+        let focus:Focus
+        let title:Int
+        init?(_ scene:Snapshot) {
+            guard BrowserNavigation.supports(scene.focus.bundle), !scene.focus.secure,
+                  scene.focus.window != 0, scene.focus.process > 0, let id = scene.browserTitleID else { return nil }
+            screen = scene.monitor.id
+            focus = scene.focus
+            title = id
+        }
+        func excludes(_ action:SailAction) -> Bool {
+            switch action {
+            case .visit, .launch: return true
+            case .key(let key): return key.description == BrowserNavigation.newWindow.shortcut
+            default: return false
+            }
+        }
+        func matches(_ scene:Snapshot) -> Bool {
+            screen == scene.monitor.id && !scene.focus.secure &&
+                focus.sameWindow(as:scene.focus) && title == scene.browserTitleID
+        }
+    }
     init(_ goal:String) {
         let spelling = SpokenSubject.scopedInput(goal)
         let text = spelling.normalized

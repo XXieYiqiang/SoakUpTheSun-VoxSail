@@ -143,6 +143,7 @@ public struct Trip: Identifiable, Sendable {
             if let old = previousResult, !words.utf8.starts(with:old.prefix.utf8) {
                 previousResult = nil
             }
+            if lookupPage != nil, !words.hasPrefix(goal) || !SearchSurface.unqualified(words) { lookupPage = nil }
             if let context = preparedQuery,
                !words.hasPrefix(goal) || context.completion(words) == nil { preparedQuery = nil }
             if !carriesDrawingReceipt(to:words) {
@@ -300,6 +301,11 @@ public struct Trip: Identifiable, Sendable {
         }
     }
     var preparedQuery: PreparedQuery?
+    var lookupPage: SearchSurface.Page?
+    func searchSurface(for words:String) -> SearchSurface {
+        if lookupPage != nil, SearchSurface.unqualified(words) { return .site }
+        return SearchSurface(words)
+    }
     public var notes = [String]()
     public var phase: TravelPhase
     public var result = ""

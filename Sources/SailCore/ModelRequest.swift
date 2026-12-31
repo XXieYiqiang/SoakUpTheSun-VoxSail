@@ -88,7 +88,10 @@ enum ModelRequest {
                 if rule.mark { data["requireGraphic"] = true }
                 if trip.selectedSort { instruction += "\n已尝试选排序。必须核实当前选中状态，不能重复切换。" }
             }
-            switch SearchSurface(activeGoal) {
+            if trip.lookupPage != nil, trip.searchSurface(for:activeGoal) == .site {
+                instruction += "\n用户刚进入当前网站，接着在本站搜索。请核对页面和站内搜索框，找不到入口时请用户明确范围，不要重新打开浏览器或转到其他网站。"
+            }
+            switch trip.searchSurface(for:activeGoal) {
             case .site: instruction += "\n在指定网站、应用或文档内部检索，保留当前标签内容。不得把查询发给浏览器地址栏。"
             case .page: instruction += "\n用户只要在当前页面查找文字，不得发起网络检索或更换标签。"
             case .workspace: instruction += "\n限定在指定文档、表格或目录中查找。优先复用当前窗口的查找入口，不向外部网站提交。"

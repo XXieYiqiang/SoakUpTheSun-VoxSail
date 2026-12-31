@@ -153,7 +153,8 @@ enum SpeechLexicon {
         let parts = input.normalized.split { separators.contains($0) || $0.isWhitespace }
         return !parts.isEmpty && parts.allSatisfy { part in
             let word = part.drop(while:filler.contains)
-            return word.isEmpty || ["是","是的","对","对的","好","好的","ok"].contains(String(word))
+            return word.isEmpty || ["是","是的","对的","好的","ok"].contains(String(word)) ||
+                (word.first == "对" || word.first == "好") && word.allSatisfy { $0 == word.first }
         }
     }
     private static let breath = Set("，,、")

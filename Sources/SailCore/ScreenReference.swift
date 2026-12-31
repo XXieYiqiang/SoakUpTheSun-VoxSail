@@ -63,9 +63,15 @@ public enum ScreenReference {
         position(in:command) != nil
     }
     static func position(in command: String) -> String? {
-        let text = command.normalized.trimmingCharacters(in: .punctuationCharacters)
-        guard text.count <= 180,
-              let m = text.captures(#"(?:ok|嗯|哦|好|好的|那|然后|现在|你|我想|请|麻烦|再|就|直接|给我|帮我|帮忙|能不能|先|[,，。]){0,10}(?:打开|点开|点击|点按|双击|选择|进入|切换到|切到|进去|点|选|访问)(?:一下)?(.+)"#)
+        var text = command.normalized.trimmingCharacters(in: .punctuationCharacters)
+        guard text.count <= 180 else { return nil }
+        // Remove only a separate, affirmative response before an ordinal.
+        // Never strip an arbitrary preface or a negative instruction.
+        if let cut = text.firstIndex(where:SpeechLexicon.separators.contains),
+           SpeechLexicon.acknowledgement(String(text[..<cut])) {
+            text = String(text[text.index(after:cut)...])
+        }
+        guard let m = text.captures(#"(?:ok|嗯|哦|好|好的|那|然后|现在|你|我想|请|麻烦|再|就|直接|给我|帮我|帮忙|能不能|先|[,，。]){0,10}(?:打开|点开|点击|点按|双击|选择|进入|切换到|切到|进去|点|选|访问)(?:一下)?(.+)"#)
         else { return nil }
         return isPosition(m[1]) ? m[1] : nil
     }

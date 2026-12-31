@@ -19,6 +19,32 @@ struct SpokenSubject {
               !text.hasAny(["不要","如果","但是","不是","或者","只能","改成","换成","取消"]) else { return nil }
         return text
     }
+    // A correction can replace just the search location. Require a
+    // complete brake, a single bounded place and an empty lookup predicate.
+    // Never treat a free noun, a new value or another verb as a place.
+    static func correctedLocation(_ raw:String) -> String? {
+        guard raw.count <= 100, !Boundary.sensitive(raw), !LiveRevision.literal(raw),
+              !ConversationHistory.privateContent(raw) else { return nil }
+        let text = SpeechLexicon.controlSpelling(raw).trimmingCharacters(in:SpeechLexicon.edge)
+        let syntax = SpeechSyntax(text)
+        guard let brake = syntax.brake, brake.lowerBound == text.startIndex,
+              SpeechLexicon.revisions.contains(String(text[brake])),
+              !syntax.negative, !syntax.reported, !syntax.incompleteQuote, !syntax.literal else { return nil }
+        let rest = text[brake.upperBound...].drop { SpeechLexicon.separators.contains($0) }
+        guard let start = rest.firstIndex(where:{ $0 == "在" || $0 == "从" }) else { return nil }
+        var intro = String(rest[..<start])
+        if intro.hasPrefix("我是") { intro.remove(at:intro.index(after:intro.startIndex)) }
+        guard SpokenContinuation.commandBody(intro[...]).isEmpty,
+              let parts = String(rest[start...]).captures(requests), parts[3].isEmpty,
+              let predicate = Self(parts[2]), predicate.isLookup else { return nil }
+        let prefix = parts[1]
+        for end in prefix.indices.reversed() {
+            if SpokenContinuation.commandBody(prefix[end...]).isEmpty,
+               let place = locationOnly(String(prefix[..<end])) { return place }
+        }
+        return locationOnly(prefix)
+    }
+
     private static func splitLocation(_ text:String) -> (String,String?) {
         guard ExecutionFeatures.scopedLookup else { return (text,nil) }
         if let split = text.range(of:#"[,，、]\s*(?=[在从])"#,options:[.regularExpression,.backwards]),

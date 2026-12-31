@@ -73,6 +73,7 @@ struct SpeechDispatch {
     }
     // Movement elsewhere in the window cannot retire a spoken clause.
     var clickEffect: ClickEffect?
+    var enteredPage: SearchSurface.Page?
     var observedSingleClick:Bool { clickEffect?.observed == true }
     // An exact label can disprove a putative reminder of the final
     // clause. Only a transient button label, never an input field's value.

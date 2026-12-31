@@ -199,6 +199,16 @@ import Foundation
               BrowserClause.completingSearch(words,provider:limits.searchProvider) != nil else { return nil }
         return browser
     }
+    private func lookupPage(_ words:String, policy limits:NavigationPolicy, model:ScreenPlanner?) -> SearchSurface.Page? {
+        guard limits.continuousLive, limits.runsDirectly, policy.continuousLive,
+              let model = model as? ModelPlanner, planner === model, model.isPrivateSession,
+              let click = spokenClick, limits.speechTurn == click.turn + 1,
+              let page = privateDispatch?.enteredPage, page.screen == limits.displayID,
+              ProcessInfo.processInfo.systemUptime - click.began < 30,
+              SearchSurface.unqualified(words) else { return nil }
+        return page
+    }
+
     // Use identical, scoped evidence when predicting and when validating a
     // position. Never carry a search across services, displays or expiry.
     package func positionHint(for model:ScreenPlanner?, display:UInt32?) -> String {
@@ -217,6 +227,8 @@ import Foundation
         guard !running, !rehearsal, policy.allowsLiveShortcut,
               policy.liveCommand != nil, model.isPrivateSession,
               let window = surface as? BrowserChecking else { return false }
+        // A forecast without this receipt would plan a web search.
+        if lookupPage(words,policy:policy,model:model) != nil { return true }
         if preparedSearch(words,policy:policy,model:model) != nil { return true }
         let prior = launchedBrowser.flatMap {
             searchOwner === model && $0.screen == policy.displayID && $0.until >= uptime() ? $0.app : nil
@@ -225,6 +237,8 @@ import Foundation
                                    afterOpening:false) != nil
     }
     public func endConversation() {
+        privateDispatch?.enteredPage = nil
+        trip?.lookupPage = nil
         trip?.preparedQuery = nil
         recentCompletion = nil
         launchedBrowser = nil
@@ -475,6 +489,24 @@ import Foundation
         var interruptedBySpeaker = false
     }
     private var speechHold: SpeechHold?
+    // A destination-only correction cannot provide a query, authorize
+    // a different task or replay a completed search on the same site.
+    package func correctedLookup(_ scope:LiveOperator.ScopeCorrection, turn:Int,
+                                 model:ModelPlanner, display:UInt32?) -> String? {
+        guard scope.confirmed, scope.key.turn == turn, turn > 1, policy.speechTurn == turn - 1,
+              policy.continuousLive, policy.runsDirectly, policy.displayID == display,
+              planner === model, model.isPrivateSession, let trip, trip.id == scope.owner.task,
+              trip.steps.count == scope.owner.step, !surface.inputIsHeld, checkpoint == nil,
+              SearchSurface.unqualified(trip.goal), let clause = BrowserClause(trip.goal),
+              clause.acceptsWebQuery(policy.searchProvider) else { return nil }
+        if !awaitingReplacement(turn:turn) {
+            guard phase == .finished, searchOwner === model, let receipt = recentSearch,
+                  receipt.screen == display, receipt.until >= uptime(), receipt.query == clause.query,
+                  privateDispatch?.task == trip.id, privateDispatch?.turn == turn - 1 else { return nil }
+        }
+        return QueryRepair.replacingLocation(scope.location, in:trip.goal)
+    }
+
     package func awaitingReplacement(turn:Int) -> Bool {
         guard holdingForSpeech, let hold = speechHold, hold.interruptedBySpeaker else { return false }
         return turn == hold.turn || turn == hold.turn + 1
@@ -789,6 +821,7 @@ import Foundation
             supplement(words)
             return
         }
+        let pageScope = lookupPage(words,policy:policy,model:planner)
         let continuationBrowser = preparedSearch(words,policy:policy,model:planner)
         if phase.active && !parkForReplacement() { return }
         cancelWorker()
@@ -849,6 +882,8 @@ import Foundation
         next = .complete
         finding = nil
         trip = Trip(goal: words, mode: self.policy.mode, rehearsal: rehearsal)
+        trip?.lookupPage = pageScope
+        if pageScope != nil { (planner as? ModelPlanner)?.discardPreviews() }
         if let id = trip?.id {
             if let continuationBrowser, let turn = policy.speechTurn {
                 inheritedBrowser = (id,continuationBrowser)
@@ -2833,7 +2868,7 @@ extension Navigator {
     /// saved task or an earlier conversation never authorizes a new send.
     private func prepareLiveOperation(_ current: Trip, token: UUID) async throws -> Bool {
         let following = BrowserClause.followingActivation(current,provider:policy.searchProvider)
-        guard policy.allowsLiveShortcut, let status = policy.liveCommand,
+        guard policy.allowsLiveShortcut, current.lookupPage == nil, let status = policy.liveCommand,
               current.requests == 0 || following != nil, retries == 0,
               current.missingApplication == nil, !current.inspectionOnly, !current.checkingPosition,
               !rehearsal, !hintsOnly, !readOnlyReturn, returning == nil, verifyAfterReturn == nil,
@@ -3346,7 +3381,7 @@ extension Navigator {
                 // the query. A later visual plan may start directly with
                 // typing, omitting the address shortcut altogether.
                 if fromModel, case .text = item.action, lastInput == nil,
-                   SearchSurface(current.goal) == .web, let prior = inheritedBrowser, prior.task == current.id,
+                   current.searchSurface(for:current.goal) == .web, let prior = inheritedBrowser, prior.task == current.id,
                    (1...2).contains(current.steps.count), browser.browserIsFrontmost(prior.app) {
                     var address = PlanItem(.key(try Chord(BrowserNavigation.address.shortcut)))
                     try address.routeBrowserInput(goal:current.goal, in:scene, on:browser, after:nil, preparing:false)
@@ -3355,7 +3390,12 @@ extension Navigator {
                         continue
                     }
                 }
-                if fromModel, SearchSurface(current.goal).excludes(item.action) {
+                if let page = current.lookupPage, current.onlyObservedLatestRequest, item.action.changesDesktop,
+                   !page.matches(scene) || browser.isEmptyBrowserTab(scene) {
+                    throw SailError("刚才打开的网页已变化，请确认要在哪个网站搜索。")
+                }
+                if fromModel, current.searchSurface(for:current.goal).excludes(item.action) ||
+                    current.lookupPage?.excludes(item.action) == true {
                     if trip?.attempts.tried("entry",around:.full,scene:scene) == true {
                         throw SailError("没有找到符合要求的页面搜索入口，未覆盖当前网页。")
                     }
@@ -4680,6 +4720,9 @@ extension Navigator {
             let evidence = SpeechDispatch.ClickEffect.inspect(point,before:updated,after:after,sceneChanged:sceneChanged)
             clickEffect = evidence
             privateDispatch?.clickEffect = evidence
+            if policy.continuousLive, evidence == .page || evidence == .window {
+                privateDispatch?.enteredPage = SearchSurface.Page(after)
+            }
             if evidence == .page || evidence == .window, let goal = trip?.speechCoverage.acted,
                let completed = PlanningFocus.navigation(goal) {
                 trip?.speechCoverage.observedNavigation = completed

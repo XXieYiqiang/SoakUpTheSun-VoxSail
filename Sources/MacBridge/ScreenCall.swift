@@ -55,6 +55,7 @@ public enum DuplexStatus: Sendable {
     package func resolvingSelection(_ text:String) -> String {
         stream?.resolvingSelection(text) ?? text
     }
+    package var admittedScope:LiveOperator.ScopeCorrection? { stream?.admittedScope }
     package var collectingArgument:Bool { stream?.argumentInterval != nil }
     public var awaitingDecision: Bool { conversation?.awaitingDecision == true }
     package var speechTraceID: ((Int) -> UUID?)?
@@ -794,7 +795,10 @@ public enum DuplexStatus: Sendable {
             }
             quietJob?.cancel()
             let checks = stream?.rechecks ?? SpeechRechecks()
-            let valueInterval = stream?.argumentInterval
+            // A growing payload has one deadline. Neither an earlier
+            // lexical check nor a separate quiet notification may release it.
+            let payloadInterval = stream?.payloadInterval
+            let valueInterval = payloadInterval == nil ? stream?.argumentInterval : nil
             quietJob = Task { [weak self] in
                 let start = ContinuousClock.now
                 if let valueInterval {
@@ -824,7 +828,11 @@ public enum DuplexStatus: Sendable {
                 catch { return }
                 guard let self, generation == run, speechTurn == turn else { return }
                 if !voiceContinues { revisit(turn,paused:true,run:run) }
-                do { try await Task.sleep(until: start.advanced(by: SpeechRechecks.quiet), clock:.continuous) }
+                // A fresh, matching end on the local audio clock can
+                // remove the jitter allowance, never the ordinary pause.
+                let matched = payloadInterval != nil && localPause?.matchesSpeech == true
+                let gap = matched ? SpeechRechecks.quiet : payloadInterval ?? SpeechRechecks.quiet
+                do { try await Task.sleep(until: start.advanced(by:gap), clock:.continuous) }
                 catch { return }
                 guard generation == run, speechTurn == turn else { return }
                 let grace = start.advanced(by:checks.followUp)
@@ -837,6 +845,7 @@ public enum DuplexStatus: Sendable {
                 stream?.markQuiet()
                 feedback.quiet(turn)
                 forward(.quiet(turn))
+                if payloadInterval != nil { revisit(turn,paused:true,run:run) }
                 do { try await Task.sleep(until:start.advanced(by:checks.followUp),clock:.continuous) }
                 catch { return }
                 guard !Task.isCancelled, generation == run, speechTurn == turn, state == .sharing else { return }
@@ -913,7 +922,7 @@ public enum DuplexStatus: Sendable {
             }
             defer { admittedReplacementOwner = nil }
             forward(
-                .admitted(n, revision, text, transcript: true, correcting: ConversationCue.hasReplacement(text)),
+                .admitted(n, revision, text, transcript: true, correcting: admittedScope != nil || ConversationCue.hasReplacement(text)),
                 plan: think || nameCheckTurn?.turn == n, timing: ms)
         case .prepare(let n, let words):
             // The prefix has its own source revision. Failure to claim it
@@ -1314,7 +1323,7 @@ public enum DuplexStatus: Sendable {
         timing: Double? = nil, queued: Double? = nil, notify: Bool = true, openingHandled: Bool = false
     ) {
         guard operating, active,
-              let effect = conversation?.ingest(signal, answeringQuestion: lastTask?.2 == .question) else { return }
+              let effect = conversation?.ingest(signal, answeringQuestion: lastTask?.2 == .question, scope:admittedScope) else { return }
         let fromHandoff = stream?.activeDecisionAt != nil
         if let plan, case .reconsider = effect { needsPlanning = plan }
         localTurn?(signal)

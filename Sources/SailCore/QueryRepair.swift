@@ -6,6 +6,15 @@ import Foundation
 enum QueryRepair {
     private static let separators = CharacterSet(charactersIn:"，,。！!；;、—").union(.whitespacesAndNewlines)
     private static let digits = "零〇一二两三四五六七八九十百千万亿0123456789"
+    static func replacingLocation(_ place:String, in prior:String) -> String? {
+        guard SpokenSubject.locationOnly(place) == place, SearchSurface.unqualified(prior),
+              let term = BrowserClause(prior)?.query else { return nil }
+        let goal = place + "搜索" + term
+        guard SearchSurface(goal) == .site, let revised = SpokenSubject.inRequest(goal),
+              revised.location == place, revised.value.utf8.elementsEqual(term.utf8) else { return nil }
+        return goal
+    }
+
     static func replacingArgument(before: Substring, after: Substring) -> String? {
         guard !before.contains(where: { $0.isNewline }), !after.contains(where: { $0.isNewline }) else { return nil }
         let head = String(before).trimmingCharacters(in:separators)

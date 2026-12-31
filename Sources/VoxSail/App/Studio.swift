@@ -1468,8 +1468,20 @@ extension Studio {
             }
             // Keep the full spelling for event correlation. Only the admitted
             // replacement, never its withdrawn prefix, becomes planner input.
-            let replacement = correcting && privatePolicy.continuousLive && nav.phase != .question
-                ? ConversationCue.revisedRequest(heard) : nil
+            let replacement:String?
+            if let scope = call.admittedScope {
+                guard correcting, privatePolicy.continuousLive, let model = call.sessionPlanner,
+                      let revised = nav.correctedLookup(scope,turn:call.speechTurn,model:model,display:call.monitor?.id)
+                else {
+                    voiceHint = "请说完整的搜索位置和搜索词。"
+                    call.report(.withdrawn)
+                    return
+                }
+                replacement = revised
+            } else {
+                replacement = correcting && privatePolicy.continuousLive && nav.phase != .question
+                    ? ConversationCue.revisedRequest(heard) : nil
+            }
             let instruction = !correcting && privatePolicy.continuousLive && nav.phase != .question
                 ? call.resolvingSelection(heard) : (replacement ?? heard)
             let raw = pendingWords(instruction,commit:true,correcting:correcting)

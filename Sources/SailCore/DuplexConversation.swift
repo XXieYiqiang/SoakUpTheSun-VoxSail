@@ -210,6 +210,7 @@ public struct DuplexConversation: Sendable {
     }
 
     package mutating func ingest(_ signal: Signal, answeringQuestion: Bool,
+                                 scope:LiveOperator.ScopeCorrection? = nil,
                                  now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Effect {
         switch signal {
         case .speech(let number):
@@ -340,7 +341,9 @@ public struct DuplexConversation: Sendable {
             if localCut != nil {
                 guard !pendingPause else { return .none }
                 if key == localCut || ConversationCue.cutsLiveInput(text) {
-                    guard correction, ConversationCue.hasReplacement(text) else { return .none }
+                    let scoped = scope.map { $0.confirmed && $0.key == .init(turn:number,revision:revision)
+                        && $0.location == SpokenSubject.correctedLocation(text) } ?? false
+                    guard correction, scoped || ConversationCue.hasReplacement(text) else { return .none }
                 }
             }
             // The server may have scored older spelling while the new

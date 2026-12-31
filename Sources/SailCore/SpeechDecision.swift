@@ -52,6 +52,7 @@ struct SpeechDecision {
         var settling = false
         var varyingObject = false
         var detachedValue = false
+        var streamingLookup = false
         var revising = false
         // Only the verdict on this exact spelling may be delayed. Nil means
         // there is no affirmative result to release at the next quiet gap.
@@ -379,6 +380,20 @@ struct SpeechDecision {
         item.revising = true
         state = .pending(item)
     }
+    // A complete-looking first syllable can still belong to an open
+    // search argument. Bind the pause to the source, including its first
+    // value packet, without delaying independent launch/navigation steps.
+    mutating func trackLookup(_ text:String) {
+        guard case .pending(var item) = state, context.permitsEarlyWork,
+              !item.extending, !context.selecting,
+              let query = SpokenSubject.inRequest(text), query.isLookup, !query.value.isEmpty else { return }
+        let body = String(SpokenContinuation.commandBody(text[...]))
+        guard !LiveRevision.hasFollowup(body), LiveRevision.separatedStep(in:body) == nil else { return }
+        item.detachedValue = true
+        item.streamingLookup = true
+        state = .pending(item)
+    }
+    var streamingLookup: Bool { source?.streamingLookup == true && holdingArgument }
     mutating func trackSearchValue(_ text:String) {
         guard case .pending(var item) = state, context.permitsEarlyWork, !item.extending,
               !context.selecting, BrowserClause.possibleSearchValue(text) != nil else { return }
@@ -395,6 +410,19 @@ struct SpeechDecision {
         return fragment.id
     }
     var progress: Progress { Progress(task:context.task,step:context.step) }
+    mutating func withholdSpelling() {
+        guard case .pending(var item) = state else { return }
+        item.withheld = true
+        state = .collecting(item)
+    }
+    func canCorrectScope(_ signal:LiveDecision.Speech) -> Bool {
+        guard signal.vocabulary == .current, signal.scores.addressed >= 0.9, signal.scores.actionable >= 0.9,
+              signal.revision == .refining || (signal.revision == nil && (signal.stage == .ready || signal.stage == .needsPlan)),
+              case .pending(let item) = state, !item.extending, !context.selecting,
+              context.task != nil, context.step == item.context.step, context.stillOwns(item.context),
+              context.phase.active || context.phase == .finished else { return false }
+        return true
+    }
 
     /// A delegation has no transcript identifier. Require a usable subject
     /// and the task that heard it. An ordinary keyed score can still arrive
@@ -590,9 +618,7 @@ struct SpeechDecision {
         case .verdict(let signal, let text):
             guard case .pending(let source) = state else { return .none }
             if signal?.withholdsAction == true {
-                var held = source
-                held.withheld = true
-                state = .collecting(held)
+                withholdSpelling()
                 return .collect
             }
             guard let signal, Self.directed(signal), !text.trimmed.isEmpty else { return .decline }

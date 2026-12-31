@@ -13,6 +13,14 @@ struct SpeechCadence {
     private var lastWord: ContinuousClock.Instant?
     private var voiced = Duration.zero
     private var revised = false
+    private var longestDelivery = Duration.zero
+
+    // A missing transcript packet is not a microphone pause. Bound the
+    // extra wait to one speech review and forget it on the next breath.
+    var payloadInterval: Duration {
+        let allowance = min(argumentInterval, LiveOperator.handoffWait / 2)
+        return min(.milliseconds(1500), max(SpeechRechecks.quiet, longestDelivery + allowance))
+    }
 
     mutating func append(start: Int?, end: Int?, at now: ContinuousClock.Instant,
                          boundary: Bool, punctuation: Bool) {
@@ -36,6 +44,10 @@ struct SpeechCadence {
             voice = nil
             intervals.removeAll(keepingCapacity:true)
             return
+        }
+        if let voice, let start, end > voice.end, start >= voice.end,
+           start - voice.end <= SpeechRechecks.quietMS {
+            longestDelivery = max(longestDelivery, voice.arrival.duration(to:now))
         }
         if let voice, end > voice.end, end - voice.end <= SpeechRechecks.quietMS {
             if intervals.count == 5 { intervals.removeFirst() }

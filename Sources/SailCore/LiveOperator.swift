@@ -77,6 +77,7 @@ public struct LiveOperator {
         if previous.task != task || previous.step != step || !automatic || reviewing ||
             [.paused,.stopped,.failed,.approval,.guiding,.question].contains(phase) {
             motionOwner = nil
+            pendingScope = nil
         }
         if envelope.awaitingCoverage && (previous.task != task || step < previous.step || reviewing ||
             !automatic || [.failed,.paused,.stopped,.approval,.guiding].contains(phase)) {
@@ -204,7 +205,11 @@ public struct LiveOperator {
     private var observedPause: SpeechKey?
     private var previewed: SpeechKey?
     private var cadence = SpeechCadence()
+    package var payloadInterval: Duration? {
+        !quiet && speech.streamingLookup ? cadence.payloadInterval : nil
+    }
     package var argumentInterval: Duration? {
+        if let payloadInterval { return payloadInterval }
         guard speech.holdingArgument else { return nil }
         // With no leading verb there is no packet history for the new
         // breath yet. Don't submit a lone initial syllable as a full term.
@@ -220,7 +225,7 @@ public struct LiveOperator {
         return followsSearchLead && words.trimmed.count <= 2 ? max(.milliseconds(340),gap) : gap
     }
     package mutating func closeArgument(for number:Int) -> Effect {
-        guard ready, !closed, turn == number, speech.holdingArgument,
+        guard ready, !closed, turn == number, speech.holdingArgument, payloadInterval == nil,
               let key = speech.id, key.revision == revision else { return .none }
         // Only this spelling's own affirmative decision can release it.
         // If still in transit the normal route will see the elapsed gap.
@@ -403,6 +408,7 @@ public struct LiveOperator {
         // Repeated user touches cannot downgrade a still-pending stop.
         let stopped = stopping || handback?.stopping == true
         handback = Handback(at: now, uptime: uptime, stopping: stopped)
+        lastLookup = nil
         invalidate()
         words = ""
         quiet = true
@@ -497,6 +503,27 @@ public struct LiveOperator {
     package var pendingLookupReference:Bool {
         quiet && addressedDraft && words == directed && referencedTopic != nil
     }
+    // The location has no executable object of its own. The navigator
+    // must bind it to the preceding lookup on the exact same task.
+    package struct ScopeCorrection {
+        let owner:SpeechDecision.Progress
+        let location:String
+        let key:SpeechDecision.Key
+        var confirmed:Bool
+    }
+    private var lastLookup: (turn:Int, at:ContinuousClock.Instant)?
+    private var pendingScope:ScopeCorrection?
+    package private(set) var admittedScope:ScopeCorrection?
+
+    private mutating func finishScope() -> Effect {
+        guard quiet, let scope = pendingScope, scope.confirmed,
+              scope.owner == speech.progress, scope.key == speech.collectingID,
+              scope.key.turn == turn, scope.key.revision == revision else { return .none }
+        let accepted = admitted(think:true)
+        if case .admit = accepted { admittedScope = scope }
+        return accepted
+    }
+
     // A rejected interjection is not part of the goal. Carry only a
     // relationship, never the text, through the next adjacent noun.
     private var repairLink:(owner:UUID,cue:RepairCue)?
@@ -570,6 +597,9 @@ public struct LiveOperator {
         addressedDraft = true
         admittedPrefix = words
         committed = words
+        if let lastInput, vocabulary == .current, SearchSurface.unqualified(words) {
+            lastLookup = (turn,lastInput)
+        } else { lastLookup = nil }
         motionOwner = nil
         envelope.admit(words,owner:speech.progress.task)
         if SpokenContinuation.slot(words) != nil { argumentHead = words }
@@ -636,7 +666,9 @@ public struct LiveOperator {
     // An addressed request can get another look even below the immediate
     // threshold. Never turn an unscored change or an explicit wait into input.
     public mutating func reconsiderSpeech(for number:Int, paused:Bool) -> Effect {
-        guard ready, !closed, number == turn, !envelope.awaitingCoverage else { return .none }
+        guard ready, !closed, number == turn, !envelope.awaitingCoverage,
+              payloadInterval == nil else { return .none }
+        if pendingScope != nil { return finishScope() }
         // A general early look must not overtake the argument timer of
         // an action already in progress. Explicitly completed clauses do
         // not reach this state.
@@ -799,6 +831,8 @@ public struct LiveOperator {
                                          requestPrefix:prefix)
     }
     public mutating func invalidate() {
+        pendingScope = nil
+        admittedScope = nil
         motionOwner = nil
         topic = nil
         subjectContext = nil
@@ -846,7 +880,7 @@ public struct LiveOperator {
     // Bind the notification to that exact outstanding spelling, even if
     // the original transcript token has already been consumed.
     private var canPairHandoff:Bool {
-        guard vocabulary == .current, addressedDraft, words == directed,
+        guard vocabulary == .current, payloadInterval == nil, addressedDraft, words == directed,
               committed.isEmpty, leadingContext.isEmpty, repairLink == nil,
               let key = speech.id, key.turn == turn, key.revision == revision,
               !LiveRevision.literal(words), !ConversationCue.cutsLiveInput(words) else { return false }
@@ -868,6 +902,11 @@ public struct LiveOperator {
             guard let anchor = handoff.anchor, let key = handoff.transcript,
                   now < handoff.deadline, key.turn == turn, anchor.owner == speech.progress else { return .none }
             speechPace.record(started.duration(to:now))
+            if let scope = pendingScope, key == scope.key, anchor.revision == revision,
+               anchor.words.utf8.elementsEqual(words.utf8), scope.owner == anchor.owner {
+                pendingScope?.confirmed = true
+                return finishScope()
+            }
             if case .target(.spokenGoal) = answer { plan = true } else { plan = false }
             if key == speech.id, anchor.revision == revision, anchor.span == .whole,
                anchor.words.utf8.elementsEqual(words.utf8), canPairHandoff {
@@ -1033,6 +1072,22 @@ public struct LiveOperator {
         for id in equivalentIDs { versions.removeValue(forKey:id) }
         equivalentIDs.removeAll()
         scores = result?.scores
+        if automaticAfterPause, let lastLookup, lastLookup.turn + 1 == turn,
+           lastLookup.at.duration(to:now) < Self.chatterLifetime,
+           let result, speech.canCorrectScope(result), committed.isEmpty, leadingContext.isEmpty,
+           !envelope.awaitingCoverage, let key = speech.id, key.revision == revision,
+           let place = SpokenSubject.correctedLocation(words) {
+            // A refining score alone never authorizes a correction. A
+            // separate positive voice route must claim this exact revision.
+            speech.withholdSpelling()
+            pendingScope = ScopeCorrection(owner:speech.progress,location:place,key:key,
+                                           confirmed:result.revision == nil)
+            routingReason = "scopeCorrection"
+            cancelHandoff()
+            addressedDraft = false
+            versions.removeAll()
+            return finishScope()
+        }
         if let result, result.withholdsAction {
             // Preserve the media cursor for the next packet, but retire
             // every older spelling and any unkeyed delegation at this one.
@@ -1417,6 +1472,8 @@ public struct LiveOperator {
                 }
                 self.resumeSpelling = nil
             }
+            pendingScope = nil
+            admittedScope = nil
             revision += 1
             envelope.append(turn:turn,revision:revision,delta:delta,end:e.end_ms,at:now,
                             source:e.event_id,start:e.start_ms)
@@ -1483,6 +1540,9 @@ public struct LiveOperator {
                         LiveRevision.linkedClause(String(words.dropFirst(committed.count))) != nil
                     if !independent { speech.trackRevision() }
                 }
+                if vocabulary == .current, committed.isEmpty, carry.isEmpty, leadingContext.isEmpty {
+                    speech.trackLookup(words)
+                }
                 if !LiveRevision.hasFollowup(words) {
                     speech.trackArgument(words,after:previous)
                 } else if !committed.isEmpty, !LiveRevision.literal(words),
@@ -1547,12 +1607,13 @@ public struct LiveOperator {
                 seen.insert("delegation/" + d.id).inserted
             else { return .none }
             guard decisions else { return .delegation(d.id) }
-            let key = speech.id
+            let scope = pendingScope?.key
+            let key = scope ?? speech.id
             let relation: SpeechDecision.Relation?
             let expiry: ContinuousClock.Instant?
             if key != nil {
                 // An expired spelling never becomes a screen observation.
-                let paired:SpeechDecision.Relation? = canPairHandoff ? .continuation : nil
+                let paired:SpeechDecision.Relation? = scope != nil || canPairHandoff ? .continuation : nil
                 guard let kind = paired ?? speech.handoffRelation(words,extending:admittedPrefix != nil),
                       let end = cadence.speechExpiry(for:kind), now < end else { return .none }
                 relation = kind
@@ -1570,7 +1631,7 @@ public struct LiveOperator {
                 expiry = nil
             }
             let anchor: VoiceAnchor?
-            let matched:SpeechDecision.SpokenStart? = canPairHandoff ? .whole : nil
+            let matched:SpeechDecision.SpokenStart? = scope != nil || canPairHandoff ? .whole : nil
             if let key, let lastInput, key.turn == turn, vocabulary != .legacy,
                let span = matched ?? speech.spokenStart(words) {
                 if vocabulary == .current, let previous = pending, previous.transcript == key,
