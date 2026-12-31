@@ -436,6 +436,15 @@ struct LiveInputTiming {
     struct Pause {
         let time: TimeInterval
         let matchesSpeech: Bool
+        let onset: TimeInterval
+        let lastSample: TimeInterval
+
+        // A slow planner can outlive the last recognition hypothesis.
+        // Prove the same uninterrupted silence with fresh microphone data.
+        func current(for start:TimeInterval, now:TimeInterval) -> Bool {
+            onset == start && matchesSpeech && time > start && lastSample >= time &&
+                (0...0.18).contains(now - lastSample)
+        }
     }
     func pause(onset:TimeInterval, span:TimeInterval, now:TimeInterval) -> Pause? {
         guard let lastRun, let lastSlice, let lastActive, onset == lastRun,
@@ -445,7 +454,8 @@ struct LiveInputTiming {
         // A later spoken clause, missing beginning or media clock drift
         // leaves the regular transcript-tail deadline in charge.
         guard abs(difference) <= 0.6 else { return nil }
-        return Pause(time:lastActive, matchesSpeech:(-0.38...0.20).contains(difference))
+        return Pause(time:lastActive, matchesSpeech:(-0.38...0.20).contains(difference),
+                     onset:onset,lastSample:lastSlice)
     }
 
     mutating func sent(oldest:TimeInterval, began:TimeInterval, finished:TimeInterval, depth:Int) {

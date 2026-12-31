@@ -586,7 +586,8 @@ public struct LiveOperator {
         // prepare the picture without buying a new request per syllable.
         return OpenSpeech(task:owner,step:speech.progress.step,turn:turn,revision:revision,
                           words:words,prefix:committed,quiet:quiet,awaitingVerdict:modelStream && scores == nil,
-                          retainOnly:modelStream && !quiet && scores != nil)
+                          retainOnly:modelStream && !quiet && scores != nil,
+                          continuity:modelStream && !quiet ? timeline.continuity : nil)
     }
 
     package mutating func acceptOpen(_ reading:OpenTaskReading, for claim:OpenSpeech) -> Effect {

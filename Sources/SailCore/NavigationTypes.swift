@@ -594,16 +594,34 @@ public struct NavigationPolicy: Sendable {
     var evidence: SpeechRequest?
     var assessment: ConversationCoordinator.Assessment?
     var needsAssignment: Bool { assessment != nil }
+    var modelDirected: Bool { continuousLive && runsDirectly && evidence != nil }
 
+    func recognizesApplication(_ name:String,in source:String) -> Bool {
+        guard Boundary.permitsAppName(name), liveApplicationNames.contains(name.normalized),
+              let match = source.range(of:name,options:[.literal,.caseInsensitive]) else { return false }
+        // Do not let a shorter app claim the beginning of another name.
+        let tail = String(source[match.lowerBound...]).normalized
+        let key = name.normalized
+        return !liveApplicationNames.contains { $0.count > key.count && $0.hasPrefix(key) && tail.hasPrefix($0) }
+    }
 
     /// An explicit screen handoff owns the next decision. Preview filtering,
     /// initial dispatch and a revised utterance must agree on this boundary.
     var allowsNativeOpening: Bool {
-        !needsAssignment && evidence?.purpose != .observe && runsDirectly && localIntents && !preferPlanner &&
+        !modelDirected && !needsAssignment && evidence?.purpose != .observe && runsDirectly && localIntents && !preferPlanner &&
             (!continuousLive || (!visualIntent && visualOpening == nil && planningRoute != .visual && planningRoute != .parallel))
     }
 
     var allowsLiveShortcut: Bool { continuousLive && allowsNativeOpening }
+
+    // Compatibility for a whole native command when the wire supplies
+    // no route. A keyed tool, screen or parallel decision always wins.
+    var allowsWholeCommand: Bool {
+        guard modelDirected, modelReady, localIntents, !preferPlanner, !needsAssignment,
+              !visualIntent, visualOpening == nil, planningRoute == .automatic,
+              let evidence, evidence.route == .automatic else { return false }
+        return evidence.purpose == .plan || evidence.purpose == .extend
+    }
 
     /// Local speech identity, never included in provider prompts.
     package var speechTurn: Int?

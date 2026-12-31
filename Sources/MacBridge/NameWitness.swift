@@ -7,7 +7,39 @@ import SailCore
 /// spelling is evidence of uncertainty only when the same, unambiguous
 /// context encloses both values. The local candidate never leaves here.
 enum SpellingComparison {
-    static func disputes(_ value:String, in words:String, local:String) -> Bool {
+    typealias Sample = (words:String, start:Double, end:Double, stable:Bool)
+
+    struct Observations {
+        private(set) var previous:Sample?
+        private(set) var latest:Sample?
+
+        mutating func receive(_ words:String,start:Double,end:Double,final:Bool) {
+            // Formatting updates over the same samples replace that reading.
+            // They neither prove agreement nor evict the preceding interval.
+            if let current = latest, !final, current.start == start, current.end <= end {
+                if current.end < end { previous = current }
+            } else { previous = nil }
+            let stable = final || (previous?.words == words && previous?.start == start)
+            latest = (words,start,end,stable)
+        }
+    }
+
+    // A decoder can keep extending the sentence long after a disputed word
+    // stopped changing. Compare only the independently delimited value in
+    // successive observations. Neither spelling can authorize an action.
+    static func disputes(_ value:String, in words:String, latest:Sample, previous:Sample?,
+                         origin:Double, onset:Double, pause:LiveInputTiming.Pause, now:Double) -> Bool {
+        guard pause.current(for:onset,now:now), latest.end > latest.start,
+              abs(origin + latest.start - onset) < 0.45,
+              origin + latest.end >= pause.time - 0.32,
+              origin + latest.end <= now else { return false }
+        if latest.stable { return disputes(value,in:words,local:latest.words) }
+        guard let previous, previous.start == latest.start, previous.end > previous.start,
+              previous.end < latest.end, origin + previous.end >= pause.time - 0.32 else { return false }
+        return disputes(value,in:words,local:latest.words,corroborating:previous.words)
+    }
+
+    static func disputes(_ value:String, in words:String, local:String, corroborating:String? = nil) -> Bool {
         guard (2...32).contains(value.count), value.allSatisfy(\.isLetter),
               words.count <= 240, local.count <= 240,
               let range = words.range(of:value,options:.literal),
@@ -33,7 +65,12 @@ enum SpellingComparison {
         }
         guard let heard = slot(context(words[...])), heard.elementsEqual(value),
               let other = slot(context(local[...])), other.allSatisfy(\.isLetter) else { return false }
-        return String(heard).lowercased() != String(other).lowercased()
+        guard String(heard).lowercased() != String(other).lowercased() else { return false }
+        if let corroborating {
+            guard corroborating.count <= 240, let earlier = slot(context(corroborating[...])),
+                  earlier.elementsEqual(other) else { return false }
+        }
+        return true
     }
 }
 
@@ -77,7 +114,7 @@ struct LocalPreparationClock {
     private var feed: AsyncStream<MonoConverter.Block>.Continuation?
     private var worker: Task<Void,Never>?
     private var origin: TimeInterval?
-    private var latest: (words:String, start:Double, end:Double, stable:Bool)?
+    private var observations = SpellingComparison.Observations()
     private var live = false
     private var pulse = LocalPreparationClock()
     private var notify: (@MainActor (LocalPreparationClock.Pulse?) -> Void)?
@@ -113,8 +150,7 @@ struct LocalPreparationClock {
                     try await unit.segments { [weak self] text,start,end,final in
                         guard let self, self.live, start.isFinite, end.isFinite,
                               end > start, text.count <= 240 else { return }
-                        let stable = final || (self.latest?.words == text && self.latest?.start == start)
-                        self.latest = (text,start,end,stable)
+                        self.observations.receive(text,start:start,end:end,final:final)
                         if let origin = self.origin, let notify = self.notify,
                            !text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
                            let signal = self.pulse.accept(start:origin+start,end:origin+end,
@@ -161,7 +197,7 @@ struct LocalPreparationClock {
     private func begin(at value: Double) { if live { origin = value } }
 
     func aligned(onset:Double?, span:Double?) -> String? {
-        guard live, let origin, let onset, let span, let latest, latest.stable,
+        guard live, let origin, let onset, let span, let latest = observations.latest, latest.stable,
               abs(origin + latest.start - onset) < 0.45,
               abs(origin + latest.end - onset - span) < 0.32,
               (0...3).contains(ProcessInfo.processInfo.systemUptime - (origin + latest.end))
@@ -173,12 +209,10 @@ struct LocalPreparationClock {
     // the Live transcript. Require a separately measured pause matching
     // this exact onset and end before discounting that silence.
     func disputes(_ value:String, in words:String, onset:Double, pause:LiveInputTiming.Pause) -> Bool {
-        guard live, let origin, let latest, latest.stable, pause.matchesSpeech,
-              abs(origin + latest.start - onset) < 0.45,
-              origin + latest.end >= pause.time - 0.32,
-              (0...3).contains(ProcessInfo.processInfo.systemUptime - (origin + latest.end))
-        else { return false }
-        return SpellingComparison.disputes(value,in:words,local:latest.words)
+        guard live, let origin, let latest = observations.latest else { return false }
+        return SpellingComparison.disputes(value,in:words,latest:latest,previous:observations.previous,
+                                          origin:origin,onset:onset,pause:pause,
+                                          now:ProcessInfo.processInfo.systemUptime)
     }
 
     func close() {
@@ -191,7 +225,7 @@ struct LocalPreparationClock {
         feed = nil
         worker?.cancel()
         worker = nil
-        latest = nil
+        observations = SpellingComparison.Observations()
         origin = nil
     }
 }

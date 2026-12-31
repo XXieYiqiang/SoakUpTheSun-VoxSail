@@ -1418,7 +1418,8 @@ extension ModelPlanner {
         try Task.checkCancellation()
         let answer = try await requestTool(request)
         try Task.checkCancellation()
-        let proposed = LocalIntent.decode(answer.content, source:words, preferred:preferred)
+        let proposed = LocalIntent.decode(answer.content,source:words,preferred:preferred,
+                                          modelDirected:isPrivateSession && current?.voiceView != nil)
         return launchOnly && proposed.isSearch ? .screen : proposed
     }
 }

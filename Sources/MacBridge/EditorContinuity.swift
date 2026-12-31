@@ -30,7 +30,7 @@ extension MacSurface: NavigationTargetChecking {
         case .click(let point,.single):
             let location = frame.monitor.position(point)
             guard bounds.contains(location), owned(location) else { return nil }
-            func hit() -> (AXUIElement,CGRect,String)? {
+            func hit() -> (AXUIElement,CGRect,String,Bool)? {
                 let app = AXUIElementCreateApplication(focus.process)
                 AXUIElementSetMessagingTimeout(app,0.025)
                 var found:AXUIElement?
@@ -42,12 +42,18 @@ extension MacSurface: NavigationTargetChecking {
                       [kAXDisclosureTriangleRole,kAXRadioButtonRole].contains(role),
                       AccessibilityProbe.attribute(node,kAXEnabledAttribute) as? Bool == true,
                       case .bounds(let rect) = AccessibilityProbe.frame(of:node), rect.contains(location) else { return nil }
-                return (node,rect,role)
+                // The same object can already have been toggled by another
+                // input. Only retain controls with a readable binary state.
+                let expanded = role == kAXDisclosureTriangleRole
+                    ? AccessibilityProbe.attribute(node,kAXExpandedAttribute) as? NSNumber : nil
+                guard let state = expanded ?? (AccessibilityProbe.attribute(node,kAXValueAttribute) as? NSNumber),
+                      state.doubleValue == 0 || state.doubleValue == 1 else { return nil }
+                return (node,rect,role,state.boolValue)
             }
-            guard let (control,rect,role) = hit() else { return nil }
+            guard let (control,rect,role,state) = hit() else { return nil }
             return {
-                guard owned(location), let (now,area,kind) = hit() else { return false }
-                return CFEqual(control,now) && rect == area && role == kind
+                guard owned(location), let (now,area,kind,value) = hit() else { return false }
+                return CFEqual(control,now) && rect == area && role == kind && state == value
             }
         default: return nil
         }

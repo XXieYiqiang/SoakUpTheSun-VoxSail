@@ -303,15 +303,18 @@ import Foundation
         var renewedDispatch: UUID?
         var openTurn: UUID?
         var unresolvedSpeech: UUID?
+        var continuity: SpeechTimeline.Continuity?
         var unreviewedTurn: Int?
         var reviewedOutput = false
 
         func admit(_ turn:Int?, task:UUID, worker:UUID) {
+            continuity = nil
             revision &+= 1
             speechAdmission = turn.map { (task,worker,$0) }
         }
 
         func hearing(task:UUID, turn:Int) {
+            continuity = nil
             revision &+= 1
             unresolvedSpeech = task
             unreviewedTurn = turn
@@ -319,6 +322,7 @@ import Foundation
         }
 
         func resolve() {
+            continuity = nil
             unresolvedSpeech = nil
             unreviewedTurn = nil
             reviewedOutput = false
@@ -952,7 +956,7 @@ import Foundation
         var words = request.trimmed
         guard !words.isEmpty else { return }
         pruneTasks()
-        let liveEvidence = policy.continuousLive && policy.runsDirectly && policy.evidence != nil
+        let liveEvidence = policy.modelDirected
         let voiceEntry = spoken && !liveEvidence ? SpokenForm(words) : nil
         let change = liveEvidence ? nil :
             voiceEntry.flatMap { $0.replacement ? TaskChange.begin($0.request) : nil }
@@ -976,7 +980,7 @@ import Foundation
             if phase.active { pause(SpokenForm.guidance) } else { transition(.failed, SpokenForm.guidance) }
             return
         }
-        if phase == .paused, ConversationCue.recognize(words) == .resume {
+        if !liveEvidence, phase == .paused, ConversationCue.recognize(words) == .resume {
             resume()
             return
         }
@@ -984,7 +988,9 @@ import Foundation
             restoreTask(reference, request: words, policy: policy, service: planner)
             return
         }
-        let cue = ConversationCue.recognize(words)
+        // Live control events (including a stop) are handled at ingress.
+        // Never turn a keyed model request into a local approval or macro.
+        let cue = liveEvidence ? nil : ConversationCue.recognize(words)
         if cue == .stop || cue == .decline {
             stop()
             return
@@ -1006,8 +1012,8 @@ import Foundation
             supplement(words)
             return
         }
-        let pageScope = lookupPage(words,policy:policy,model:planner)
-        let continuationBrowser = preparedSearch(words,policy:policy,model:planner)
+        let pageScope = liveEvidence ? nil : lookupPage(words,policy:policy,model:planner)
+        let continuationBrowser = liveEvidence ? nil : preparedSearch(words,policy:policy,model:planner)
         if phase.active && !parkForReplacement() { return }
         cancelWorker()
         updateResultVisibility(relationship, newTask: true)
@@ -1057,7 +1063,7 @@ import Foundation
             policy.mode != .coach && (planner as? ModelPlanner)?.isPrivateSession == true
         let protectedSearch = !policy.continuousLive && policy.runsDirectly && policy.localIntents &&
             !policy.preferPlanner && !rehearsal && voiceEntry == nil && surface is any BrowserTabRouting
-        let clause = browserTools || protectedSearch || policy.liveCommand != nil ? BrowserClause(words) : nil
+        let clause = browserTools || protectedSearch || (!liveEvidence && policy.liveCommand != nil) ? BrowserClause(words) : nil
         let recentOpening = launchedBrowser.flatMap {
             searchOwner === planner && $0.screen == policy.displayID && $0.until >= uptime() ? $0.app : nil
         }
@@ -1067,7 +1073,7 @@ import Foundation
             previous = recentOpening
         } else { previous = nil }
         inheritedBrowser = nil
-        if !ScreenReference.needsScreen(words) { endConversation() }
+        if liveEvidence || !ScreenReference.needsScreen(words) { endConversation() }
         else { launchedBrowser = nil }
         pending = []
         fromModel = false
@@ -1092,7 +1098,7 @@ import Foundation
         trip?.planFirst = policy.visualIntent && (planner as? ModelPlanner)?.isPrivateSession == true
         do {
             let early: LiveOpening?
-            if policy.allowsNativeOpening,
+            if policy.allowsNativeOpening || policy.allowsWholeCommand,
                (planner as? ModelPlanner)?.isPrivateSession == true, voiceEntry == nil {
                 early = LiveOpening.match(words, names: policy.liveApplicationNames)
             } else { early = nil }
@@ -1119,7 +1125,7 @@ import Foundation
                     inheritedBrowser = (id,request.browser)
                 }
                 pending = [item]
-            } else if let browser = policy.focusBrowser, policy.continuousLive, policy.runsDirectly,
+            } else if !liveEvidence, let browser = policy.focusBrowser, policy.continuousLive, policy.runsDirectly,
                SpokenContinuation.opensSearchField(words) {
                 self.policy.focusBrowser = nil
                 openTurn = trip?.id
@@ -1255,13 +1261,29 @@ import Foundation
         return phase == .paused
     }
 
+    // Entering the driver is not a receipt. A first pointer gesture can
+    // still be revoked while the cursor approaches its target. Require the
+    // active lease and a driver that checks admission before posting.
+    private var unpostedGesture: Bool {
+        guard phase == .performing, awaitingPartial, !awaitingScreenAfterInput, inserted == 0,
+              policy.modelDirected, fromModel, let trip, trip.steps.isEmpty,
+              let sent = privateDispatch, sent.worker == run, sent.task == trip.id, sent.step == 1,
+              let moment = sent.moment, moment.first == nil, moment.permitsFirstInput != nil,
+              session.actions.owns(sent.id), !surface.inputIsHeld,
+              case .direct(let item) = pending.first else { return false }
+        switch item.action {
+        case .click(_, .single), .scroll(_, .some): return true
+        default: return false
+        }
+    }
+
     /// Only a superseded, unissued voice draft can be reactivated by an
     /// equivalent admission. Keyboard input and an explicit pause never
     /// grant that permission.
     public func holdForRevision(of id: UUID) {
         guard trip?.id == id, (planner as? ModelPlanner)?.isPrivateSession == true,
               running, ![.approval, .question, .guiding].contains(phase) else { return }
-        awaitingSpeechRevision = !awaitingPartial && !awaitingScreenAfterInput
+        awaitingSpeechRevision = (!awaitingPartial || unpostedGesture) && !awaitingScreenAfterInput
         pause(awaitingSpeechRevision ? "正在听补充…" : "上一步可能已发出，请核对结果。")
     }
 
@@ -1289,7 +1311,7 @@ import Foundation
         guard let trip, trip.id == id, turn > 0, !staleSpeech(turn, for: id),
               policy.continuousLive, policy.runsDirectly, (planner as? ModelPlanner)?.isPrivateSession == true,
               running, checkpoint == nil, [.preparing, .reading, .planning, .verifying, .waiting, .performing].contains(phase),
-              !awaitingPartial, !issuedLastControl, interruptedAction == nil, held == nil,
+              !awaitingPartial || unpostedGesture, !issuedLastControl, interruptedAction == nil, held == nil,
               !surface.inputIsHeld, !readOnlyReturn, typing == nil, draftCompletion == nil,
               spokenForm == nil, returning == nil, verifyAfterReturn == nil else { return false }
         if let hold = speechHold {
@@ -1327,7 +1349,7 @@ import Foundation
             fromModel = true
             next = .observe
         }
-        let wasSending = phase == .performing && awaitingPartial && liveOperation == nil
+        let wasSending = phase == .performing && awaitingPartial && liveOperation == nil && !unpostedGesture
         let didType = inserted
         let unfinished = wasSending ? writingNow?.interrupted(after: didType) : nil
         let delivered = awaitingScreenAfterInput
@@ -1685,6 +1707,11 @@ import Foundation
         }
     }
     private func cancelWorker() {
+        if unpostedGesture {
+            awaitingPartial = false
+            privateDispatch = nil
+            firstDispatchAt = nil
+        }
         session.actions.interrupt()
         closeOpenTask()
         speechHold = nil
@@ -2091,8 +2118,9 @@ extension Navigator {
            !BrowserSearch.Browser.allCases.contains(where:{ window.browserIsFrontmost($0) }) {
             throw SailError("刚才的浏览器窗口已关闭，原结果不在前台。请先恢复结果页或指定要重新搜索的内容。")
         }
-        let relativeTarget = !trip.inspectionOnly && ScreenReference.needsScreen(trip.goal)
-        let asksAboutScreen = DeviceDialogue().interpret(trip.goal) == .look
+        let routed = policy.modelDirected
+        let relativeTarget = !routed && !trip.inspectionOnly && ScreenReference.needsScreen(trip.goal)
+        let asksAboutScreen = !routed && DeviceDialogue().interpret(trip.goal) == .look
         let browserClause = !policy.continuousLive && !policy.preferPlanner && (planner as? ModelPlanner)?.isPrivateSession == true
             ? BrowserClause(trip.goal) : nil
         let browserTool = browserClause?.browser != nil && trip.recheckIntent
@@ -2121,7 +2149,7 @@ extension Navigator {
         // instruction only. Both lanes have the same single input consumer.
         let liveTool = !policy.needsAssignment && policy.continuousLive && policy.runsDirectly && policy.planningRoute.text &&
             !awaitingPartial && !awaitingScreenAfterInput && interruptedAction == nil &&
-            !Boundary.sensitive(trip.goal) && !LocalIntent.isAsideOrRefusal(trip.goal)
+            !Boundary.sensitive(trip.goal) && (routed || !LocalIntent.isAsideOrRefusal(trip.goal))
         if !policy.continuousLive || liveTool, !trip.inspectionOnly, policy.visualOpening == nil,
            !relativeTarget, !asksAboutScreen, !guidedByScreen, policy.localIntents, needsIntent,
            trip.steps.isEmpty || afterLaunch, !rehearsal, !hintsOnly,
@@ -2148,8 +2176,8 @@ extension Navigator {
                policy.runsDirectly, policy.cadence.pipeline, local.canOverlapIntent,
                trip.steps.isEmpty, trip.requests + 2 <= policy.requests,
                local.privateAnchor(on:display)?.image != nil, browserClause?.browser == nil,
-               BrowserClause.opening(trip.goal) == nil, !Boundary.sensitive(trip.goal),
-               !LocalIntent.isAsideOrRefusal(trip.goal), !policy.preferPlanner {
+               routed || BrowserClause.opening(trip.goal) == nil, !Boundary.sensitive(trip.goal),
+               routed || !LocalIntent.isAsideOrRefusal(trip.goal), !policy.preferPlanner {
                 concurrentIntent = local
             } else {
                 transition(.planning, local.isPrivateSession ? "正在判断任务" : "本机千问正在理解任务，不读取屏幕")
@@ -2172,7 +2200,7 @@ extension Navigator {
                     next = .complete
                     return
                 }
-                if intent == .clarify, !local.isPrivateSession {
+                if intent == .clarify, routed || !local.isPrivateSession {
                     throw SailError("还不能确定你要做什么。请补充目标或要执行的动作。")
                 }
                 guard trip.requests + 1 < policy.requests else { throw SailError("本次任务还需要一步看屏规划，已达到请求上限。") }
@@ -3123,8 +3151,9 @@ extension Navigator {
     /// Only a matching Live verdict can activate a shortcut. A preview, a
     /// saved task or an earlier conversation never authorizes a new send.
     private func prepareLiveOperation(_ current: Trip, token: UUID) async throws -> Bool {
+        guard policy.allowsLiveShortcut || policy.allowsWholeCommand else { return false }
         let following = BrowserClause.followingActivation(current,provider:policy.searchProvider)
-        guard policy.allowsLiveShortcut, current.lookupPage == nil, let status = policy.liveCommand,
+        guard current.lookupPage == nil, let status = policy.liveCommand,
               !current.hasPlanRequests || following != nil, retries == 0,
               current.missingApplication == nil, !current.inspectionOnly, !current.checkingPosition,
               !rehearsal, !hintsOnly, !readOnlyReturn, returning == nil, verifyAfterReturn == nil,
@@ -3184,6 +3213,14 @@ extension Navigator {
         guard let command = LiveCommand.opening(operationWords, in:window, previous:previous,
                                                 provider:policy.searchProvider, afterOpening:joined != nil || !current.steps.isEmpty),
               case .direct(let item) = command.instruction else { return false }
+        if policy.modelDirected {
+            switch item.action {
+            case .scroll where current.steps.isEmpty: break
+            case .webSearch where current.liveOpening != nil && command.requiredBrowser != nil &&
+                current.steps.count == 1 && command.completedSearchClause == nil: break
+            default: return false
+            }
+        }
         if !command.canDispatch(state, unresolved: unresolvedSpeech == current.id) {
             // A named application can open while speech is still growing.
             // Reserve the literal payload for the final accepted spelling.
@@ -3609,6 +3646,11 @@ extension Navigator {
                 // replacement before a payload reaches the input driver.
                 let talking = speakingForTask?(current.id) == true && policy.liveCommand?(spoken) != .ready
                 var needsEnd = talking && InputDependency.needsEnd(item.action,spoken:spoken)
+                if talking, case .launch(let name) = item.action {
+                    // Early activation needs a model-selected destination
+                    // grounded in both the source and the application list.
+                    needsEnd = !policy.recognizesApplication(name,in:spoken)
+                }
                 if talking, case .click = item.action {
                     // A very fast planner can return before a second
                     // syllable. A generic click has no verifiable role
@@ -3622,13 +3664,17 @@ extension Navigator {
                     }
                     needsEnd = earlyTarget == nil
                 }
-                if unresolvedSpeech == current.id || needsEnd {
+                if unresolvedSpeech == current.id {
+                    earlyTarget = protectedHead(item,in:scene,task:current)
+                    if earlyTarget != nil { needsEnd = false }
+                }
+                if (unresolvedSpeech == current.id && earlyTarget == nil) || needsEnd {
                     let woke = try await awaitSpeech(token,message:"正在核对最新语音。")
                     guard woke else { throw SailError("未确认完整要求，已停在输入之前。") }
                     continue
                 }
             }
-            if fromModel, unresolvedSpeech == current.id, held == nil {
+            if fromModel, unresolvedSpeech == current.id, held == nil, earlyTarget?.protectsHead != true {
                 // Never send a stale payload or a dependent gesture while
                 // the user is changing it. An independent head may proceed.
                 if item.action.changesDesktop, let speech = openTask.latest, speech.task == current.id,
@@ -4624,7 +4670,7 @@ extension Navigator {
             // A retained prefix must have its own explicit step allowance.
             moment?.permitsFirstInput = { [weak self] in
                 guard let self, self.run == token, self.trip?.id == taskID,
-                      dispatchEvidence == nil || self.unresolvedSpeech == nil,
+                      dispatchEvidence == nil || self.unresolvedSpeech == nil || earlyTarget?.protectsHead == true,
                       self.trip?.steps.count == number - 1, !self.stopAfterDispatch,
                       !self.holdingForSpeech, !self.awaitingSpeechRevision,
                       self.stepStream?.hasIssue != true else { return false }
@@ -7253,7 +7299,47 @@ extension Navigator {
         return updated
     }
 
+    // An incomplete continuation leaves the tail unresolved. Only the
+    // first previously admitted, independently identified location can
+    // pass. The very next input is held even if it came in the same batch.
+    private func protectedHead(_ item:PlanItem, in scene:Snapshot, task:Trip) -> RetainedTarget? {
+        guard let vote = session.continuity, vote.task == task.id, task.steps.isEmpty,
+              vote.head == policy.evidence, unreviewedTurn == vote.head.turn, .now < vote.until,
+              session.conversation.inputSource(vote.head,task:task.id) != nil,
+              fromModel, !policy.needsAssignment, !task.inspectionOnly, !task.checkingPosition,
+              !task.missingGraphic, !vote.head.scansList, !item.needsPermission, !scene.focus.secure,
+              scene.focus.textFocus != true || scene.focus.field != nil,
+              !BrowserNavigation.supports(scene.focus.bundle) || scene.browserTitleID != nil,
+              !hintsOnly, !readOnlyReturn, !localReturn, !surface.inputIsHeld,
+              interruptedAction == nil, held == nil, checkpoint == nil, !task.forcedInspection,
+              addition == nil, !awaitingPartial, !awaitingScreenAfterInput,
+              !session.actions.pending(task.id), !holdingForSpeech, !awaitingSpeechRevision,
+              !Boundary.sensitive(task.goal), let model = planner as? ModelPlanner,
+              model.forecastStillCurrent(scene) else { return nil }
+        switch item.action {
+        case .click(_, .single), .scroll(_, .some): break
+        default: return nil
+        }
+        guard let proof = retentionCandidate(item,in:scene,independent:true),
+              proof.matches(item,in:scene) else { return nil }
+        return RetainedTarget(action:item.action,frame:scene,current:{ [weak self] in
+            guard let self, self.session.continuity == vote, self.policy.evidence == vote.head,
+                  self.unresolvedSpeech == vote.task, self.unreviewedTurn == vote.head.turn,
+                  self.trip?.steps.isEmpty == true, .now < vote.until else { return false }
+            return proof.current()
+        },requiresIndependentStep:true,protectsHead:true)
+    }
+
     private func retentionCandidate(_ item:PlanItem, in scene:Snapshot, independent:Bool) -> RetainedTarget? {
+        if case .launch(let name) = item.action {
+            guard independent, policy.modelDirected, let task = trip, task.steps.isEmpty,
+                  !item.needsPermission, policy.recognizesApplication(name,in:task.goal) else { return nil }
+            let id = task.id, original = task.goal
+            return RetainedTarget(action:item.action,frame:scene,current:{ [weak self] in
+                guard let self, self.trip?.id == id, self.trip?.steps.isEmpty == true else { return false }
+                return self.policy.recognizesApplication(name,in:self.addition?.goal ?? original)
+            },requiresIndependentStep:true)
+        }
         if case .click(let point,.single) = item.action, let target = surface as? any EditableTargetChecking,
            let check = target.editableTarget(at:point,in:scene) {
             return RetainedTarget(action:item.action,frame:scene,current:check)
@@ -7368,8 +7454,11 @@ extension Navigator {
         var proof:RetainedTarget?
         if let next = admission?.evidence {
             defer { waitingTarget = nil }
+            // The UI trims the displayed goal. Retention must compare the
+            // admitted microphone bytes, including any leading whitespace.
             if let prior = policy.evidence, let first = pending.first, let scene = basis, !waitingForPage,
-               !planFirst, fromModel, !renewed, goal.utf8.starts(with:previous.utf8) {
+               !planFirst, fromModel, !renewed, let bound = session.conversation.intents[prior.id]?.revision,
+               bound.trip == current.id, goal.utf8.starts(with:bound.goal(for:bound.spoken).utf8) {
                 proof = verifiedOpening(first,in:scene,after:prior,for:next,task:current)
             }
             finishHead = proof != nil
@@ -7679,12 +7768,14 @@ extension Navigator {
     }
 
     package func closeOpenTask() {
+        session.continuity = nil
         openTask.reset()
         openLocator?.review?.cancel()
         openLocator = nil
     }
 
     package func withdrawOpenSpeech() {
+        session.continuity = nil
         openTask.withdraw()
         if openLocator?.admitted != true { openLocator = nil }
     }
@@ -7733,6 +7824,19 @@ extension Navigator {
             // A new microphone turn may have no prior admission yet.
             // Protect the existing task before the next input check.
             heardMore(for:speech.task,turn:speech.turn)
+        }
+        let priorVote = session.continuity
+        session.continuity = nil
+        if speech.retainOnly, !speech.quiet, let vote = speech.continuity,
+           vote.task == speech.task, vote.head.turn == speech.turn, vote.revision == speech.revision,
+           speech.step == 0, !speech.prefix.isEmpty, vote.head == policy.evidence,
+           unresolvedSpeech == speech.task, unreviewedTurn == speech.turn {
+            session.continuity = vote
+            if vote != priorVote, listeningAfterLaunch?.isCancelled == false,
+               case .direct(let head) = pending.first, let scene = basis, let trip,
+               protectedHead(head,in:scene,task:trip) != nil {
+                listeningAfterLaunch?.cancel()
+            }
         }
         let worker = run
         openTask.submit(speech,prepare:{ [weak self, weak model] pending in

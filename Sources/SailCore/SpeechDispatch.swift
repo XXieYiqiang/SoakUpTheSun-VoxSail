@@ -15,6 +15,7 @@ struct RetainedTarget {
     let frame: Snapshot
     let current: @MainActor () -> Bool
     var requiresIndependentStep = false
+    var protectsHead = false
 
     @MainActor func matches(_ item:PlanItem,in scene:Snapshot) -> Bool {
         guard item.action == action, !item.needsPermission, !item.requiresMenuPress,
@@ -25,6 +26,7 @@ struct RetainedTarget {
               scene.taken >= frame.taken else { return false }
         switch action {
         case .click(_, .single), .scroll(_, .some): return current()
+        case .launch: return requiresIndependentStep && current()
         default: return false
         }
     }
@@ -36,7 +38,7 @@ enum InputDependency {
     case currentArgument, verifiedTarget
     init(_ action:SailAction) {
         switch action {
-        case .click, .scroll: self = .verifiedTarget
+        case .click, .scroll, .launch: self = .verifiedTarget
         default: self = .currentArgument
         }
     }

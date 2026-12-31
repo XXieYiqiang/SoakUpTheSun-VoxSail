@@ -14,6 +14,7 @@ package struct OpenSpeech: Sendable, Equatable {
     // A score arrived after we started reading this exact spelling.
     // Do not start another read or consume it until the caller is ready.
     var retainOnly = false
+    var continuity: SpeechTimeline.Continuity?
 
     func sameSource(_ other: Self) -> Bool {
         task == other.task && step == other.step && turn == other.turn && revision == other.revision &&

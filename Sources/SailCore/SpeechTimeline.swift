@@ -71,6 +71,15 @@ struct SpeechTimeline {
     private var lastDecision = 0
     private var lastClaim = 0
     private var prior: SpeechRequest?
+    // A still-open tail cannot grant a new request. A separate, explicit
+    // same-step vote can protect the original, already admitted head.
+    struct Continuity: Sendable, Equatable {
+        let head: SpeechRequest
+        let task: UUID
+        let revision: Int
+        let until: ContinuousClock.Instant
+    }
+    private(set) var continuity: Continuity?
     private var rolling: (request:SpeechRequest, signal:LiveDecision.Speech)?
     var hasAmendment:Bool { rolling != nil }
     var preservingFirst:Bool { rolling?.request.preservesFirst == true }
@@ -130,6 +139,7 @@ struct SpeechTimeline {
     }
 
     mutating func advance(_ span: SpeechEnvelope, at now: ContinuousClock.Instant, task:UUID? = nil) {
+        continuity = nil
         if turn != span.turn {
             turn = span.turn
             initialTask = task
@@ -160,6 +170,7 @@ struct SpeechTimeline {
         return matched
     }
     mutating func close(through revision: Int = 0) {
+        continuity = nil
         closedThrough = max(closedThrough,revision)
         pending.removeAll(keepingCapacity:true)
         matched = nil
@@ -198,6 +209,7 @@ struct SpeechTimeline {
         lastDecision = item.revision
         request = nil
         rolling = nil
+        continuity = nil
         if repair || !canPlan || signal == nil || signal?.revision == .refining || signal?.stage == .background ||
             signal?.revision == .unchanged || signal?.revision == .observation ||
             signal?.firstIntact.map({ $0 < floor }) == true ||
@@ -231,6 +243,17 @@ struct SpeechTimeline {
             !veto && signal.scores.actionable >= floor && (attached || independent || responding) &&
             end.bytes.upperBound > prefixEnd && !pendingArgument && !provisional
         guard signal.ready(at:floor) || disputed else {
+            if !veto, !repair, !provisional, !pendingArgument, correctionStart == nil,
+               !paused, executing, signal.stage == .unfinished, signal.revision == nil,
+               signal.scores.actionable >= floor, (signal.firstIntact ?? 0) >= floor,
+               let prior, prior.anchoredFirst, prior.id == identity, prior.turn == turn,
+               prior.revision > max(closedThrough,interruptedThrough),
+               prior.purpose == .plan || prior.purpose == .extend,
+               let task = progress.task, prior.task == nil || prior.task == task,
+               prior.step == 0, progress.step == 0, item.bytes.upperBound > prefixEnd {
+                continuity = Continuity(head:prior,task:task,revision:span.revision,
+                                        until:item.arrived + SpeechCadence.associationLimit)
+            }
             reason = signal.revision?.rawValue ?? (signal.stage == .unfinished ? "incomplete" : "belowThreshold")
             return .collect
         }

@@ -165,14 +165,17 @@ public enum LocalIntent: Equatable, Sendable {
         return try JSONSerialization.data(withJSONObject:payload,options:[.sortedKeys])
     }
 
-    static func decode(_ result: String, source: String, preferred: BrowserSearch.Provider) -> Self {
-        if ScreenReference.needsScreen(source) { return .screen }
-        guard !isAsideOrRefusal(source), result.utf8.count <= 1800,
-              let fields = try? JSONDecoder().decode([String:String].self, from: Data(result.utf8)),
-              Set(fields.keys) == ["tool","value"] || Set(fields.keys) == ["tool","value","browser","provider"],
+    static func decode(_ result: String, source: String, preferred: BrowserSearch.Provider,
+                       modelDirected:Bool = false) -> Self {
+        if !modelDirected && ScreenReference.needsScreen(source) { return .screen }
+        let data = Data(result.utf8)
+        guard data.count <= 1800, (try? PlanSyntax.check(data)) != nil,
+              modelDirected ? !explicitRefusal(source) : !isAsideOrRefusal(source),
+              let fields = try? JSONDecoder().decode([String:String].self, from:data),
+              Set(fields.keys) == ["tool","value"] || (!modelDirected && Set(fields.keys) == ["tool","value","browser","provider"]),
               let value = fields["value"]?.trimmed else { return .clarify }
         switch fields["tool"] {
-        case "screen": return .screen
+        case "screen": return !modelDirected || value.isEmpty ? .screen : .clarify
         case "launch":
             guard Boundary.permitsAppName(value), source.localizedCaseInsensitiveContains(value) else { return .clarify }
             return .launch(value)
