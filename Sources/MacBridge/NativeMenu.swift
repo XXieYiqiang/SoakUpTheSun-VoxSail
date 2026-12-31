@@ -49,6 +49,7 @@ import SailCore
               CFEqual(first.item,final.item), first.bounds == final.bounds, ready()
         else { throw ObstructedTarget(reason:.unresolved) }
         try Task.checkCancellation()
+        try InputMoment.current?.checkAdmission()
         InputMoment.current?.note(.control)
         guard AXUIElementPerformAction(final.item,kAXPressAction as CFString) == .success else {
             throw SailError("已请求操作菜单，系统未确认，未重复点击。")

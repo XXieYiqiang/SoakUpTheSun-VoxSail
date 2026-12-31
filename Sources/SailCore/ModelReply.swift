@@ -55,6 +55,7 @@ public struct ReplyAccumulator: Sendable {
     private static let refused = SailError("模型没有给出可用方案，请检查问题和模型的能力。")
     private typealias Map = [String: Any]
     private var tools = Set<String>()
+    private var actFormat = PlannerTools.ActFormat.original
     private struct Pending: Sendable {
         let id:String
         let callID:String
@@ -107,7 +108,8 @@ public struct ReplyAccumulator: Sendable {
         return PlannerCapabilities.functionByName[pending[i].name]?.previewOperation != nil && !pending[i].arguments.isEmpty
     }
     public init(api: ModelAPI) { self.api = api }
-    init(api: ModelAPI, tools: Set<String>) {
+    init(api: ModelAPI, tools: Set<String>, actFormat:PlannerTools.ActFormat = .original) {
+        self.actFormat = actFormat
         self.api = api
         self.tools = tools
         callMode = PlannerTools.CallMode(tools)
@@ -180,7 +182,7 @@ public struct ReplyAccumulator: Sendable {
                 text = try PlannerTools.quickResult(accepted[0].name,arguments:accepted[0].arguments)
             } else {
                 (text,widths,callIssues) = try ToolAssembly.finish(accepted, reviewing: callMode == .review,
-                                                                  scope: restrictedScope, offered: tools)
+                                                                  scope: restrictedScope, offered: tools, actFormat:actFormat)
             }
             done = true
         case "response.output_item.added", "response.output_item.done":
@@ -250,6 +252,7 @@ public struct ReplyAccumulator: Sendable {
             let segment = pending[n].unread
             pending[n].unread = ""
             reader.native = true
+            reader.compactAct = actFormat != .original
             if !segment.isEmpty && stepCount > 0 { result.append(.more(index:stepCount)) }
             for update in reader.append(segment) {
                 guard !stopped, stepCount < 12 else { break }
@@ -272,10 +275,11 @@ public struct ReplyAccumulator: Sendable {
                         let prefix = Proposal(early + [proposal],sequence:true)
                         guard (try? prefix.checkSequence(prefix:true)) != nil else { stopped = true; break }
                     }
-                    if stepCount == 0 && chain { result.append(.canExtend) }
+                    let openingOnly = actFormat == .opening
+                    if stepCount == 0 && chain && !openingOnly { result.append(.canExtend) }
                     result.append(.item(index:stepCount,sequence:stepCount > 0 || declared && chain,data:data))
                     early.append(proposal)
-                    if !chain { stopped = true }
+                    if !chain || openingOnly { stopped = true }
                 }
             }
             guard pending[n].sealed else { break }
@@ -284,7 +288,7 @@ public struct ReplyAccumulator: Sendable {
             let prefix = pending.filter { ($0.index ?? Int.max) <= nextOutput && $0.sealed && $0.name == "act" }
                 .sorted { ($0.index ?? 0) < ($1.index ?? 0) }
                 .map { ModelReply.Call(id:$0.callID,name:$0.name,arguments:$0.arguments) }
-            guard let result = try? ToolAssembly.finish(prefix),
+            guard let result = try? ToolAssembly.finish(prefix,offered:tools,actFormat:actFormat),
                   result.widths.reduce(0,+) == stepCount,
                   result.issues.values.allSatisfy({ $0 == "invalid_note" }) else { stopped = true; break }
             nextOutput += 1
@@ -338,7 +342,12 @@ public struct ReplyAccumulator: Sendable {
         else { return nil }
         let details = (u["input_tokens_details"] ?? u["prompt_tokens_details"]) as? Map
         let cached = (details?["cached_tokens"] ?? u["prompt_cache_hit_tokens"]) as? Int
-        return ModelUsage(input: input, output: output, cached: cached ?? 0)
+        let writes = details?["cache_write_tokens_details"] as? Map
+        let short = min(max(0,writes?["ttl_30m_tokens"] as? Int ?? 0),100_000_000)
+        let long = min(max(0,writes?["ttl_12h_tokens"] as? Int ?? 0),100_000_000)
+        return ModelUsage(input:input,output:output,cached:cached ?? 0,
+                          cacheWrites:details?["cache_write_tokens"] as? Int ?? (short + long),
+                          extendedWrites:long)
     }
     private static func unwrap(_ root: Map) throws -> String {
         guard root["status"] as? String == "completed", let list = root["output"] as? [Map] else { throw incomplete }
@@ -361,10 +370,10 @@ public struct ReplyAccumulator: Sendable {
     public static func full(_ payload: Data, api: ModelAPI) throws -> ModelReply {
         try full(payload,api:api,tools:[])
     }
-    static func full(_ payload: Data, api: ModelAPI, tools: Set<String>) throws -> ModelReply {
+    static func full(_ payload: Data, api: ModelAPI, tools: Set<String>, actFormat:PlannerTools.ActFormat = .original) throws -> ModelReply {
         let root = try read(payload)
         if api == .responses, !tools.isEmpty {
-            var accumulator = Self(api:api,tools:tools)
+            var accumulator = Self(api:api,tools:tools,actFormat:actFormat)
             _ = try accumulator.acceptTool(["response":root],type:"response.completed")
             return try accumulator.finish()
         }

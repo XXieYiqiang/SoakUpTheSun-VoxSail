@@ -75,6 +75,11 @@ struct ExecutionReport: Encodable, Sendable, Equatable {
         states[index] = changed ? .changed : .unchanged
     }
 
+    mutating func uncertain(_ index: Int) {
+        guard states.indices.contains(index), states[index] == .sent else { return }
+        states[index] = .uncertain
+    }
+
     mutating func close(inFlight: Bool = false) {
         if inFlight { record(.uncertain) }
         for i in states.indices where states[i] == .queued { states[i] = .skipped }

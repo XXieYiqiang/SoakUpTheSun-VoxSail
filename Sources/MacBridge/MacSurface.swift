@@ -96,6 +96,8 @@ import SailCore
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
         config.addsToRecentItems = false
+        try InputMoment.current?.checkAdmission()
+        InputMoment.current?.note(.control)
         let app = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
         try Task.checkCancellation()
         try await waitForFront(app)
@@ -935,7 +937,8 @@ extension MacSurface: TargetTextReading {
     public func readLabels(in scene: Snapshot) async throws -> [WordBox] {
         guard let image = scene.image, !scene.focus.secure, !Boundary.restricted(scene.focus.bundle)
         else { throw SailError("无法在本机核对当前画面。") }
-        return try await TextVision.readFrame(image)
+        return try await reader.labels(image,monitor:scene.monitor,focus:scene.focus,
+                                       bounds:scene.windowBounds,title:scene.browserTitleID)
     }
 }
 

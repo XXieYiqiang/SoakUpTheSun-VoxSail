@@ -44,6 +44,9 @@ public struct DuplexConversation: Sendable {
         case preflight(String, visual: Bool)
         case ignored
         case reconsider(String, correcting: Bool = false)
+        /// An explicit model continuation addressed to the existing
+        /// microphone request. It never starts a second external handoff.
+        case amend(String, correcting:Bool)
         case stop
         /// Invalidate unissued work, without concluding the task or authorizing any new work.
         case hold
@@ -76,6 +79,9 @@ public struct DuplexConversation: Sendable {
     private var handback: (at: TimeInterval, until: TimeInterval)?
     public private(set) var hasAdmission = false
     public var acceptsUpdates: Bool { !sealed && turn > 0 }
+    // Local audio can precede the very first transcript, or the next
+    // turn after a completed task. Preparation never opens a sealed turn.
+    package var permitsPreparation: Bool { handback == nil && !pendingPause && localCut == nil }
     public var awaitingDecision: Bool {
         acceptsUpdates && hasAdmission &&
             (awaitingAudioTail || (!latestSpelling.isEmpty && (latestSpelling != admittedSpelling || replaced)))
@@ -89,6 +95,11 @@ public struct DuplexConversation: Sendable {
             return .separated
         }
         return talking ? .listening : .ready
+    }
+    private static func displayTail(_ full:String, after prefix:String) -> Bool {
+        guard !prefix.isEmpty, full.utf8.starts(with:prefix.utf8),
+              let suffix = String(bytes:full.utf8.dropFirst(prefix.utf8.count),encoding:.utf8) else { return false }
+        return SpeechEnvelope.separator(suffix)
     }
     private static func key(_ text:String) -> String {
         LiveRevision.literal(text) ? text.trimmed : text.trimmed.trimmingCharacters(in:CharacterSet(charactersIn:"。！？!?，,、. ")).trimmed
@@ -211,6 +222,7 @@ public struct DuplexConversation: Sendable {
 
     package mutating func ingest(_ signal: Signal, answeringQuestion: Bool,
                                  scope:LiveOperator.ScopeCorrection? = nil,
+                                 modelStream:Bool = false, evidence:SpeechRequest? = nil,
                                  now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Effect {
         switch signal {
         case .speech(let number):
@@ -247,7 +259,9 @@ public struct DuplexConversation: Sendable {
             heard = visible
             if judged {
                 let earlier = latestSpelling
-                latestSpelling = Self.key(value)
+                // Keep byte-sensitive literals and corrections intact. Only
+                // standalone display punctuation can leave the prior spelling.
+                latestSpelling = modelStream ? value : Self.key(value)
                 if !earlier.utf8.elementsEqual(latestSpelling.utf8) {
                     spellingGeneration += 1
                     // Contiguous audio can resume after the UI quiet tick.
@@ -257,7 +271,8 @@ public struct DuplexConversation: Sendable {
                 finalSpelling = finalSpelling || final
                 let words = visible.isEmpty ? value.trimmed : visible
                 if hasAdmission, !replaced, !awaitingAudioTail, localCut == nil,
-                   LiveRevision.trailingOnly(latestSpelling,after:admittedSpelling) {
+                   modelStream ? Self.displayTail(latestSpelling,after:admittedSpelling) :
+                       LiveRevision.trailingOnly(latestSpelling,after:admittedSpelling) {
                     latestSpelling = admittedSpelling
                     return .none
                 }
@@ -291,7 +306,7 @@ public struct DuplexConversation: Sendable {
                 }
                 // Partial spelling can start work but never approves a step,
                 // supersedes an unrelated task, or bypasses the live decision.
-                if !visible.isEmpty, policy.interrupts(value,style:.continuous) { return .preview(visible) }
+                if !modelStream, !visible.isEmpty, policy.interrupts(value,style:.continuous) { return .preview(visible) }
                 return .none
             }
             if rapid, visible.isEmpty {
@@ -333,8 +348,15 @@ public struct DuplexConversation: Sendable {
             }
             guard judged, number == turn, turn > 0, !sealed, revision > lastRevision,
                   text.count <= (judged ? LiveOperator.speechLimit : 1600), !text.trimmed.isEmpty else { return .none }
+            let key: String
+            if let evidence {
+                guard evidence.turn == turn, evidence.revision == revision, transcript, !provisional,
+                      !evidence.coverage.isEmpty, evidence.decisionSource != nil else { return .none }
+                key = text
+                guard latestSpelling.utf8.elementsEqual(key.utf8) ||
+                    Self.displayTail(key,after:latestSpelling) else { return .none }
+            } else { key = Self.key(text) }
             lastRevision = revision
-            let key = Self.key(text)
             // A partial brake and a complete correction can arrive in
             // the same spelling callback. Keep the brake, require a new
             // model verdict and an actual replacement before continuing.
@@ -343,14 +365,16 @@ public struct DuplexConversation: Sendable {
                 if key == localCut || ConversationCue.cutsLiveInput(text) {
                     let scoped = scope.map { $0.confirmed && $0.key == .init(turn:number,revision:revision)
                         && $0.location == SpokenSubject.correctedLocation(text) } ?? false
-                    guard correction, scoped || ConversationCue.hasReplacement(text) else { return .none }
+                    let review = (evidence?.purpose == .repair && evidence?.task != nil) ||
+                        (evidence?.purpose == .resolve && evidence?.correctionStart == 0)
+                    guard review || (correction && (scoped || ConversationCue.hasReplacement(text))) else { return .none }
                 }
             }
             // The server may have scored older spelling while the new
             // transcript was crossing the network in the opposite direction.
-            guard !key.isEmpty, latestSpelling.isEmpty || key == latestSpelling,
+            guard !key.isEmpty, evidence != nil || latestSpelling.isEmpty || key == latestSpelling,
                   transcript || !hasAdmission else { return .none }
-            var words = Utterance(text).addressed(to:policy.wake) ?? text.trimmed
+            var words = evidence == nil ? (Utterance(text).addressed(to:policy.wake) ?? text.trimmed) : text
             guard !words.isEmpty else { return .none }
             localCut = nil
             let hadOpening = awaitingAudioTail

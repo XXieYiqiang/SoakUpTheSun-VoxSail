@@ -331,10 +331,17 @@ public enum SpeechPreparation: Sendable {
                 row.generation.allowsReplacement = false
             }
         }
+        let preparationScope = policy.continuousLive ? planner.plans.preview(turn:policy.speechTurn,words:words) : nil
+        if policy.continuousLive, policy.speechTurn != nil, preparationScope == nil {
+            if let prior { candidates.append(prior) }
+            return
+        }
         if addText {
             row.quick = Task { [weak planner] in
                 guard !Task.isCancelled else { return nil }
-                return try? await planner?.inferIntent(words, preferred: policy.searchProvider, launchOnly:false)
+                return try? await PlanCoordinator.$current.withValue(preparationScope) {
+                    try await planner?.inferIntent(words,preferred:policy.searchProvider,launchOnly:false)
+                }
             }
         }
         if let screen, startVisual {
@@ -374,7 +381,9 @@ public enum SpeechPreparation: Sendable {
                 let proposal: Proposal?
                 do {
                     proposal = try await PlannerTiming.$contest.withValue(generation.timing) {
-                        try await planner?.predict(preparation)
+                        try await PlanCoordinator.$current.withValue(preparationScope) {
+                            try await planner?.predict(preparation)
+                        }
                     }
                     generation.state = .finished
                     if !Task.isCancelled { generation.completed = proposal }

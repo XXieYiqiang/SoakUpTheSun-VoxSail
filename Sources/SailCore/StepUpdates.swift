@@ -99,6 +99,7 @@ enum PlanSyntax {
 /// invalid prefix. This scanner is used for HTTP SSE and Responses sockets.
 struct StepReader: Sendable {
     var native = false
+    var compactAct = false
     private var bytes: [UInt8] = []
     private var stack: [UInt8] = []
     private var quoted = false
@@ -276,8 +277,10 @@ struct StepReader: Sendable {
         let outcome = try root.optional("after")
         _ = try root.optional("title",max:70)
         _ = try root.optional("memo",max:600)
+        if native && compactAct && root.raw.count != 1 { throw ProposalError("动作参数与工具不匹配。") }
         guard (root.raw["steps"] as? [Any])?.isEmpty == true,
-              outcome == "observe" || sequence && outcome == nil else { throw ProposalError("等待完整方案。") }
+              outcome == "observe" || sequence && outcome == nil ||
+              (native && compactAct && root.raw.count == 1) else { throw ProposalError("等待完整方案。") }
         return sequence
     }
 }

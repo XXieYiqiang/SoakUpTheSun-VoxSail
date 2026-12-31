@@ -105,6 +105,13 @@ public enum LocalIntent: Equatable, Sendable {
     static func isAsideOrRefusal(_ words: String) -> Bool {
         let s = words.normalized.trimmingCharacters(in: .punctuationCharacters)
         if let cue = SpokenContext.shortControl(s), cue == .uncertain { return true }
+        return explicitRefusal(words)
+    }
+
+    /// An ambiguous reference may need clarification. It is not, by
+    /// itself, a withdrawal of a model-identified user request.
+    static func explicitRefusal(_ words: String) -> Bool {
+        let s = words.normalized.trimmingCharacters(in: .punctuationCharacters)
         if s.hasAny(["只是假设","只是举例","举个例子","只是个例子","这是假设","并非指令","不是指令","没让你","不要执行","别执行","不要操作","先别操作","不用执行"]) { return true }
         // A prohibition can end at a clause boundary. Only a complete
         // affirmative replacement can lift it; keep the original wording.

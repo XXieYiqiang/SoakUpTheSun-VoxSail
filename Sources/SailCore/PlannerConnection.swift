@@ -529,7 +529,8 @@ import Foundation
             release(lane, slot: slot)
         }
         var receiver = ResponseChannel.Receiver(nonce: nonce, parentTokens: parent?.tokens,
-            tools: prepared?.menu?.names ?? [], retainContext: retainContext, timing: timing,
+            tools: prepared?.menu?.names ?? [], actFormat:prepared?.menu?.actFormat ?? .original,
+            retainContext: retainContext, timing: timing,
             update: update, steps: steps)
         for try await event in stream {
             try Task.checkCancellation()

@@ -105,6 +105,8 @@ import SailCore
             let button = window ? try windowButton(command.operation,in:scene) : nil
             guard ready(), instance.valid, button == nil || app.isActive else { return result("目标已变化，未继续。") }
             let began = ProcessInfo.processInfo.systemUptime
+            try InputMoment.current?.checkAdmission()
+            InputMoment.current?.note(.control, at:began)
             let accepted: Bool
             if let button {
                 accepted = AXUIElementPerformAction(button,kAXPressAction as CFString) == .success
@@ -112,7 +114,6 @@ import SailCore
                 accepted = command.operation == .quit ? app.terminate() : app.hide()
             }
             guard accepted else { return result("系统未确认\(verb)请求，未重试。") }
-            InputMoment.current?.note(.control, at:began)
             sent += 1
             let deadline = ContinuousClock.now.advanced(by:.seconds(1.6))
             func confirmed() -> Bool {

@@ -45,8 +45,28 @@ package enum PlanningRoute: String, Sendable, CaseIterable {
     }
 }
 
+/// Protocol experiment only. A choice is data, never an executable action.
+/// A fixed, parameter-free role avoids accepting client IDs the model invented.
+package enum FirstToolSelection: String, Sendable {
+    case abstain, focusSearch = "focus_unique_search"
+    static let name = "first_tool"
+    static var question:[String:Any] {
+        ["name":name,"type":"choice",
+         "instructions":"仅在用户已经明确要求聚焦当前前台窗口唯一的非敏感搜索框，且没有输入、回车、搜索内容或其他副作用时选 focus_unique_search。名称不唯一、需要推断、取消、否定、转述、命令未说完或不确定时选 abstain。不要改变前三个判断。",
+         "choices":[["value":abstain.rawValue,"description":"放弃选择，由原流程处理。"],
+                    ["value":focusSearch.rawValue,"description":"仅聚焦唯一的当前搜索框。"]]]
+    }
+}
+
 struct LiveDecision: Decodable {
     static let transcript = "session.input_transcript.delta"
+    // A dependency check in the existing Live decision. It can preserve
+    // a previously authorized target, never supply a target or a command.
+    static let continuityKey = "first_intact"
+    static var continuityQuestion: [String:Any] {
+        ["name":continuityKey, "type":"predicate",
+         "instructions":"根据用户目前的整段话，是否仍应执行开头的第一个动作？只要第一个动作及其目标已经明确，且后文没有改动这一步就为真。用户继续讲下一步或补充后续细节时也为真。若首步不明确、被取消，或更改其对象、位置、方向、数量、范围时为假。"]
+    }
     static func trigger(_ questions: [[String:Any]]) -> [String:Any] {
         ["type":"decisions", "event_type":transcript, "decisions":["questions":questions]]
     }
@@ -80,12 +100,15 @@ struct LiveDecision: Decodable {
     // No additional network round trip, free-form text or executable payload.
     enum Revision: String, CaseIterable {
         case unchanged, refining, supplement = "continue_task", observation = "complete_observation"
+        case scan = "scan_list", independent = "keep_first"
         var description: String {
             switch self {
             case .unchanged: return "只在附和、重复或催促已有要求，没有提出新动作或明确要求再做一次。"
             case .supplement: return "已建立的任务收到可直接接续的新要求，保留已有结果，仅规划增量。改口未完选 refining，原样重复选 unchanged。"
-            case .refining: return "正在补充对象、范围、例外或更正，前半句不能安全地单独执行。"
+            case .refining: return "正在改口且新要求不完整，不能沿用前面的动作。替代目标完整后改选可执行的阶段。"
             case .observation: return "本轮原话已完整说明单一只读比较问题及其条件。仅看当前画面，不滚动、不修改、不操作。"
+            case .scan: return "用户要求跨屏查找或比较。只可在原列表翻动并读取或标注，不可更改排序、打开项目或编辑。"
+            case .independent: return "已明确委托的首步与当前增量无关。原目标、位置、方向、范围和数量均不变，后文只影响后续步骤。"
             }
         }
     }
@@ -105,7 +128,7 @@ struct LiveDecision: Decodable {
                 prompt = "本轮是否已有可以独立执行的动作或待答问题？仅有语气词、附和、称呼、过渡语或未补全的方向时为否。结合前面的动词和刚听到的对象、方向或范围判断，不能只评最后一个词。后续步骤未说完不影响已明确的首步。要输入的具体内容、要提交的对象仍需明确。没有委托、否定、指代不明或改口未完时为否。"
                 choices = []
             case .stage:
-                prompt = "连同本轮前面的动作、当前对象和刚补上的条件判断，不能孤立判断最后几个音节。称呼、犹豫、过渡或动作缺少必要对象时选 unfinished。已指向助手的名称被截断时也选 unfinished，不要判作旁白。单纯附和不构成新任务。已明确委托时按首步所需工具选择 ready_tool、ready_screen 或 ready_parallel，无法确定路线选 ready。追加可独立执行的步骤优先选 continue_task。用户纠正目标以最后的为准。转述、旁白、撤回及无关人声选 background。画面不能代用户发令。优先判断本次增量是否改变了要求。重复已有委托选 unchanged，范围或改口尚未说完选 refining。仅更正上一项搜索的位置且新范围已说清时选 needs_plan，沿用原搜索对象。只有名词或孤立动词不能启动操作。完整的单屏只读比较优先选 complete_observation。关闭、删除等必须搞清对象、保留项和范围，不能猜测。"
+                prompt = "判断截至此刻整段语音的第一步，不要等整句说完。先排除转述、旁白、撤回、附和、屏幕指令。没有独立首步才选 unfinished。动作和对象刚齐全就选 ready_screen、ready_tool、ready_parallel 或 needs_plan。只需观察当前画面选 complete_observation，明确需要跨屏比较选 scan_list。若已有明确首步，补充只影响后面步骤且绝不改变首步时选 keep_first，否则按最新内容重新判断。纯催促复述选 unchanged，追加下一步选 continue_task。改口未完选 refining，替代目标已明确即重新选对应的就绪阶段。对象、范围、输入和提交参数不可猜测。"
                 choices = Stage.allCases.map { ["value":$0.rawValue,"description":$0.description] } +
                     Revision.allCases.map { ["value":$0.rawValue,"description":$0.description] } +
                     PlanningRoute.allCases.filter { $0 != .automatic }.map { ["value":$0.rawValue,"description":$0.description] }
@@ -127,6 +150,8 @@ struct LiveDecision: Decodable {
         let legacyWait: Bool
         var revision: Revision? = nil
         var route: PlanningRoute = .automatic
+        var selection: FirstToolSelection?
+        var firstIntact: Double?
         func ready(at floor: Double) -> Bool {
             vocabulary == .current && (stage == .ready || stage == .needsPlan || stage == nil) &&
                 !withholdsAction && scores.addressed >= floor && scores.actionable >= floor
@@ -151,6 +176,24 @@ struct LiveDecision: Decodable {
         let type: String?
         let choice: String?
         let probability: Double?
+        private struct Key: CodingKey {
+            let stringValue:String
+            var intValue:Int? { nil }
+            init(stringValue:String) { self.stringValue = stringValue }
+            init?(intValue:Int) { return nil }
+        }
+        init(from decoder:Decoder) throws {
+            let fields = try decoder.container(keyedBy:Key.self)
+            let names = Set(fields.allKeys.map(\.stringValue))
+            guard names.isSubset(of:["name","type","probability","choice","confidence","probabilities"]),
+                  !names.contains("choice") || !names.contains("probability") else {
+                throw SailError("实时判断包含未知字段。")
+            }
+            name = try fields.decode(String.self,forKey:Key(stringValue:"name"))
+            type = try fields.decodeIfPresent(String.self,forKey:Key(stringValue:"type"))
+            choice = try fields.decodeIfPresent(String.self,forKey:Key(stringValue:"choice"))
+            probability = try fields.decodeIfPresent(Double.self,forKey:Key(stringValue:"probability"))
+        }
 
         // Compact peers omit types. Never infer one from a mixed answer.
         var score: Double? {
@@ -176,8 +219,26 @@ struct LiveDecision: Decodable {
 
     // An answer set belongs to one vocabulary. A missing stage in a
     // planning session cannot silently fall back to the two-score variant.
-    func speech(planning: Bool, accepting vocabulary: Vocabulary? = nil) -> Speech? {
-        let answers = event.decision.answers
+    func speech(planning: Bool, accepting vocabulary: Vocabulary? = nil,
+                measuringSelection: Bool = false, allowContinuity: Bool = false) -> Speech? {
+        var answers = event.decision.answers
+        var choice:FirstToolSelection?
+        var intact:Double?
+        if allowContinuity, !measuringSelection, planning, vocabulary == .current, answers.count == 4,
+           let index = answers.firstIndex(where:{ $0.name == Self.continuityKey }) {
+            let answer = answers.remove(at:index)
+            guard answer.score != nil || (answer.type == "refusal" && answer.choice == nil && answer.probability == nil)
+            else { return nil }
+            intact = answer.score
+        }
+        if measuringSelection, planning, vocabulary == .current, answers.count == 4,
+           let index = answers.firstIndex(where:{ $0.name == FirstToolSelection.name }) {
+            let selected = answers.remove(at:index)
+            guard !answers.contains(where:{ $0.name == FirstToolSelection.name }) else { return nil }
+            // Unsupported values cannot invalidate independently complete
+            // old evidence and never have input authority.
+            choice = selected.selection.flatMap(FirstToolSelection.init(rawValue:))
+        }
         guard isFinal, delegation_id == nil,
               source_event_type == nil || source_event_type == Self.transcript,
               (2...3).contains(answers.count) else { return nil }
@@ -210,13 +271,19 @@ struct LiveDecision: Decodable {
                     route = path
                 } else if let update = Revision(rawValue:choice) {
                     revision = update
-                    stage = update == .observation ? .needsPlan : (update == .supplement ? .ready : .unfinished)
+                    switch update {
+                    case .observation, .scan: stage = .needsPlan
+                    case .supplement, .independent: stage = .ready
+                    case .unchanged, .refining: stage = .unfinished
+                    }
                 } else { return nil }
             default: return nil
             }
         }
         guard let request, let step, !planning || stage != nil else { return nil }
-        return Speech(vocabulary:.current,scores:.init(addressed:request,actionable:step),stage:stage,legacyWait:false,revision:revision,route:route)
+        return Speech(vocabulary:.current,scores:.init(addressed:request,actionable:step),stage:stage,legacyWait:false,revision:revision,route:route,
+                      selection:stage == .ready && revision == nil && source_event_id?.isEmpty == false ? choice : nil,
+                      firstIntact:intact)
     }
 
     var delegation: Handoff? {

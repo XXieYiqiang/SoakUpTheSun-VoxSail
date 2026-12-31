@@ -21,6 +21,8 @@ public enum LatencyStage: String, Codable, Sendable, CaseIterable {
     case reportedServer, firstEvent, firstGenerated, eventToContent, contentToStep, noContent
     case backupArmed, backupSkipped, backupWon, revisionBatch, focusReused, entryRetained, goalReduced
     case scopePrevented, evidenceRead, evidenceKept, targetRebound, methodExhausted
+    case submissionCheck, submissionReview
+    case localSpeechHint, framePreparation, framePreparedHit, labelReuse
     case inputVerified, resultChecked, scrollProgress, annotationMounted
     case scrollReceiver, scrollOffset, scrollContent, scrollRecheck, waitingForEvent, waitingForStep
     case firstVisibleEffect, dispatchReceipt, scrollRetarget, scrollAdjusted, planJoined, tailProtected

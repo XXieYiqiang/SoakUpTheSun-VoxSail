@@ -13,6 +13,8 @@ enum PlannerTools {
             "只调用函数。核对 goal、补充与回执，继续未完成部分。" +
                 (redirect ? "本轮已观察过。依据当前画面判断完成、换方法或说明具体阻碍，勿重复等待或操作。" : "加载中用 wait，不重发。") +
                 (direct ? "确实无法推进时用 reply 简述缺少的条件，finished=true，勿提问。" : "目标不明用 ask。"),
+            direct ? (openingOnly ? "只给确定的第一个动作。act 的 steps 仅一项，先写 op。" :
+                "act 只写 steps，每步先写 op。仅同一窗口内可确定的动作才能连续给出。聚焦与明确的原文可同组，仅用户明确要求提交时追加 return。遇页面、候选项或目标变化，先停下观察。") :
             openingOnly ? "只给确定的第一个动作。act 先写 after=observe、sequence=false，再写 steps，只有一项，先写 op。"
                 : "同一窗口内可确定的连续操作用一次 act。先写 after=observe、sequence（单步 false，2–12 步 true），再写 steps，每步先写 op。聚焦快捷键 hotkey 和已明确的原文 type_text 可放同组。仅用户明确要求提交时追加 return。新页面、候选列表或目标需核实时结束本组，观察后继续。memo、title 不变时留空。",
             "单个目标用 point_out，多个或并列用 draw。rect 为整屏左、上、宽、高，宽高为正，左+宽、上+高均不超过 1000。保留此前指定的对象和比较标准，估计需说明依据。简答用 reply，尚有后续填 finished=false。全部完成才用 done。"
@@ -34,6 +36,22 @@ enum PlannerTools {
     static let tidyTools = Set(PlannerCapabilities.offered(.tidy, marks: true).map(\.name))
     static let positionTools = Set(PlannerCapabilities.offered(.position, marks: false).map(\.name))
     static let inspectionTools = Set(PlannerCapabilities.offered(.inspect, marks: false).map(\.name))
+
+    /// Names alone cannot distinguish the original and steps-only
+    /// signatures. Both transports pin the decoder to the outgoing schema.
+    enum ActFormat: Sendable, Equatable {
+        case original, steps, opening
+
+        init(_ definitions:[Map]) {
+            guard let action = definitions.first(where:{ $0["name"] as? String == "act" }),
+                  let parameters = action["parameters"] as? Map,
+                  let fields = parameters["properties"] as? Map, fields.count == 1,
+                  parameters["required"] as? [String] == ["steps"],
+                  let steps = fields["steps"] as? Map, steps["type"] as? String == "array"
+            else { self = .original; return }
+            self = steps["maxItems"] as? Int == 1 ? .opening : .steps
+        }
+    }
 
     /// Both transports recover this policy from the tools actually offered.
     /// A review without editable marks has only the terminal "done" tool.
@@ -70,6 +88,7 @@ enum PlannerTools {
     struct Menu {
         let definitions: [Map]
         let names: Set<String>
+        let actFormat: ActFormat
         let ordered: Data?
         let guide: String
         let parallel: Bool
@@ -95,6 +114,7 @@ enum PlannerTools {
                 }
             }
             names = Set(definitions.compactMap { $0["name"] as? String })
+            actFormat = ActFormat(definitions)
             parallel = CallMode(names) != .single
             ordered = try PlannerEncoding.orderedSchema(definitions)
             byteCount = (ordered?.count ?? 2) + guide.utf8.count
@@ -230,6 +250,7 @@ struct ToolAssembly {
     private var needsObservation = false
     private var restrictedScope: PlannerTools.Scope?
     private var offered: Set<String>?
+    private var actFormat = PlannerTools.ActFormat.original
 
     static func json(_ value:Map) throws -> String {
         String(decoding:try JSONSerialization.data(withJSONObject:value,options:.sortedKeys),as:UTF8.self)
@@ -244,7 +265,7 @@ struct ToolAssembly {
         return row
     }
     static func finish(_ calls: [Call], reviewing: Bool = false, scope: PlannerTools.Scope? = nil,
-                       offered: Set<String>? = nil) throws
+                       offered: Set<String>? = nil, actFormat:PlannerTools.ActFormat = .original) throws
         -> (body: String, widths: [Int], issues: [String: String]) {
         guard (1...12).contains(calls.count), calls.allSatisfy({ (1...256).contains($0.id.utf8.count) }),
               Set(calls.map(\.id)).count == calls.count else {
@@ -253,7 +274,10 @@ struct ToolAssembly {
         var draft = Self()
         draft.restrictedScope = scope
         draft.offered = offered
+        draft.actFormat = actFormat
         let content = calls.filter { !PlannerTools.isAside($0.name) }
+        if actFormat == .opening, content.contains(where:{ $0.name == "act" }),
+           content.count != 1 { throw ProposalError("首步只能选择一个操作。") }
         // A redundant done must neither close the batch before its marks nor
         // turn a failed drawing into success. Preserve one receipt per call.
         let marksOnly = content.contains { $0.name == "point_out" || $0.name == "draw" }
@@ -381,8 +405,11 @@ struct ToolAssembly {
         let plan = try Self.object(call.arguments)
         let header = try Fields(plan)
         try header.onlyPlanHeader()
-        guard try header.string("after") == "observe", let rows = plan["steps"] as? [Any],
-              (1...12).contains(rows.count) else { throw ProposalError("动作行无效。") }
+        let compact = plan.count == 1 && plan["steps"] != nil && actFormat != .original
+        if actFormat != .original, !compact { throw ProposalError("首步参数包含未提供的字段。") }
+        guard try compact || header.string("after") == "observe", let rows = plan["steps"] as? [Any],
+              (1...12).contains(rows.count), actFormat != .opening || rows.count == 1
+        else { throw ProposalError("动作行无效。") }
         let sequence = try header.boolean("sequence") ?? false
         if restrictedScope == .position {
             guard rows.count == 1, !sequence, let row = rows.first as? Map, let name = row["op"] as? String,

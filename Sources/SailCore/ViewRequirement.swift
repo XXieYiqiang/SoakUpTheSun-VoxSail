@@ -65,6 +65,15 @@ struct ViewRequirement: Sendable, Equatable {
         guard !text.hasAny(["不要","不许","别","没让","不准","不用","禁止","不切"]) else { return nil }
         return text.captures(#".*?(?:切换到|切到|改成|点击|点一下|按)(.{1,18}?)(?:排序|排列|然后|再圈|之后|再找|,|，).*"#)?[1]
     }
+    /// A Live scan grants movement within the current list only. The
+    /// planner determines the metric, coverage and whether to annotate.
+    init(scan goal:String) {
+        words = goal
+        scope = .list
+        comparison = true
+        mark = false
+    }
+
     init?(_ goal:String) {
         guard !goal.isEmpty, goal.utf8.count < 32_768, !Boundary.sensitive(goal) else { return nil }
         let parts = goal.replacingOccurrences(of:"\n补充意见 ",with:LiveRevision.additionSeparator)
@@ -143,6 +152,9 @@ struct ViewRequirement: Sendable, Equatable {
 
 extension Trip {
     var viewRule:ViewRequirement? {
+        if let voiceView {
+            return voiceView == .list ? ViewRequirement(scan:goal) : nil
+        }
         if let restriction = resumedComparison { return restriction }
         // An explicit navigation prefix loses ownership when it has a
         // page receipt. Do not let a later clause repeat that operation.

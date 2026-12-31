@@ -3,6 +3,40 @@ import Speech
 import Foundation
 import SailCore
 
+/// A one-way pulse from a local reader. No spelling, decision, target or
+/// credential can be supplied by the preparation path.
+struct LocalPreparationClock {
+    struct Pulse: Sendable {
+        let start, end: Double
+        let revision: Int
+    }
+    private var through: Double?
+    private var lastPulseEnd: Double?
+    private var revision = 0
+    mutating func accept(start:Double, end:Double, now:Double, onset:Double? = nil) -> Pulse? {
+        guard start.isFinite, end.isFinite, end > start, start >= 0, (-0.1...1).contains(now-end)
+        else { return nil }
+        // Progressive transcription can keep the same start for multiple
+        // utterances. Rearm only for a new measured onset covered by this
+        // result. A late result for the preceding utterance cannot pulse.
+        if let onset, !onset.isFinite || onset >= end { return nil }
+        let start = max(start,onset ?? start)
+        revision += 1
+        // The RMS detector needs several active slices. A cumulative
+        // transcript can cross the next onset just before that detector
+        // confirms it. Compare with the last emitted pulse as well as the
+        // last seen result, without replaying an earlier audio range.
+        let freshRun = onset.map { $0 > (lastPulseEnd ?? $0) } ?? false
+        if let through, start <= through, !freshRun || end <= through {
+            self.through = max(through,end)
+            return nil
+        }
+        through = end
+        lastPulseEnd = end
+        return Pulse(start:start,end:end,revision:revision)
+    }
+}
+
 /// One bounded, local-only reader per active microphone lease. It has
 /// no authority to start a task or communicate with a service.
 @MainActor final class NameWitness {
@@ -11,13 +45,26 @@ import SailCore
     private var origin: TimeInterval?
     private var latest: (words:String, start:Double, end:Double, stable:Bool)?
     private var live = false
+    private var pulse = LocalPreparationClock()
+    private var notify: (@MainActor (LocalPreparationClock.Pulse?) -> Void)?
+    static var enabled: Bool { UserDefaults.standard.object(forKey:"VoxSailLocalSpeechPreparation") as? Bool ?? true }
 
-    func start(_ source:VoiceSampleQueue, policy:ListeningPolicy) {
+
+    func start(_ source:VoiceSampleQueue, policy:ListeningPolicy,
+               latestOnset: (@MainActor () -> Double?)? = nil,
+               onHint: (@MainActor (LocalPreparationClock.Pulse?) -> Void)? = nil) {
         #if compiler(>=6.2)
-        guard #available(macOS 26.0,*), !policy.appleNetwork,
+        guard #available(macOS 26.0,*), worker == nil, !policy.appleNetwork,
               policy.decoder != .system || VoiceInput.speechStatus == .authorized else { return }
         let pipe = AsyncStream<MonoConverter.Block>.makeStream(bufferingPolicy:.bufferingOldest(96))
         source.witness = pipe.continuation
+        source.witnessOverflow = { [weak self] in
+            Task { @MainActor in
+                self?.close()
+                LatencyTrace.record(.localSpeechHint,outcome:.busy)
+            }
+        }
+        if Self.enabled { notify = onHint }
         feed = pipe.continuation
         live = true
         worker = Task { [weak self] in
@@ -34,6 +81,13 @@ import SailCore
                               end > start, text.count <= 240 else { return }
                         let stable = final || (self.latest?.words == text && self.latest?.start == start)
                         self.latest = (text,start,end,stable)
+                        if let origin = self.origin, let notify = self.notify,
+                           !text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+                           let signal = self.pulse.accept(start:origin+start,end:origin+end,
+                                                          now:ProcessInfo.processInfo.systemUptime,
+                                                          onset:latestOnset?()) {
+                            notify(signal)
+                        }
                     }
                 } catch {}
                 pipe.continuation.finish()
@@ -82,7 +136,11 @@ import SailCore
     }
 
     func close() {
+        guard live else { return }
         live = false
+        notify?(nil)
+        notify = nil
+        pulse = LocalPreparationClock()
         feed?.finish()
         feed = nil
         worker?.cancel()

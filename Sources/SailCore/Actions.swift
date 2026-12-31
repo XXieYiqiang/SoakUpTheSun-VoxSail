@@ -375,6 +375,8 @@ public struct PlanItem: Hashable, Sendable {
     public var replyPin: Pin?
     public var isFinding = false
     var passiveWait = false
+    // Bound locally after an incomplete assignment, never decoded from a tool call.
+    var clarificationFor: UUID?
     public init(_ action: SailAction, reason: String = "", needsPermission: Bool = false, target: String? = nil) {
         self.action = action
         self.reason = reason

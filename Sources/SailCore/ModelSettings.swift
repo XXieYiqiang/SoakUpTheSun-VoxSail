@@ -138,17 +138,30 @@ public struct ModelUsage: Codable, Equatable, Sendable {
     public var input: Int
     public var output: Int
     public var cached: Int
-    public init(input: Int, output: Int, cached: Int = 0) {
+    // Optional for persisted usage records from before cache writes were
+    // reported. Reads, ordinary input and the two write classes are disjoint.
+    private var written: Int?
+    private var longWritten: Int?
+    public var cacheWrites: Int { min(max(0,input - cached),max(0,written ?? 0)) }
+    public var extendedWrites: Int { min(cacheWrites,max(0,longWritten ?? 0)) }
+    public init(input: Int, output: Int, cached: Int = 0, cacheWrites:Int = 0, extendedWrites:Int = 0) {
         self.input = min(100_000_000, max(0, input))
         self.output = min(100_000_000, max(0, output))
         self.cached = min(self.input, max(0, cached))
+        if cacheWrites > 0 { written = min(self.input - self.cached,cacheWrites) }
+        if extendedWrites > 0 { longWritten = min(written ?? 0,extendedWrites) }
     }
     public func cost(at settings: ModelSettings) -> Double {
         guard settings.account == nil else { return 0 }
         let discounted = settings.tuning.cachedRate
         let price = discounted > 0 ? min(settings.inputRate, discounted) : settings.inputRate
+        // The provider's write rates replace the ordinary input rate.
+        // Custom endpoints retain the user's own pricing.
+        let writes = cacheWrites > 0 && settings.officialAPI ? cacheWrites : 0
+        let long = min(writes,extendedWrites)
+        let billable = Double(input - cached - writes) + Double(writes - long) * 1.25 + Double(long) * 2.5
         return
-            (Double(input - cached) * settings.inputRate + Double(cached) * price + Double(output) * settings.outputRate)
+            (billable * settings.inputRate + Double(cached) * price + Double(output) * settings.outputRate)
             / 1_000_000
     }
 }
@@ -166,6 +179,8 @@ public struct ModelUsage: Codable, Equatable, Sendable {
         mutating func addSeconds(_ value: Int) { voiceSeconds = onlineSeconds + value }
         private var reused: Int?
         public var cachedTokens: Int { reused ?? 0 }
+        private var written: Int?
+        public var cacheWriteTokens: Int { written ?? 0 }
         public var input = 0
         public var output = 0
         public var unconfirmed = 0
@@ -180,6 +195,7 @@ public struct ModelUsage: Codable, Equatable, Sendable {
             amount = max(0, amount - estimate) + final
             input += usage.input
             reused = cachedTokens + usage.cached
+            written = cacheWriteTokens + usage.cacheWrites
             output += usage.output
             unconfirmed = max(0, unconfirmed - 1)
         }

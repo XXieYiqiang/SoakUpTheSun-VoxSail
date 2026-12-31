@@ -350,6 +350,12 @@ struct SpeechDecision {
     }
     private var state = State.empty
     private var context = Context()
+    var automaticSession: Bool { context.automatic && !context.reviewing }
+    var permitsModelRequest: Bool {
+        context.automatic && !context.reviewing &&
+            ![.approval,.guiding,.paused,.stopped].contains(context.phase)
+    }
+    var answering: Bool { context.phase == .question }
     private var lastTurn = 0
     // One bit per recent turn. Do not record speech, screen contents, model
     // output or a speaker identity. New clean turns age old mistakes out.
@@ -411,10 +417,11 @@ struct SpeechDecision {
         return fragment.id
     }
     var progress: Progress { Progress(task:context.task,step:context.step) }
+    var executing: Bool { context.task != nil && context.phase.active && context.phase != .paused }
 
     // Collecting retains the microphone key even when Live has no ready
     // verdict. A different owner, review or explicit veto cannot borrow it.
-    func openKey(_ text:String, revision:Int) -> Key? {
+    func openKey(_ text:String, revision:Int, readOnly:Bool = false) -> Key? {
         let item:Source
         switch state {
         case .empty: return nil
@@ -424,13 +431,16 @@ struct SpeechDecision {
               context.task != nil, context.task == item.context.task, context.step >= item.context.step,
               context.automatic, item.context.automatic, !context.reviewing, !item.context.reviewing,
               !context.selecting, !item.context.selecting,
-              [.preparing,.reading,.planning,.performing,.verifying,.waiting,.finished].contains(context.phase),
-              [.preparing,.reading,.planning,.performing,.verifying,.waiting,.finished].contains(item.context.phase),
-              !text.trimmed.isEmpty, !Boundary.sensitive(text), !LiveRevision.literal(text),
-              !ConversationHistory.privateContent(text), !LocalIntent.isAsideOrRefusal(text),
-              ConversationCue.recognize(text) == nil else { return nil }
+              [.preparing,.reading,.planning,.performing,.verifying,.waiting,.finished,.failed].contains(context.phase),
+              [.preparing,.reading,.planning,.performing,.verifying,.waiting,.finished,.failed].contains(item.context.phase),
+              !text.trimmed.isEmpty, !Boundary.sensitive(text), !ConversationHistory.privateContent(text),
+              ConversationCue.recognize(text) == nil, !LocalIntent.isAsideOrRefusal(text) else { return nil }
         let syntax = SpeechSyntax(text)
-        guard !syntax.negative, !syntax.reported, !syntax.literal, !syntax.incompleteQuote,
+        if readOnly {
+            guard !syntax.negative, !syntax.reported, syntax.brake == nil else { return nil }
+            return item.id
+        }
+        guard !LiveRevision.literal(text), !syntax.negative, !syntax.reported, !syntax.literal, !syntax.incompleteQuote,
               syntax.brake == nil || ConversationCue.revisedRequest(text) != nil else { return nil }
         return item.id
     }

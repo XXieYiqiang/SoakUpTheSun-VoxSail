@@ -1,0 +1,252 @@
+import Foundation
+
+/// The conversation outlives any individual navigator worker. A remembered
+/// task supplies facts, never saved coordinates, an approval or a retry.
+@MainActor final class ConversationCoordinator {
+    enum Status: Equatable {
+        case assigning, planning(UUID), issued(UUID), checking(UUID), completed, cancelled
+        case superseded(UUID), needsUser(String)
+    }
+    struct Intent {
+        let request: SpeechRequest
+        var revision: LiveRevision?
+        var state: Status
+        let sequence: UInt64
+    }
+    struct Fact: Sendable {
+        let id: UUID
+        let display: UInt32?
+        let entry: ConversationHistory.Entry
+        let touched: TimeInterval
+        var uncertain: Bool
+        var payload: [String:Any] {
+            ["goal":entry.request, "state":entry.phase, "steps":entry.count, "result":entry.result,
+             "issuedUnknown":uncertain, "recent":entry.steps.suffix(4).map {
+                ["action":$0.action, "result":$0.outcome]
+             }]
+        }
+    }
+    struct Assessment: Sendable {
+        let request: SpeechRequest
+        let words: String
+        let candidates: [Fact]
+        let deadline: TimeInterval
+        var requiresReview: Bool { candidates.contains(where:\.uncertain) }
+    }
+    enum Assignment {
+        case start, append(LiveRevision), evaluate(Assessment), ignored, blocked(String)
+    }
+    private(set) var sequence: UInt64 = 0
+    private(set) var intents = [UUID: Intent]()
+    private var recent = [Fact]()
+    private(set) var previousTask = [UUID:UUID]()
+    private var revoked = Set<UUID>()
+    private var latestTurn = 0
+    private var owner: UUID?
+    private(set) var active: UUID?
+    private(set) var epoch = UUID()
+    static let lifetime: TimeInterval = 30
+    static let limit = 3
+
+    func reset() {
+        epoch = UUID()
+        owner = nil
+        active = nil
+        recent.removeAll()
+        previousTask.removeAll()
+        intents.removeAll()
+        revoked.removeAll()
+        latestTurn = 0
+    }
+
+    func keep(_ trip: Trip, display: UInt32?, now: TimeInterval, detail: String, unresolved: Bool = false) {
+        guard !revoked.contains(trip.id) else { return }
+        recent.removeAll { $0.id == trip.id || (!($0.uncertain) && now - $0.touched > Self.lifetime) }
+        if trip.phase == .stopped {
+            revoke(trip.id)
+            return
+        }
+        let uncertain = unresolved || trip.steps.contains { $0.delivery == .unverified || $0.delivery == .partialInput }
+        let entry = ConversationHistory.entry(trip,status:detail)
+        if !Boundary.sensitive(trip.goal), !ConversationHistory.privateContent(trip.goal) {
+            recent.insert(Fact(id:trip.id,display:display,entry:entry,touched:now,uncertain:uncertain),at:0)
+            var count = 0
+            recent.removeAll { fact in
+                if fact.uncertain { return false }
+                count += 1
+                return count > Self.limit
+            }
+            // Long-lived delivery fences live in ActionLedger, not in
+            // transcript history. Drop excess *context*, never receipts.
+            if recent.count > 2 * Self.limit { recent.removeLast(recent.count - 2 * Self.limit) }
+        }
+        guard trip.id == owner, let active else { return }
+        if uncertain { intents[active]?.state = .checking(trip.id) }
+        else if trip.phase == .finished { intents[active]?.state = .completed }
+        else if trip.phase == .failed { intents[active]?.state = .needsUser(detail) }
+    }
+
+    func revoke(_ id: UUID) {
+        revoked.insert(id)
+        recent.removeAll { $0.id == id }
+        previousTask = previousTask.filter { $0.key != id && $0.value != id }
+        guard owner == id else { return }
+        if let active { intents[active]?.state = .cancelled }
+        owner = nil
+        active = nil
+    }
+
+    func candidates(display:UInt32?, now:TimeInterval) -> [Fact] {
+        Array(recent.lazy.filter {
+            $0.display == display && !$0.uncertain && now >= $0.touched && now - $0.touched <= Self.lifetime
+        }.prefix(Self.limit))
+    }
+
+    func stillValid(_ fact: Fact, display:UInt32?, now:TimeInterval) -> Bool {
+        guard fact.display == display, !revoked.contains(fact.id), now >= fact.touched,
+              fact.uncertain || now - fact.touched <= Self.lifetime else { return false }
+        return recent.contains {
+            $0.id == fact.id && $0.display == display && $0.touched == fact.touched &&
+                $0.entry.count == fact.entry.count && $0.uncertain == fact.uncertain
+        }
+    }
+
+    func link(_ child:UUID, to fact:Fact, confirmed:Bool) {
+        if confirmed, let index = recent.firstIndex(where:{ $0.id == fact.id }) {
+            recent[index].uncertain = false
+        }
+        if previousTask.count >= 128 { previousTask = previousTask.filter { key,_ in recent.contains { $0.id == key } } }
+        if child != fact.id { previousTask[child] = fact.id }
+    }
+
+    func linkedFact(for child: UUID, display:UInt32?, now:TimeInterval) -> Fact? {
+        guard let parent = previousTask[child], let fact = recent.first(where:{ $0.id == parent }),
+              !fact.uncertain, stillValid(fact,display:display,now:now) else { return nil }
+        return fact
+    }
+
+    func candidateFacts(display:UInt32?, now:TimeInterval) -> [Fact] {
+        let relevant = recent.filter { $0.display == display && now >= $0.touched &&
+            ($0.uncertain || now - $0.touched <= Self.lifetime) }
+        let selected = relevant.filter { $0.id == owner } + relevant.filter { $0.id != owner }
+        return Array(selected.prefix(Self.limit))
+    }
+
+    /// Only an exact source revision can update an intent. A subsequent
+    /// turn may provide new instructions, but cannot revive a retired run.
+    func assign(_ request: SpeechRequest, words: String, trip: Trip?, display: UInt32?,
+                phase: TravelPhase, now: TimeInterval) -> Assignment {
+        let previous = intents[request.id]
+        guard request.turn >= latestTurn, request.revision > (previous?.request.revision ?? 0),
+              request.turn > latestTurn || active == request.id || previous != nil else { return .ignored }
+        sequence &+= 1
+        latestTurn = request.turn
+        intents[request.id] = Intent(request:request,revision:previous?.revision,state:.assigning,sequence:sequence)
+        if intents.count > 128 {
+            let inactive = intents.filter { key, value in
+                guard key != request.id, key != active else { return false }
+                switch value.state {
+                case .completed,.cancelled,.superseded,.needsUser: return true
+                default: return false
+                }
+            }
+            if let oldest = inactive.min(by:{ $0.value.sequence < $1.value.sequence }) { intents[oldest.key] = nil }
+        }
+        guard ![.approval,.guiding,.paused].contains(phase),
+              request.task.map({ !revoked.contains($0) }) ?? true,
+              !words.trimmed.isEmpty, words.count <= LiveOperator.speechLimit else {
+            return block(request,"操作已暂停或目标已变化，请先确认当前任务。")
+        }
+        let same = trip.map { $0.id == owner && !revoked.contains($0.id) } ?? false
+        if request.correctionStart == 0 && !request.amendment {
+            let standalone = request.purpose == .resolve && request.task == nil && !phase.active
+            let linked = request.purpose == .repair && same && phase.active && request.task == trip?.id &&
+                request.step == trip?.steps.count
+            guard previous == nil, standalone || linked else {
+                return block(request,"本次改口没有可核对的目标，请重新说明。")
+            }
+        } else if request.correctionStart != nil {
+            guard request.purpose == .repair, same, phase.active, let trip, request.task == trip.id,
+                  previous?.revision?.trip == trip.id, request.step == trip.steps.count,
+                  request.correction(in:words)?.trimmed.isEmpty == false else {
+                return block(request,"原步骤已变化，请重新说明要更正的操作。")
+            }
+        }
+        if let current = trip, same, phase.active || phase == .finished,
+           request.task == current.id || previous?.revision?.trip == current.id,
+           current.steps.count >= request.step, request.purpose != .observe, request.purpose != .repair,
+           request.purpose == .extend || request.amendment {
+            if let stored = previous?.revision, stored.trip == current.id {
+                return .append(stored.revised(words))
+            }
+            return .append(LiveRevision(trip:current.id,spoken:words,extending:current.goal))
+        }
+        let review = request.purpose == .resolve || request.purpose == .extend || request.purpose == .repair ||
+                     (phase.active && request.purpose == .plan) || request.amendment
+        if review {
+            let selected = candidateFacts(display:display,now:now)
+            return .evaluate(Assessment(request:request,words:words,candidates:selected,
+                                        deadline:now + Self.lifetime))
+        }
+        return .start
+    }
+
+    @discardableResult func block(_ request: SpeechRequest, _ reason: String) -> Assignment {
+        intents[request.id]?.state = .needsUser(reason)
+        return .blocked(reason)
+    }
+
+    func bind(_ request: SpeechRequest, to revision: LiveRevision) {
+        guard intents[request.id]?.request.revision == request.revision else { return }
+        if let active, active != request.id, let prior = intents[active] {
+            switch prior.state {
+            case .planning,.assigning: intents[active]?.state = .superseded(request.id)
+            case .issued:
+                if let previous = prior.revision { intents[active]?.state = .checking(previous.trip) }
+            default: break
+            }
+        }
+        owner = revision.trip
+        active = request.id
+        intents[request.id]?.revision = revision
+        intents[request.id]?.state = .planning(revision.trip)
+    }
+
+    /// A late driver notification for an older run is still a delivery
+    /// fact in the ledger. It must not advance a different intent.
+    func issued(_ action:UUID, task:UUID, evidence:SpeechRequest?) {
+        guard let evidence, owns(evidence,task:task),
+              case .planning(let planned)? = intents[evidence.id]?.state, planned == task else { return }
+        intents[evidence.id]?.state = .issued(action)
+    }
+
+    func reconcile(_ action:UUID, task:UUID, evidence:SpeechRequest?, uncertain:Bool) {
+        guard let evidence, owns(evidence,task:task),
+              case .issued(let issued)? = intents[evidence.id]?.state, issued == action else { return }
+        intents[evidence.id]?.state = uncertain ? .checking(task) : .planning(task)
+    }
+
+    /// A repeated request is a status inquiry. It may release a hold on
+    /// the original proposal, but it never supplies new input authority.
+    enum Repetition:Equatable { case running, completed, pending, notSent, unbound }
+    func repetition(for task:UUID, display:UInt32?, now:TimeInterval, pending:Bool) -> Repetition {
+        guard task == owner, !revoked.contains(task), let active, let item = intents[active],
+              item.revision?.trip == task else { return .unbound }
+        if pending { return .pending }
+        switch item.state {
+        case .checking,.issued: return .pending
+        case .planning,.assigning: return .running
+        case .completed,.needsUser:
+            guard let fact = candidateFacts(display:display,now:now).first(where:{ $0.id == task }) else { return .unbound }
+            if fact.uncertain { return .pending }
+            if case .completed = item.state { return .completed }
+            return .notSent
+        case .cancelled,.superseded: return .unbound
+        }
+    }
+
+    func owns(_ request:SpeechRequest, task:UUID) -> Bool {
+        active == request.id && owner == task && !revoked.contains(task) &&
+            intents[request.id]?.request.revision == request.revision
+    }
+}

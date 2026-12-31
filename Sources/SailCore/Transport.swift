@@ -205,9 +205,11 @@ public final class PrivateTransport: StepTransport, @unchecked Sendable {
         guard http.expectedContentLength <= 8_000_000 else { throw SailError("回复超出安全长度。") }
         let isSSE = http.mimeType?.lowercased() == "text/event-stream"
         var tools = Set<String>()
+        var actFormat = PlannerTools.ActFormat.original
         if api == .responses, let data = request.httpBody, data.range(of:Data("\"tool_choice\"".utf8)) != nil,
            let packet = try JSONSerialization.jsonObject(with:data) as? [String:Any],
            packet["tool_choice"] as? String == "required", let offered = packet["tools"] as? [[String:Any]] {
+            actFormat = PlannerTools.ActFormat(offered)
             tools = Set(offered.compactMap { $0["name"] as? String })
         }
         if !isSSE {
@@ -222,9 +224,9 @@ public final class PrivateTransport: StepTransport, @unchecked Sendable {
                 guard data.count <= 2_000_000 else { throw SailError("回复过长，请开启流式传输或缩短回答。") }
             }
             try Task.checkCancellation()
-            return try ReplyAccumulator.full(data, api: api, tools:tools)
+            return try ReplyAccumulator.full(data, api: api, tools:tools, actFormat:actFormat)
         }
-        var accumulator = ReplyAccumulator(api: api, tools:tools)
+        var accumulator = ReplyAccumulator(api: api, tools:tools, actFormat:actFormat)
         var reader = StepReader()
         var line = Data()
         var event = ""

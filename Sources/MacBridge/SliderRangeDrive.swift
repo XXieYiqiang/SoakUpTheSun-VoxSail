@@ -141,6 +141,7 @@ import SailCore
                               value.desired(request) == desired else { throw SailError("无法核实原可写滑杆。") }
                         try checkLease()
                         if value.verifies(desired) { return true }
+                        try InputMoment.current?.checkAdmission()
                         InputMoment.current?.note(.control)
                         issued = true
                         _ = AXUIElementSetAttributeValue(fresh.node,kAXValueAttribute as CFString,NSNumber(value:desired))

@@ -87,7 +87,7 @@ public enum TravelPhase: String, Sendable {
 
 public struct TravelStep: Hashable, Identifiable, Sendable {
     public enum Delivery: Sendable { case desktop, annotation, reply, observation, partialInput, unverified }
-    public let delivery: Delivery
+    public internal(set) var delivery: Delivery
     public let id = UUID()
     public let label: String
     public let symbol: String
@@ -112,11 +112,23 @@ public struct TravelStep: Hashable, Identifiable, Sendable {
 }
 
 public struct Trip: Identifiable, Sendable {
+    enum VoiceView: Sendable { case directed, current, list }
+    // A stamped speech request supplies its own scope. A matching word
+    // later in the transcript must not change permission on the first step.
+    private(set) var voiceView: VoiceView?
+    mutating func adoptScope(_ evidence: SpeechRequest?) {
+        guard let evidence else { return }
+        if evidence.purpose == .observe { voiceView = .current }
+        else if evidence.scansList { voiceView = .list }
+        else if voiceView == nil || !evidence.amendment { voiceView = .directed }
+        requestedView = nil
+        resumedComparison = nil
+    }
     public let id: UUID
     public var goal: String {
         didSet {
             guard oldValue != goal else { return }
-            let updated = ViewRequirement(goal)
+            let updated = voiceView == nil ? ViewRequirement(goal) : nil
             if updated != nil || !goal.hasPrefix(oldValue) { resumedComparison = nil }
             if updated != requestedView {
                 selectedSort = false
@@ -274,7 +286,7 @@ public struct Trip: Identifiable, Sendable {
     var forcedInspection = false
     var inspectionOnly: Bool {
         get {
-            if forcedInspection { return true }
+            if forcedInspection || voiceView == .current { return true }
             guard let viewRule else { return false }
             switch viewRule.scope {
             case .visible: return true
@@ -317,14 +329,18 @@ public struct Trip: Identifiable, Sendable {
     public let rehearsal: Bool
     public var duration: TimeInterval { (ended ?? Date()).timeIntervalSince(started) }
     public init(goal: String, mode: DriveMode, rehearsal: Bool) {
+        self.init(goal:goal,mode:mode,rehearsal:rehearsal,evidence:nil)
+    }
+    init(goal: String, mode: DriveMode, rehearsal: Bool, evidence: SpeechRequest?) {
         self.id = UUID()
         self.goal = goal
-        self.requestedView = ViewRequirement(goal)
+        self.requestedView = evidence == nil ? ViewRequirement(goal) : nil
         self.title = Self.defaultTitle(for: goal)
         self.started = Date()
         self.mode = mode
         self.rehearsal = rehearsal
         self.phase = .preparing
+        adoptScope(evidence)
     }
 }
 
@@ -417,6 +433,8 @@ public struct PlanningContext: Sendable {
     var returnView: Data?
     var markReview: MarkReview.Reason?
     var verifyReceiptOnly = false
+    var submissionReview = false
+    var scanReview: ScanReview?
     var missedAt: Spot?
     var avoidMarks: [Patch] = []
     public var crop: Patch?
@@ -438,6 +456,8 @@ public struct PlanningContext: Sendable {
     var visualOpening: VisualOpening?
     var duringSpeech = false
     var openSpeech:OpenSpeech?
+    var assignment:ConversationCoordinator.Assessment?
+    var relatedTask: ConversationCoordinator.Fact?
     var resumingElsewhere = false
     var taskSlots: [SpokenContext.Slot] = []
     public var canAct: Bool { trip.mode != .coach }
@@ -466,6 +486,8 @@ public struct Proposal: Sendable, Equatable {
     // The ID comes from our own transport. No model output sets this field.
     var privateReply: UUID?
     var openReading:OpenTaskReading?
+    var receiptReading:ReceiptReading?
+    var boundedSelection = false
     // A light first look cannot consume the live model's request to
     // reason about the remainder of a longer task.
     var preservePlanning = false
@@ -569,11 +591,15 @@ public struct NavigationPolicy: Sendable {
     public var continuousLive = false
     package var planningRoute: PlanningRoute = .automatic
     package var modelReady = false
+    var evidence: SpeechRequest?
+    var assessment: ConversationCoordinator.Assessment?
+    var needsAssignment: Bool { assessment != nil }
+
 
     /// An explicit screen handoff owns the next decision. Preview filtering,
     /// initial dispatch and a revised utterance must agree on this boundary.
     var allowsNativeOpening: Bool {
-        runsDirectly && localIntents && !preferPlanner &&
+        !needsAssignment && evidence?.purpose != .observe && runsDirectly && localIntents && !preferPlanner &&
             (!continuousLive || (!visualIntent && visualOpening == nil && planningRoute != .visual && planningRoute != .parallel))
     }
 

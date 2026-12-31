@@ -103,12 +103,14 @@ extension PlannerCapabilities {
     private static func openingAct(direct: Bool) -> PlannerTools.Map? {
         guard let action = functionByAction[.batch] else { return nil }
         let gestures = desktopSteps.filter { !$0.actions.contains(where: \.isAside) }
-        return PlannerTools.tool(action.name, "执行一个已明确的首步，随后观察。", [
-            "after": Parameter.observe.schema(.screen),
-            "sequence": ["type": "boolean", "enum": [false]] as PlannerTools.Map,
-            "steps": ["type": "array", "minItems": 1, "maxItems": 1,
-                      "items": ["anyOf": gestures.compactMap { $0.definition(.screen, direct: direct) }]] as PlannerTools.Map
-        ])
+        let steps:PlannerTools.Map = ["type":"array", "minItems":1, "maxItems":1,
+            "items":["anyOf":gestures.compactMap { $0.definition(.screen,direct:direct) }]]
+        var fields:PlannerTools.Map = ["steps":steps]
+        if !direct {
+            fields["after"] = Parameter.observe.schema(.screen)
+            fields["sequence"] = ["type":"boolean", "enum":[false]] as PlannerTools.Map
+        }
+        return PlannerTools.tool(action.name, "执行一个已明确的首步，随后观察。", fields)
     }
     private static let screenWait = functionByAction[.wait]?.definition(in: .inspect)
 
@@ -125,7 +127,13 @@ extension PlannerCapabilities {
                 switch function.action {
                 case .ask: return nil
                 case .wait: return screenWait
-                case .batch: return function.definition(in: scope, direct: true, redirect:redirect)
+                case .batch where scope == .screen || scope == .history:
+                    // The tool always observes after its last row. Derive
+                    // sequencing from the validated actions. Bookkeeping
+                    // uses its own optional calls and cannot delay step one.
+                    return PlannerTools.tool(function.name,function.purpose,[
+                        "steps":Parameter.steps.schema(scope,direct:true,redirect:redirect)])
+                case .batch: return function.definition(in:scope,direct:true,redirect:redirect)
                 default: break
                 }
             }

@@ -295,6 +295,16 @@ import SailCore
             self.voiceLog.feedback(answered:answered)
             if answered && !self.understanding && self.interpretation == nil { self.voiceHint = "" }
         }
+        nav.requestContinuation = { [weak self] in self?.call.offerContinuation() }
+        call.waitingForContinuation = { [weak self] task, turn in
+            guard let self, linkedTask == task, assistsLocally else { return false }
+            return nav.waitingForContinuation(task:task,turn:turn,preservingFirst:call.preservingFirst)
+        }
+        call.repeatedRequest = { [weak self] task, turn in
+            guard let self, self.assistsLocally, self.call.speechTurn == turn,
+                  let status = self.nav.repeatStatus(for:task,turn:turn) else { return }
+            self.progressHint(status)
+        }
         call.localDeclined = { [weak self] in
             self?.nav.resolveSpeech()
             self?.continuation = SpokenContinuation()
@@ -1396,6 +1406,12 @@ extension Studio {
                 voiceHint = preferences.mode == .automatic ? "未收到完整的更正，已保留进度。" : "没确认完整指令，请再说一次。"
             }
         case .superseded(let heard):
+            if call.usesModelStream, privatePolicy.continuousLive {
+                // New words invalidate dependent output. The keyed decision
+                // below updates the existing task without tearing down its run.
+                nav.clearSpeechTarget()
+                return
+            }
             let revision = pendingWords(heard)
             // Growing speech is not a cancellation. Keep the flight and
             // its receipts until the updated goal reaches the executor.
@@ -1465,8 +1481,13 @@ extension Studio {
             } else {
                 progressHint("正在听，准备下一步。")
             }
-        case .reconsider(let heard, let correcting):
+        case .reconsider(let heard, let correcting), .amend(let heard,let correcting):
             possibleReminder = nil
+            if let intent = call.speechRequest, privatePolicy.continuousLive,
+               nav.phase != .question, nav.checkpoint == nil {
+                receiveSpeech(intent,words:heard)
+                return
+            }
             if let speech = call.openAdmission {
                 guard let model = call.sessionPlanner, privatePolicy.continuousLive,
                       voiceContext?.canFinishTurn(in:nav.spokenContext,lastTrip:nav.trip?.id) == true else {
@@ -1844,6 +1865,43 @@ extension Studio {
             relating = nil
             refresh()
         }
+    }
+
+    private func receiveSpeech(_ intent: SpeechRequest, words: String) {
+        guard call.state == .sharing, intent.turn == call.speechTurn, let model = call.sessionPlanner,
+              privatePolicy.runsDirectly, call.monitor != nil else {
+            voiceHint = "这句要求的通话或屏幕已变化，未发出操作。"
+            call.report(.withdrawn)
+            return
+        }
+        let limits = privatePolicy
+        voiceLog.handoff()
+        admittedWords = words
+        clearOffer()
+        switch nav.receive(intent,words:words,policy:limits,model:model) {
+        case .ignored: break
+        case .blocked(let reason):
+            voiceHint = reason
+            voiceLog.conclude(.paused)
+            call.report(.paused)
+        case .updated(let revision):
+            acceptLiveAddition(words,model:model,revision:revision,turn:intent.turn)
+        case .started(let revision):
+            liveRevision = revision
+            linkedTask = revision.trip
+            linkedSpeech = (intent.turn,words)
+            voiceContext = nav.spokenContext
+            showVoiceResult = true
+            reportedSteps = -1
+            lastPhase = nil
+            model.remember(words,for:revision.trip,turn:intent.turn)
+            voiceLog.started(nav.phase,task:revision.trip,turn:intent.turn)
+            voiceHint = ""
+            call.settle(.accepted,for:intent.turn)
+            if !call.hearing { nav.finishSpeaking() }
+            feedbackForConversation()
+        }
+        refresh()
     }
 
     private func acceptLiveAddition(_ words:String, model:ModelPlanner, revision:LiveRevision, turn:Int? = nil,

@@ -166,7 +166,8 @@ package enum CursorFeedback {
         default: break
         }
     }
-    private func down(_ event: CGEvent, release: CGEvent) {
+    private func down(_ event: CGEvent, release: CGEvent) throws {
+        try InputMoment.current?.checkAdmission()
         releases.append(release)
         send(event)
     }
@@ -278,7 +279,7 @@ package enum CursorFeedback {
                     on.keyboardSetUnicodeString(stringLength: b.count, unicodeString: b.baseAddress!)
                     off.keyboardSetUnicodeString(stringLength: b.count, unicodeString: b.baseAddress!)
                 }
-                down(on, release: off)
+                try down(on, release: off)
                 up()
                 progress(i + 1)
                 guard i + 1 < total else { break }
@@ -335,6 +336,7 @@ package enum CursorFeedback {
             else { throw SailError("无法生成滚动事件。") }
             wheel.location = p
             wheel.flags = []
+            try InputMoment.current?.checkAdmission()
             send(wheel)
         case .drag(let start, let end):
             let a = point(start)
@@ -520,7 +522,7 @@ package enum CursorFeedback {
             let on = try keyEvent(code, pressed: true, flags: flags)
             on.type = .flagsChanged
             off.type = .flagsChanged
-            down(on, release: off)
+            try down(on, release: off)
         }
         return flags
     }
@@ -529,7 +531,7 @@ package enum CursorFeedback {
         let flags = try press(combo.modifiers)
         let off = try keyEvent(code, pressed: false, flags: flags)
         let on = try keyEvent(code, pressed: true, flags: flags)
-        down(on, release: off)
+        try down(on, release: off)
     }
     private func move(_ position: CGPoint, dragging: Bool = false, right:Bool = false) throws {
         let kind: CGEventType = dragging ? (right ? .rightMouseDragged : .leftMouseDragged) : .mouseMoved
@@ -563,6 +565,6 @@ package enum CursorFeedback {
             e.setIntegerValueField(.mouseEventClickState, value: sequence)
         }
         lastMouse = point
-        down(on, release: off)
+        try down(on, release: off)
     }
 }

@@ -136,7 +136,10 @@ struct PreRoll: Sendable {
 /// the arrival order even if a main actor callback is still in the queue at that point.
 final class VoiceSampleQueue: @unchecked Sendable {
     private let converter: MonoConverter
+    // Both properties are installed before the tap starts, then owned by
+    // the tap under its existing lock. A slow local reader cannot block take().
     var witness:AsyncStream<MonoConverter.Block>.Continuation?
+    var witnessOverflow:(@Sendable () -> Void)?
     private var pending = [MonoConverter.Block]()
     private let lock = NSLock()
     private var failure: SailError?
@@ -170,7 +173,19 @@ final class VoiceSampleQueue: @unchecked Sendable {
             pending.append(packet)
             // Optional consumer never backpressures the uplink. A gap
             // invalidates the local audio timeline for this call.
-            if let witness, case .dropped = witness.yield(packet) { witness.finish() }
+            if let witness {
+                switch witness.yield(packet) {
+                case .dropped:
+                    self.witness = nil
+                    witness.finish()
+                    witnessOverflow?()
+                    witnessOverflow = nil
+                case .terminated:
+                    self.witness = nil
+                    witnessOverflow = nil
+                default: break
+                }
+            }
         }
     }
     func take(final: Bool = false) throws -> [MonoConverter.Block] {

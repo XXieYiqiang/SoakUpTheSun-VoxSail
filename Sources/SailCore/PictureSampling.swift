@@ -37,7 +37,7 @@ struct PictureRaster: Equatable {
 /// Select only the full-screen JPEG. Evidence, OCR and every detail crop
 /// continue to use the original snapshot. No extra model round trip or tile.
 enum PictureSampling {
-    struct Encoding {
+    struct Encoding: Equatable, Sendable {
         let raster: PictureRaster
         let quality: Double
     }
@@ -120,14 +120,39 @@ enum PictureSampling {
               context.markup.isEmpty, context.historyFrames.isEmpty, context.returnView == nil,
               context.comparison.isEmpty, context.recalled == nil, tuning.quality >= 75
         else { return baseline }
+        return adaptive(image,scene:context.scene,settings:settings,baseline:baseline,
+                        visualModel:visualModel,slowLink:slowLink,crop:context.crop,
+                        allowAdjustment:!context.verifyReceiptOnly && !context.trip.inspectionOnly && context.markReview == nil)
+    }
 
+    /// Only immutable image and transport settings belong in this hint.
+    /// When the goal requires a crop, inspection or a denser raster, the
+    /// packet builder will still require an exact encoding match.
+    struct Profile:Sendable, Equatable {
+        let settings:ModelSettings
+        let standalone:Bool
+        let visualModel:String?
+        let slowLink:Bool
+
+        func opening(_ frame:Snapshot, image:CGImage) -> Encoding {
+            let base = Encoding(raster:.session(image,standalone:standalone),
+                                quality:Double(settings.tuning.quality)/100)
+            guard settings.tuning.quality >= 75 else { return base }
+            return adaptive(image,scene:frame,settings:settings,baseline:base,
+                            visualModel:visualModel,slowLink:slowLink,crop:nil,allowAdjustment:true)
+        }
+    }
+
+    private static func adaptive(_ image:CGImage, scene:Snapshot, settings:ModelSettings,
+                                 baseline:Encoding, visualModel:String?, slowLink:Bool,
+                                 crop:Patch?, allowAdjustment:Bool) -> Encoding {
+        let tuning = settings.tuning, ceiling = baseline.raster
         // These are local readability margins for the shipped presets. An
         // unfamiliar model keeps the complete budget, including custom APIs.
         let model = visualModel ?? settings.model
         let localFloor: Double? = settings.onDevice && model == "vl" ? 16 : nil
         guard let glyphFloor = glyphFloor(for: model) ?? localFloor else { return baseline }
 
-        let scene = context.scene
         let points = scene.monitor.bounds.size
         // Both adaptive paths need a usable contrast plane. A smaller
         // sample cannot justify either rescaling or changing JPEG quality.
@@ -137,8 +162,7 @@ enum PictureSampling {
         // A rotated or stale monitor description cannot support a point-size estimate.
         guard abs(xScale - yScale) <= 0.02 * max(xScale, yScale) else { return baseline }
         let boxesPerMillion = Double(scene.words.count) * 1_000_000 / (points.width * points.height)
-        let automatic = tuning.adaptiveJPEG && !tuning.halves && context.crop == nil
-            && !context.verifyReceiptOnly && !context.trip.inspectionOnly && context.markReview == nil
+        let automatic = tuning.adaptiveJPEG && !tuning.halves && crop == nil && allowAdjustment
             && (settings.privateSession || settings.supportsAdaptiveJPEG)
         guard boxesPerMillion < 55 || automatic else { return baseline }
         let projected = min(Double(ceiling.height) / Double(image.height),
@@ -193,7 +217,7 @@ enum PictureSampling {
         let short = Double(min(ceiling.width, ceiling.height))
         keep = max(keep, 32 * (glyphFloor + 1) / short)
         if scene.words.isEmpty { keep = max(keep, 0.94) }
-        if let target = context.crop {
+        if let target = crop {
             guard target.valid else { return baseline }
             let width = target.w * Double(ceiling.width), height = target.h * Double(ceiling.height)
             // Keep the target identifiable on the sole positioning reference,

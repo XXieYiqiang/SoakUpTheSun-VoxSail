@@ -72,6 +72,10 @@ struct ListEvidence: Sendable {
     private var visible = Set<Row>()
     private var incomplete = false
     private var traversal = ListTraversal()
+    // Keep provenance only. A revoked or evicted thumbnail cannot be
+    // reconstructed from a scroll receipt or supplied by a model.
+    private var departures = [PageHistory.View]()
+    private var brokenPath = false
     private(set) var terminal = false
     var count:Int { values.count }
     var connected:Bool { traversal.connected && !incomplete && !visible.isEmpty }
@@ -90,19 +94,44 @@ struct ListEvidence: Sendable {
         place = AttemptMemory.Place(scene)
     }
 
-    mutating func moved(in pane:Patch?, range:ScrollRange?, offset:Double?) {
+    mutating func moved(in pane:Patch?, range:ScrollRange?, offset:Double?, from scene:Snapshot? = nil) {
         if self.pane != nil && self.pane != pane {
             values.removeAll()
             ambiguous.removeAll()
             visible.removeAll()
             traversal = ListTraversal()
             incomplete = true
+            brokenPath = true
         }
+        if let scene, let pane, pane.valid, departures.count < PageHistory.comparisonWidth {
+            departures.append(PageHistory.View(scene))
+        } else { brokenPath = true }
         self.pane = pane
         traversal.moved(pane == nil ? nil : range,by:offset)
     }
 
     mutating func reachedBoundary() { terminal = true }
+
+    /// An explicit subset of pages can be smaller than the whole list.
+    /// Only confirmed movements in this task and this window qualify.
+    func review(in scene:Snapshot, task:Trip, pages:[RememberedPage], targets:[Patch]) -> ScanReview? {
+        guard task.voiceView == .list, let rule = task.viewRule, owns(rule,task:task.id,in:scene),
+              !brokenPath, departures.count == traversal.moves, !departures.isEmpty,
+              !targets.isEmpty, targets.allSatisfy({ $0.valid && pane?.contains($0.center) == true }),
+              !scene.focus.secure, !Boundary.restricted(scene.focus.bundle), scene.image != nil else { return nil }
+        var history = [RememberedPage]()
+        var cursor = task.started
+        for view in departures {
+            guard let page = pages.first(where:{ page in
+                page.task == task.id && page.live && page.isCurrent(on:scene.monitor.id,since:cursor) &&
+                    page.time < scene.taken && page.view == view && page.thumbnail?.isEmpty == false &&
+                    page.id > (history.last?.id ?? 0)
+            }) else { return nil }
+            history.append(page)
+            cursor = page.time
+        }
+        return ScanReview(sources:history,targets:targets)
+    }
 
     func previous(for intent:ViewRequirement,task:UUID,in scene:Snapshot) -> String? {
         guard intent.scope == .list, owns(intent,task:task,in:scene) else { return nil }

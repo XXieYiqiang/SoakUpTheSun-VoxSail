@@ -341,6 +341,8 @@ struct LiveInputTiming {
     private var lastSlice:TimeInterval?
     private var lastActive:TimeInterval?
     private var lastRun:TimeInterval?
+    // Read only. A preparation hint must not consume Live's onset queue.
+    var latestOnset:TimeInterval? { lastRun }
     private var accumulated = 0
     private var energy = 0.0
     // The lower tail of recent RMS levels estimates the room, including a

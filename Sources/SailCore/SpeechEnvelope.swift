@@ -23,11 +23,20 @@ struct SpeechEnvelope {
         let startMS:Int?
         let endMS:Int?
         let bytes:Range<Int>
+        let arrived:ContinuousClock.Instant
+        let formatting:Bool
         var assessedThrough:Int?
         var stage:LiveDecision.Stage?
     }
     private(set) var fragments:[Fragment] = []
     private var totalBytes = 0
+    private var continuous = true
+    var intact: Bool { validIDs && !missingSource && continuous && raw.utf8.count == totalBytes }
+    var contentEnd: Fragment? { fragments.last(where: { !$0.formatting }) }
+    func fragment(_ source:String) -> Fragment? { fragments.last(where: { $0.source == source }) }
+    static func separator(_ delta:String) -> Bool {
+        !delta.isEmpty && delta.allSatisfy { ($0.isWhitespace && !$0.isNewline) || "，,。！？!?、；;".contains($0) }
+    }
 
     // Absolute offsets into this turn. Never find a request by fuzzy suffix
     // matching. Only a rejected, non-executable salutation can advance start.
@@ -44,6 +53,29 @@ struct SpeechEnvelope {
         return String(bytes:raw.utf8.dropFirst(part.lowerBound-base).prefix(part.count),encoding:.utf8)
     }
 
+    var activeSpelling: String {
+        guard let cut = addressJoin, cut.lowerBound >= startByte, cut.upperBound <= totalBytes,
+              let prefix = bytes(startByte..<cut.lowerBound), let suffix = bytes(cut.upperBound..<totalBytes)
+        else { return bytes(effectiveBytes) ?? "" }
+        return prefix + suffix
+    }
+    // Trim only a separately rejected address, never a parameter. A split
+    // address can bridge formatting packets but not a change of speaker.
+    mutating func joinSplitAddress(delta:String, start:Int?) {
+        guard accepted.isEmpty, addressJoin == nil, !Self.separator(delta),
+              let prior = contentEnd, prior.stage == .background, let end = prior.endMS, let start,
+              let part = bytes(startByte..<prior.bytes.upperBound),
+              let prefix = SpokenContinuation.requestPrefix(part) else { return }
+        let rest = delta.drop(while:Self.isSpacing)
+        guard SpokenContinuation.completesRequestPrefix(prefix,with:String(rest),gap:start-end) else {
+            if !ConversationCue.cutsLiveInput(part), !SpeechSyntax(part).negative { startByte = totalBytes }
+            return
+        }
+        let lower = prior.bytes.upperBound - prefix.utf8.count
+        guard lower >= startByte, bytes(lower..<prior.bytes.upperBound) == prefix else { return }
+        startByte = lower
+        addressJoin = prior.bytes.upperBound..<(totalBytes + delta.utf8.count - rest.utf8.count)
+    }
     mutating func excludeGreeting(_ draft:String, retaining prefix:String?) {
         guard accepted.isEmpty, gap == nil, addressJoin == nil,
               let span = bytes(effectiveBytes), span.utf8.elementsEqual(draft.utf8),
@@ -90,7 +122,10 @@ struct SpeechEnvelope {
                          source:String? = nil, start:Int? = nil) {
         if self.turn != turn { self = SpeechEnvelope(); self.turn = turn }
         guard revision > self.revision else { return }
-        if source == nil && !delta.allSatisfy({ $0.isWhitespace || SpeechLexicon.separators.contains($0) }) {
+        let formatting = Self.separator(delta)
+        if revision != self.revision + 1 { continuous = false }
+        if let start, let mediaEnd, start - mediaEnd > SpeechRechecks.quietMS { continuous = false }
+        if source == nil && !formatting {
             missingSource = true
         }
         if let source, source.isEmpty || sourceIDs.count >= LiveOperator.speechLimit ||
@@ -98,7 +133,8 @@ struct SpeechEnvelope {
         let endByte = totalBytes + delta.utf8.count
         if fragments.count == 256 { fragments.removeFirst() }
         fragments.append(Fragment(source:source,revision:revision,previous:self.revision,
-                                  startMS:start,endMS:end,bytes:totalBytes..<endByte))
+                                  startMS:start,endMS:end,bytes:totalBytes..<endByte,
+                                  arrived:now,formatting:formatting))
         totalBytes = endByte
         self.revision = revision
         raw = String((raw + delta).suffix(LiveOperator.speechLimit))

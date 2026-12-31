@@ -181,7 +181,8 @@ import Foundation
         private let update: @MainActor (PlanProgress) -> Void
         private let steps: StepReceiver?
 
-        init(nonce: UUID, parentTokens: Int?, tools: Set<String>, retainContext: Bool = true,
+        init(nonce: UUID, parentTokens: Int?, tools: Set<String>, actFormat:PlannerTools.ActFormat = .original,
+             retainContext: Bool = true,
              timing: PlannerTiming? = nil, update: @escaping @MainActor (PlanProgress) -> Void,
              steps: StepReceiver?) {
             self.nonce = nonce
@@ -190,7 +191,7 @@ import Foundation
             self.timing = timing
             self.update = update
             self.steps = steps
-            result = ReplyAccumulator(api: .responses, tools: tools)
+            result = ReplyAccumulator(api: .responses, tools: tools, actFormat:actFormat)
         }
 
         mutating func accept(_ event: String, current: () -> Bool, onMissing: () -> Void = {}) throws -> Turn? {

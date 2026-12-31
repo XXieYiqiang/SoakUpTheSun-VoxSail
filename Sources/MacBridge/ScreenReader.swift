@@ -270,6 +270,7 @@ struct ScreenScope:Equatable {
     private let media:Bool
     private var planningBoundary:TimeInterval = 0
     func invalidatePlanningFrames() {
+        resetLabels()
         planningBoundary = max(planningBoundary,ProcessInfo.processInfo.systemUptime)
     }
     // A single post-action check does not retire the lower bound: idle
@@ -329,8 +330,81 @@ struct ScreenScope:Equatable {
     private var captureFocus: Focus?
     private var captureTitle: Int?
     private var filter:(scope:ScreenScope,content:SCContentFilter,time:TimeInterval)?
-    private var cached: (stamp: Date, monitor: Monitor, focus: Focus, signature: FrameSignature, words: [WordBox])?
-    private var expiry: Task<Void, Never>?
+    private struct LabelKey: Equatable {
+        let monitor:Monitor
+        let focus:Focus
+        let bounds:CGRect?
+        let title:Int?
+        let signature:FrameSignature
+    }
+    private var reading:(key:LabelKey,task:Task<[WordBox],Error>,id:UUID)?
+    private var consumers = Set<UUID>()
+    private var cached:(stamp:Date,key:LabelKey,words:[WordBox])?
+    private var expiry:Task<Void,Never>?
+    private var labelEpoch:UInt64 = 0
+    private func resetLabels() {
+        labelEpoch &+= 1
+        reading?.task.cancel()
+        reading = nil
+        consumers.removeAll()
+        expiry?.cancel()
+        expiry = nil
+        cached = nil
+    }
+    private func release(_ id:UUID) {
+        guard consumers.remove(id) != nil, consumers.isEmpty else { return }
+        reading?.task.cancel()
+        reading = nil
+    }
+
+    // This is demand-driven. No text is read merely because someone speaks.
+    // The executor checks live focus and the page again after recognition.
+    func labels(_ image:CGImage, monitor:Monitor, focus:Focus, bounds:CGRect?, title:Int?,
+                recognize: @escaping @Sendable (CGImage) async throws -> [WordBox] = {
+                    try await TextVision.readFrame($0)
+                }) async throws -> [WordBox] {
+        guard !focus.secure, !Boundary.restricted(focus.bundle) else { throw CancellationError() }
+        let generation = labelEpoch
+        let signature = await Task.detached(priority:.userInitiated) { FrameSignature(image) }.value
+        try Task.checkCancellation()
+        guard generation == labelEpoch else { throw CancellationError() }
+        guard let signature else {
+            let words = try await recognize(image)
+            try Task.checkCancellation()
+            guard generation == labelEpoch else { throw CancellationError() }
+            return words
+        }
+        let key = LabelKey(monitor:monitor,focus:focus,bounds:bounds,title:title,signature:signature)
+        if let cached, cached.key == key, (0..<2.5).contains(-cached.stamp.timeIntervalSinceNow) {
+            LatencyTrace.record(.labelReuse,0)
+            return cached.words
+        }
+        let consumer = UUID()
+        if let pending = reading, pending.key == key {
+            LatencyTrace.record(.labelReuse,outcome:.inProgress,request:pending.id)
+        } else {
+            reading?.task.cancel()
+            consumers.removeAll()
+            reading = (key,Task { try await recognize(image) },UUID())
+        }
+        guard let active = reading else { throw CancellationError() }
+        consumers.insert(consumer)
+        defer { release(consumer) }
+        let words = try await withTaskCancellationHandler {
+            try await active.task.value
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.release(consumer) }
+        }
+        try Task.checkCancellation()
+        guard reading?.id == active.id, labelEpoch == generation else { throw CancellationError() }
+        cached = (Date(),key,words)
+        expiry?.cancel()
+        expiry = Task { [weak self] in
+            do { try await Task.sleep(for:.milliseconds(2500)) } catch { return }
+            self?.cached = nil
+        }
+        return words
+    }
 
     func clear(physicalChange:Bool = true) {
         epoch &+= 1
@@ -340,9 +414,7 @@ struct ScreenScope:Equatable {
         captureTitle = nil
         strict = false
         filter = nil
-        expiry?.cancel()
-        expiry = nil
-        cached = nil
+        if !physicalChange { resetLabels() }
     }
 
     private static func exclusions() -> Set<ScreenScope.Process> {
@@ -549,24 +621,8 @@ struct ScreenScope:Equatable {
         try verifyLifetime()
         var words = [WordBox]()
         if need == .words {
-            let signature = await Task.detached(priority: .userInitiated) { FrameSignature(shot) }.value
-            try Task.checkCancellation()
-            if let signature, let cache = cached, cache.focus == front,
-                cache.monitor == monitor && cache.signature == signature && -cache.stamp.timeIntervalSinceNow < 2.5
-            {
-                words = cache.words
-            } else {
-                words = try await TextVision.readFrame(shot)
-                try verifyLifetime()
-                if let signature {
-                    cached = (Date(), monitor, front, signature, words)
-                    expiry?.cancel()
-                    expiry = Task { [weak self] in
-                        do { try await Task.sleep(for: .milliseconds(2500)) } catch { return }
-                        self?.cached = nil
-                    }
-                }
-            }
+            words = try await labels(shot,monitor:monitor,focus:front,bounds:rect,title:initialTitle)
+            try verifyLifetime()
         }
         try Task.checkCancellation()
         let sampled = try await SystemView.sample(desktopOn:selected,browser:browser)

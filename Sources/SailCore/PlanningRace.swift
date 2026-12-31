@@ -278,9 +278,12 @@ import Foundation
     private let preferLatest:Bool
     private var ready:[Ticket] = []
     private var running:[Running] = []
-    private static let width = 3
+    private let width:Int
 
-    init(preferLatest:Bool = false) { self.preferLatest = preferLatest }
+    init(preferLatest:Bool = false, width:Int = 3) {
+        self.preferLatest = preferLatest
+        self.width = max(width,1)
+    }
 
     func run(_ operation: @escaping Operation) async throws -> ModelReply {
         try Task.checkCancellation()
@@ -288,10 +291,26 @@ import Foundation
         let value = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (client:CheckedContinuation<ModelReply,Error>) in
                 guard !Task.isCancelled else { client.resume(throwing:CancellationError()); return }
-                if preferLatest, running.count == Self.width, let oldest = running.first?.id {
+                if preferLatest, running.count == width, let oldest = running.first?.id {
                     cancel(oldest)
                 }
-                ready.append(Ticket(id:id,operation:operation,client:client))
+                // A different client's completion can drain this queue.
+                // Restore the submitting task's scope instead of inheriting
+                // whichever proposal released a transport slot.
+                let scope = PlanCoordinator.current
+                let lease = PlanningLease.current
+                let race = PlannerTiming.contest
+                ready.append(Ticket(id:id,operation:{
+                    try await PlanCoordinator.$current.withValue(scope) {
+                        try await PlanningLease.$current.withValue(lease) {
+                            try await PlannerTiming.$contest.withValue(race) {
+                                guard lease?.state != .closed, scope?.closed != true,
+                                      scope?.delivered != true else { throw CancellationError() }
+                                return try await operation()
+                            }
+                        }
+                    }
+                },client:client))
                 drain()
             }
         } onCancel: { Task { @MainActor in self.cancel(id) } }
@@ -300,7 +319,7 @@ import Foundation
     }
 
     private func drain() {
-        while running.count < Self.width, !ready.isEmpty {
+        while running.count < width, !ready.isEmpty {
             let ticket = ready.removeFirst()
             let id = ticket.id, operation = ticket.operation
             let job = Task { [self] in
@@ -359,6 +378,19 @@ extension Proposal {
         let goal: String
         let think: Bool
         var turn: Int? = nil
+        var evidence: SpeechRequest?
+
+        /// A cumulative suffix can preserve an independently verified
+        /// prefix, never its literal arguments, answer or pending submit.
+        func follows(_ earlier:Request) -> Bool {
+            guard let before = earlier.evidence, let after = evidence,
+                  after.id == before.id, after.turn == before.turn, after.revision > before.revision,
+                  before.revision > after.interruptedThrough,
+                  after.purpose == .extend, after.coverage.lowerBound == before.coverage.lowerBound,
+                  after.prefixBytes >= before.coverage.upperBound, after.coverage.upperBound > after.prefixBytes,
+                  goal.utf8.starts(with:earlier.goal.utf8) else { return false }
+            return true
+        }
 
         func matches(_ other: Request) -> Bool {
             turn == other.turn && think == other.think && goal.utf8.elementsEqual(other.goal.utf8)
@@ -387,6 +419,8 @@ extension Proposal {
     private let template:StepStream?
     private var reply: CheckedContinuation<Winner, Error>?
     private let revisions = RevisionBuffer<Request>()
+    private let scope:PlanCoordinator.Scope?
+    private let cadence:PlanCoordinator.Policy
     private var leases = [UUID:PlanningLease]()
     private let batchTask: UUID?
     private var prefixLease: (id:UUID, timer:Task<Void,Never>)?
@@ -395,9 +429,14 @@ extension Proposal {
     private let revised: Work
     private var started = false
     private(set) var latest: Request
+    var checkTarget: (@MainActor (Instruction,SpeechRequest,SpeechRequest) -> RetainedTarget?)?
+    private(set) var verifiedTarget: RetainedTarget?
 
-    init(_ initial:Request, stream:StepStream?, task:UUID? = nil, reserve:@escaping @MainActor () throws -> Void,
+    init(_ initial:Request, stream:StepStream?, task:UUID? = nil,
+         cadence:PlanCoordinator.Policy = .init(), reserve:@escaping @MainActor () throws -> Void,
          revised:@escaping Work) {
+        self.cadence = cadence
+        scope = PlanCoordinator.current
         batchTask = task
         latest = initial
         seed = stream
@@ -418,15 +457,17 @@ extension Proposal {
         } onCancel: { Task { @MainActor in self.cancel() } }
     }
 
-    func append(_ goal:String, think:Bool, turn:Int? = nil, speaking:Bool = false) -> Bool {
+    func append(_ goal:String, think:Bool, turn:Int? = nil, speaking:Bool = false, evidence:SpeechRequest? = nil) -> Bool {
         guard reply != nil else { return false }
-        let request = Request(goal: goal, think: think, turn: turn)
+        let request = Request(goal: goal, think: think, turn: turn, evidence:evidence)
         if let previous = latest.turn, let turn, turn < previous { return false }
         if latest.matches(request) { return true }
         let sameTurn = turn != nil && turn == latest.turn
-        let extending = sameTurn && SpeechRevision.grows(goal,after:latest.goal)
-        guard extending || LiveRevision.continues(goal,after:latest.goal),
-              !Boundary.sensitive(goal), !LocalIntent.isAsideOrRefusal(goal) else { return false }
+        let sourced = request.follows(latest)
+        let legacy = evidence == nil && latest.evidence == nil
+        let extending = sourced || (legacy && sameTurn && SpeechRevision.grows(goal,after:latest.goal))
+        guard extending || (legacy && LiveRevision.continues(goal,after:latest.goal)),
+              !Boundary.sensitive(goal), sourced || !LocalIntent.isAsideOrRefusal(goal) else { return false }
         // Keep one producer for a still valid opening. Its coordinates
         // cannot be previewed and completion clips the rest of the plan.
         let eligible = order.reversed().filter { entry in
@@ -444,9 +485,11 @@ extension Proposal {
         latest = request
         let now = ContinuousClock.now
         let start = revisions.since ?? now
-        if extending && speaking && now < start + SpeechRechecks.quiet {
-            revisions.collect(request,from:start,now:now,quiet:SpeechRechecks.first,
-                              maximum:SpeechRechecks.quiet) { [weak self] ready in
+        let quiet = sourced ? cadence.merge : SpeechRechecks.first
+        let maximum = sourced ? cadence.maximum : SpeechRechecks.quiet
+        if extending && speaking && now < start + maximum {
+            revisions.collect(request,from:start,now:now,quiet:quiet,
+                              maximum:maximum) { [weak self] ready in
                 self?.flush(ready,from:start)
             }
         } else {
@@ -457,6 +500,10 @@ extension Proposal {
     }
 
     private static func reusable(_ previous:Request, for request:Request) -> Bool {
+        if request.follows(previous) {
+            return !Boundary.sensitive(previous.goal) && previous.turn == request.turn
+        }
+        guard request.evidence == nil, previous.evidence == nil else { return false }
         guard !Boundary.sensitive(previous.goal), !LiveRevision.literal(previous.goal),
               !LocalIntent.isAsideOrRefusal(previous.goal) else { return false }
         if PlanningFocus.fieldExtension(request.goal,after:previous.goal) {
@@ -484,8 +531,15 @@ extension Proposal {
         }), live.request.turn == request.turn, request.turn != nil {
             // Give a still-valid independent step a short chance to finish
             // before paying for a second view of the very same screen.
-            let field = PlanningFocus.fieldExtension(request.goal,after:live.request.goal)
-            let limit = live.started + (field ? Self.prefixLifetime : SpeechRechecks.first)
+            let limit:ContinuousClock.Instant
+            if request.follows(live.request) {
+                // One in-flight producer plus one replaceable revision.
+                // New deltas cannot move the original join deadline.
+                limit = live.started + .milliseconds(ResponsePace.minimum)
+            } else {
+                let field = PlanningFocus.fieldExtension(request.goal,after:live.request.goal)
+                limit = live.started + (field ? Self.prefixLifetime : SpeechRechecks.first)
+            }
             if limit > .now {
                 for entry in order where entry.id != live.id { retire(entry.id) }
                 LatencyTrace.record(.planJoined,task:batchTask,kind:.visual)
@@ -504,7 +558,8 @@ extension Proposal {
                entry.started.duration(to:now) >= .milliseconds(ResponsePace.minimum) { return false }
             return streams[entry.id]?.superseded != true && Self.reusable(prior,for:request)
         }
-        let kept = candidates.first(where:{ streams[$0.id]?.claimedAction == true }) ?? candidates.first
+        let kept = request.evidence != nil ? nil :
+            candidates.first(where:{ streams[$0.id]?.claimedAction == true }) ?? candidates.first
         for entry in order where entry.id != kept?.id { retire(entry.id) }
         if prefixLease?.id != kept?.id {
             prefixLease?.timer.cancel()
@@ -545,12 +600,15 @@ extension Proposal {
         let lease = PlanningLease()
         leases[id] = lease
         let work = original ?? revised
+        let scope = self.scope
         jobs[id] = Task { [weak self] in
             let result: Result<FirstAction.Choice,Error>
             do {
                 try Task.checkCancellation()
                 result = .success(try await PlanningLease.$current.withValue(lease) {
-                    try await work(request,stream)
+                    try await PlanCoordinator.$current.withValue(scope) {
+                        try await work(request,stream)
+                    }
                 })
             } catch { result = .failure(error) }
             self?.complete(id,request,result)
@@ -566,8 +624,29 @@ extension Proposal {
 
     /// A new clause can leave a complete earlier movement, click or focus
     /// step actionable. An ASR correction or extending a literal cannot.
-    private func independentOpening(_ choice:FirstAction.Choice, from goal:String,
+    private func independentOpening(_ choice:FirstAction.Choice, from prior:Request,
                                     stream:StepStream?) -> FirstAction.Choice? {
+        let goal = prior.goal
+        if latest.follows(prior) {
+            guard stream?.hasIssue != true, !Boundary.sensitive(goal) else { return nil }
+            let proposal:Instruction?
+            switch choice {
+            case .overlay:return nil
+            case .tool(let item): proposal = item
+            case .visual(let plan): proposal = plan.instructions.first
+            }
+            guard let first = proposal, case .direct(let step) = first,
+                  !step.needsPermission, step.replyPin == nil, step.destinationWindow == nil else { return nil }
+            guard let old = prior.evidence, let new = latest.evidence, new.continues(old) else { return nil }
+            if case .launch = step.action {
+                guard new.preservesFirst else { return nil }
+                return .tool(first)
+            }
+            guard let field = checkTarget?(first,old,new) else { return nil }
+            verifiedTarget = field
+            return .visual(Proposal([first],after:.observe))
+        }
+        guard prior.evidence == nil, latest.evidence == nil else { return nil }
         let fieldOnly = PlanningFocus.fieldExtension(latest.goal,after:goal)
         guard !Boundary.sensitive(goal), !LiveRevision.literal(goal),
               fieldOnly || (!SpokenContinuation.needsObject(goal) && !LiveOpening.unfinished(goal) && latest.retains(goal)),
@@ -622,7 +701,7 @@ extension Proposal {
         if !request.matches(latest) {
             guard case .success(let value) = result, stream?.superseded != true,
                   Self.reusable(request,for:latest),
-                  let first = independentOpening(value,from:request.goal,stream:stream) else {
+                  let first = independentOpening(value,from:request,stream:stream) else {
                 stream?.cancel()
                 // A failed retained locator cannot hold a settled request.
                 // During active speech keep its existing burst deadline.

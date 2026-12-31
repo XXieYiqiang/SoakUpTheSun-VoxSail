@@ -76,27 +76,14 @@ enum PlannerEncoding {
             workspace = nativeTools && !inspecting ? .available(in: context) : []
         }
 
-        // Only withhold bookkeeping for a self-contained first gesture.
-        // A revision with another clause, a named task or an unknown verb
-        // retains the full menu. This never authorizes the gesture.
+        // A speculative first view may locate one gesture, never commit a
+        // whole sequence. The scope depends on the planning stage, not on
+        // the language of the transcript. Foreground planning is unaffected.
         private static func singleOpening(_ context: PlanningContext) -> Bool {
-            let trip = context.trip, goal = trip.goal
-            guard trip.steps.isEmpty, trip.notes.isEmpty, !trip.planFirst, context.pages.isEmpty,
-                  context.markup.isEmpty, !context.resumingElsewhere, !context.retryingPlan,
-                  goal.count <= 160, !goal.contains(where: \.isNewline), !LiveRevision.literal(goal),
-                  !goal.normalized.hasAny(["记","命名","名字","名称","标题","任务","叫做","名为","备忘",
-                                           "再","然后","并","之后","同时","顺便","memo","note","task","name","title","remember"]),
-                  let commands = try? Commands.parse(ForecastGoal.key(goal)), commands.count == 1,
-                  let command = commands.first else { return false }
-            switch command {
-            case .locate(_, .click), .locate(_, .hover): return true
-            case .direct(let item):
-                switch item.action {
-                case .click, .hover, .scroll: return true
-                default: return false
-                }
-            default: return false
-            }
+            let trip = context.trip
+            return context.automaticOperation && context.duringSpeech && context.openSpeech == nil &&
+                trip.steps.isEmpty && trip.notes.isEmpty && !trip.planFirst && context.pages.isEmpty &&
+                context.markup.isEmpty && !context.resumingElsewhere && !context.retryingPlan
         }
 
         func attach(to packet: inout Map) {

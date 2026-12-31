@@ -117,17 +117,17 @@ import Foundation
     }
     /// A preopened live lane can ask for a sharp follow-up even before
     /// its first reply. Stateless requests still need full detail.
+    var openingNeedsFullFrame:Bool { !officialAPI || !attemptSocket || !channel.ready }
     func needsFullFrame(parent: UUID?, task: UUID, screen: UInt32, goal: String) -> Bool {
-        guard officialAPI, attemptSocket, channel.ready else { return true }
+        guard !openingNeedsFullFrame else { return true }
         guard let id = parent?.uuidString else { return false }
         guard let branch = branches.last(where: { $0.id == id }), channel.valid(branch.head),
               !branch.omittedCalls, branch.task == task.uuidString, branch.screen == String(screen),
               goal.hasPrefix(branch.goal) else { return true }
         return false
     }
-    private let quickRequests = LiveRequests(preferLatest:true)
+    private let planningRequests = LiveRequests(width:2)
     private let decisions = LiveRequests()
-    private let visualRequests = LiveRequests()
     public init(
         key: String, meter: UsageLog, limits: ModelSettings? = nil,
         network: any StepTransport = PrivateTransport()
@@ -187,9 +187,8 @@ import Foundation
         channel.keepForCall = false
         channel.reset()
         branches.removeAll()
-        quickRequests.cancelAll()
+        planningRequests.cancelAll()
         decisions.cancelAll()
-        visualRequests.cancelAll()
     }
     public func fetch(
         _ request: URLRequest, api: ModelAPI,
@@ -215,8 +214,9 @@ import Foundation
         let visual = receive != nil || payload.range(of: Data("\"continuation\"".utf8)) != nil
             || payload.range(of: Data("\"image_url\"".utf8)) != nil
         let quick = !visual && (payload.range(of:Data("\"quick_tools\"".utf8)) != nil ||
+            payload.range(of:Data("\"\(SpokenValue.schemaName)\"".utf8)) != nil ||
             payload.range(of:Data("\"mac_task\"".utf8)) != nil)
-        let queue = visual ? visualRequests : quick ? quickRequests : decisions
+        let queue = visual || quick ? planningRequests : decisions
         let timing = PlannerTiming(visual: visual)
         if visual { activeVisual[ObjectIdentifier(timing)] = timing }
         defer { if visual { activeVisual.removeValue(forKey: ObjectIdentifier(timing)) } }
@@ -345,6 +345,7 @@ import Foundation
         let format = body["response_format"] as? Map
         let schema = format?["json_schema"] as? Map
         let toolRequest = images == 0 && link == nil && (body["quick_tools"] as? Bool == true ||
+            schema?["name"] as? String == SpokenValue.schemaName ||
             schema?["name"] as? String == "mac_task")
         let limit = max(plan ? 3072 : 256, body["max_tokens"] as? Int ?? 1536)
         let protocolType = prices.api
@@ -464,8 +465,10 @@ import Foundation
         let prepared = try PlannerEncoding.Request(packet, menu: menu)
         outgoing.httpBody = prepared.data
         let steps = images > 0 && link != nil && body["stream_steps"] as? Int == 1 ? receive : nil
+        let reservedInput = textBytes + imageEstimate + (ancestor?.tokens ?? 0)
+        let potentialWrites = officialAPI && prices.model == Self.model ? reservedInput : 0
         let ticket = try meter.reserve(
-            estimate: .init(input: textBytes + imageEstimate + (ancestor?.tokens ?? 0), output: limit), settings: prices)
+            estimate: .init(input:reservedInput,output:limit,cacheWrites:potentialWrites), settings: prices)
         var usage: ModelUsage?
         defer {
             meter.finish(ticket, usage: usage)
@@ -486,10 +489,12 @@ import Foundation
                     // No tool or output has been delivered on this attempt.
                     try Task.checkCancellation()
                     guard ancestor != nil else { throw ResponseChannel.Problem.lostContext }
+                    _ = try PlanCoordinator.current?.reserve(.repair)
                     timing.fallback(.invalid)
                     channel.discard(ancestor)
                 } catch PlannerConnection.Fault.streamRejected {
                     try Task.checkCancellation()
+                    _ = try PlanCoordinator.current?.reserve(.repair)
                     timing.fallback(.socketLimit, status: 400)
                 } catch PlannerConnection.Fault.exhausted {
                     // Nothing was sent. A busy socket cannot block a new request.

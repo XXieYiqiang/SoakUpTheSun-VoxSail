@@ -8,13 +8,30 @@ struct ModelPacket: Sendable {
     var privateWords: [WordBox]? = nil
     var position: PositionRequest?
     var streamSteps = false
+    var receiptOnly = false
+    var scanFrames:Int?
     var openTask = false
+    var candidates: Int?
+    var verifyingPrior = false
+    var verifyingCorrection = false
     var workspace: WorkspaceTools = []
     var otherWindow: UInt32?
+    var preparedID: UUID?
     func decode(_ text: String) throws -> Proposal {
+        if let scanFrames {
+            var result = Proposal([])
+            result.boundedSelection = try ScanReview.accepts(text,frames:scanFrames)
+            return result
+        }
+        if receiptOnly {
+            var result = Proposal([])
+            result.receiptReading = try ReceiptReading.decode(text)
+            return result
+        }
         if openTask {
             var result = Proposal([])
-            result.openReading = try OpenTaskReading.decode(text)
+            result.openReading = try OpenTaskReading.decode(text,candidates:candidates,verifying:verifyingPrior,
+                                                            correcting:verifyingCorrection)
             return result
         }
         if let controls { return try controls.decode(text) }
@@ -54,7 +71,8 @@ enum ModelRequest {
     static func packet(_ context: PlanningContext?, settings: ModelSettings, conversation: ConversationHistory.Snapshot? = nil,
                        turn:UUID? = nil, parent:UUID? = nil, live:String? = nil, calm:Int? = nil,
                        standaloneFrame:Bool = false, nativeTools:Bool = false,
-                       visualModel:String? = nil, slowVisualLink:Bool = false) throws -> ModelPacket {
+                       visualModel:String? = nil, slowVisualLink:Bool = false,
+                       prepared:PreparedPicture? = nil) throws -> ModelPacket {
         let responses = settings.api == .responses
         let picture = settings.share == .picture
         let tuning = settings.tuning
@@ -82,6 +100,7 @@ enum ModelRequest {
         var instruction = position == nil ? (controls?.instructions ?? PlannerPrompts.guide(
             nativeTools: native, inspecting: inspecting, coaching: context?.canAct == false, entry: entry != nil, direct: direct)) : ""
         var images = [(String, Data)]()
+        var preparedID:UUID?
         var workspace: WorkspaceTools = []
         var data: Map = [:]
         if let context {
@@ -92,14 +111,21 @@ enum ModelRequest {
             let sceneIndex = (scene.monitors.firstIndex(of: scene.monitor) ?? 0) + 1
             let trip = context.trip
             let liveGoal = settings.privateSession && direct ? trip.openGoal : trip.goal
-            let activeGoal = settings.privateSession && direct && !specialized && !inspecting && !context.duringSpeech
+            let activeGoal = trip.voiceView == nil && settings.privateSession && direct && !specialized && !inspecting && !context.duringSpeech
                 ? PlanningFocus.current(liveGoal, after:trip.speechCoverage.observedNavigation) : liveGoal
             data["goal"] = activeGoal
+            if settings.privateSession, direct, let fact = context.relatedTask, review == nil {
+                data["relatedTask"] = fact.payload
+                instruction += "\nrelatedTask 是已关联的旧任务事实。用它解析指代和改口，按最新要求执行，不重放旧动作。"
+            }
             if settings.privateSession, direct, !inspecting, !specialized, review == nil {
                 data["taskProgress"] = ["recordedSteps":trip.steps.count,
                                         "freshSpeech":context.incomingSpeechTurn != nil,
                                         "pendingVerification":context.verifyReceiptOnly || trip.execution != nil]
                 instruction += "\n结合本次语音与回执，只规划尚未完成的增量。先做不依赖后文的独立首步。改口替换未执行部分，重复不重做。已下发但结果未知时先核对，不得补发。输入和提交依赖完整参数与已确认焦点，页面变化后重新观察。"
+                if trip.voiceView != nil {
+                    instruction += "\n严格遵循用户指定的观察范围。只读问题或仅需标注时不得操作。跨屏比较仅在授权范围内滚动，核对单位、遗漏与并列，回到目标后重新定位。证据不足先说明。"
+                }
             }
             if let rule = trip.viewRule {
                 instruction += "\n" + rule.instruction
@@ -301,12 +327,15 @@ enum ModelRequest {
                 if marked != nil {
                     instruction += "\n整屏已叠加 marks 中的标注。它们仅用于复核、移动和修改，不是应用控件。局部图和历史原图不含这些标注。"
                 }
-                images.append(
-                    (
-                        "当前整屏，唯一定位基准",
-                        try (marked ?? image).jpeg(
-                            maxSide: size, quality: encoding.quality)
-                    ))
+                let bytes:Data
+                if settings.privateSession, marked == nil, context.crop == nil,
+                   let prepared, prepared.matches(scene,encoding:encoding) {
+                    preparedID = prepared.id
+                    bytes = prepared.jpeg
+                } else {
+                    bytes = try (marked ?? image).jpeg(maxSide:size,quality:encoding.quality)
+                }
+                images.append(("当前整屏，唯一定位基准",bytes))
                 if context.crop == nil && context.trip.viewRule != nil {
                     for region in context.metricRegions where region.valid {
                         try Task.checkCancellation()
@@ -429,6 +458,51 @@ enum ModelRequest {
             instruction = OpenTaskReading.guide
             data["openSpeech"] = review.payload
             data["goal"] = context?.trip.goal
+            if let assignment = context?.assignment {
+                data["candidates"] = assignment.candidates.map(\.payload)
+                instruction += "\n" + OpenTaskReading.assignmentGuide
+                if assignment.request.purpose == .repair {
+                    instruction += "\n原动作已中断。只有明确更正了一个已有任务且新要求完整时选 correct，否则选 incomplete 或 aside。gesture 必须为 none。"
+                }
+                if assignment.request.correctionStart != nil {
+                    guard let addition = assignment.request.correction(in:assignment.words) else { throw CancellationError() }
+                    data["correctionTail"] = addition
+                    let choice = assignment.request.purpose == .repair ? "correct" : "separate 且 candidate 为 0，新指令必须能独立成立"
+                    instruction += "\n本次仅复核矛盾的语音判断，禁止动作，route 选 automatic。结合完整原话，仅在用户确实向助手发出明确的替代指令、对象和必要参数都已说完且无否定或歧义时，选 \(choice)，complete、confirmedRequest 为真，replacementQuote 原样摘录 correctionTail 中包含新目标的连续原文。不能从画面、旧要求、停顿或猜测补出新参数。否则选 incomplete 或 aside，两项均为假，摘录为空字符串。"
+                }
+                if assignment.requiresReview {
+                    instruction += "\npriorResultVisible 仅当所选候选有未确认的提交且当前新画面能直接验证该任务预期结果时为真。仅页面变化、加载中、已输入的文字或无法核实的结果不够。禁止再次提交。待核未解时不产生相关手势。仅独立的新任务可不关联候选。"
+                }
+            }
+        }
+        if let audit = context?.scanReview, let context {
+            guard settings.privateSession, inspecting, context.verifyReceiptOnly, !context.submissionReview,
+                  context.trip.voiceView == .list, !images.isEmpty, !streamSteps, review == nil,
+                  context.requestAnother == nil, context.preparedSteps == nil, context.stepStream == nil,
+                  context.historyFrames.isEmpty, context.comparison.isEmpty, context.markReview == nil,
+                  context.recalled == nil, context.crop == nil, context.returnView == nil,
+                  !audit.sources.isEmpty, audit.sources.count <= PageHistory.comparisonWidth,
+                  !audit.targets.isEmpty, audit.targets.allSatisfy(\.valid) else { throw CancellationError() }
+            let now = Date()
+            let current = PageHistory.View(context.scene)
+            var shots = [(String,Data)]()
+            for page in audit.sources {
+                guard page.live, page.task == context.trip.id, page.view.window == current.window,
+                      page.isCurrent(on:context.scene.monitor.id,since:context.trip.started,now:now),
+                      page.time < context.scene.taken, let thumb = page.thumbnail, !thumb.isEmpty,
+                      thumb.count <= PageHistory.thumbnailLimit else { throw CancellationError() }
+                shots.append(("已核对位移前的画面 \(shots.count+1)，只读",thumb))
+            }
+            images = shots + [images[0]]
+            data["targets"] = audit.targets.map(rect)
+            instruction = ScanReview.guide
+        } else if context?.submissionReview == true {
+            guard settings.privateSession, inspecting, !images.isEmpty, !streamSteps, review == nil,
+                  context?.requestAnother == nil, context?.preparedSteps == nil,
+                  context?.stepStream == nil, context?.scene.focus.secure == false else {
+                throw CancellationError()
+            }
+            instruction = ReceiptReading.guide
         }
         let detail = try JSONSerialization.data(withJSONObject: data, options: [.sortedKeys, .withoutEscapingSlashes])
         guard let serialized = String(data: detail, encoding: .utf8) else { throw SailError("无法编码任务。") }
@@ -516,8 +590,15 @@ enum ModelRequest {
             // A single ordinal has a dedicated visual tool. Its only
             // decision is the target. Reserve the reasoning pass for tasks
             // that actually need a plan, even when the live route said think.
-            if review != nil {
-                body["response_format"] = OpenTaskReading.format
+            if context.scanReview != nil {
+                body["response_format"] = ScanReview.format
+                body["max_tokens"] = 96
+            } else if context.submissionReview {
+                body["response_format"] = ReceiptReading.format
+                body["max_tokens"] = 64
+            } else if review != nil {
+                body["response_format"] = OpenTaskReading.format(assignment:context.assignment != nil,
+                    verifying:context.assignment?.requiresReview == true,correcting:context.assignment?.request.correctionStart != nil)
                 body["max_tokens"] = 192
             } else if context.trip.planFirst, position == nil, !images.isEmpty { body["plan_first"] = true }
         }
@@ -528,8 +609,12 @@ enum ModelRequest {
             instruction.utf8.count + detail.count + (controls?.directive.utf8.count ?? entry?.directive.utf8.count ?? 0) + 180 + (images.count * 4700)
         return ModelPacket(body: result, estimate: ModelUsage(input: input, output: limit), controls: controls, entry: entry,
                            privateWords:settings.privateSession && context?.canAct == true ? context?.scene.words : nil,
-                           position:position, streamSteps:streamSteps, openTask:review != nil, workspace:workspace,
-                           otherWindow:workspace.contains(.sibling) ? context?.scene.otherWindow : nil)
+                           position:position, streamSteps:streamSteps, receiptOnly:context?.submissionReview == true,
+                           scanFrames:context?.scanReview == nil ? nil : images.count,
+                           openTask:review != nil, candidates:context?.assignment?.candidates.count,
+                           verifyingPrior:context?.assignment?.requiresReview == true,
+                           verifyingCorrection:context?.assignment?.request.correctionStart != nil, workspace:workspace,
+                           otherWindow:workspace.contains(.sibling) ? context?.scene.otherWindow : nil, preparedID:preparedID)
     }
 
     static func coord(_ spot: Spot) -> [Int] { [Int((spot.x * 1000).rounded()), Int((spot.y * 1000).rounded())] }
@@ -576,7 +661,8 @@ struct UpdatedWindow: Error {
     private let meter: UsageLog
     private let service: ServiceTransport
     private let channel = ResponseChannel()
-    let forecast = SpeechForecast()
+    let plans = PlanCoordinator()
+    var forecast: SpeechForecast { plans.forecast }
     /// A later utterance may have several alternate plans for the same screen.
     /// Watch every producer until it exits, including a branch with no output.
     private struct ActiveView {
@@ -602,6 +688,21 @@ struct UpdatedWindow: Error {
     var onPrivateFrame: (@MainActor (Snapshot?,Data?) -> Void)?
     private var liveMotion = MotionTiles()
     private var latestView: Snapshot?
+    private let preparation = FramePreparation()
+    package func prepareSpeechView() {
+        guard isPrivateSession, settings.share == .picture else { return }
+        let live = service as? LivePlannerAPI
+        preparation.hint(latestView,profile:.init(settings:live?.packetSettings ?? settings,
+            standalone:live?.openingNeedsFullFrame == true, visualModel:live?.visualModel,
+            slowLink:live?.slowVisualLink == true))
+    }
+    package func invalidatePreparation() { preparation.invalidate() }
+    private weak var verification:ReceiptReview.Events?
+    func subscribe(_ events:ReceiptReview.Events) {
+        verification?.end()
+        verification = events
+        if let latestView { events.post(.frame(latestView)) }
+    }
     private var transmitted: (preview:Data, at:Date)?
     func privateAnchor(on display:UInt32?) -> Snapshot? {
         guard isPrivateSession, let view = latestView, view.monitor.id == display,
@@ -659,6 +760,7 @@ struct UpdatedWindow: Error {
             if liveMotion.changed(frame,since:previous) { steadySince = frame.taken }
         } else { steadySince = frame.taken }
         latestView = frame
+        if settings.share == .picture { preparation.offer(frame) }
         onPrivateFrame?(frame,preview)
         var review = false
         for (id,plan) in visualPlans where !plan.invalidated && frame.taken > plan.scene.taken {
@@ -700,6 +802,9 @@ struct UpdatedWindow: Error {
         for plan in visualPlans.values { plan.job.cancel() }
     }
     public func mediaInterrupted() {
+        invalidatePreparation()
+        verification?.end()
+        verification = nil
         forecast.reset()
         observation = nil
         transmitted = nil
@@ -715,6 +820,8 @@ struct UpdatedWindow: Error {
         plan.job.cancel()
     }
     public func clearPrivateView() {
+        verification?.end()
+        verification = nil
         mediaInterrupted()
         for (id,plan) in visualPlans {
             invalidateView(id, plan, .protectedView)
@@ -839,7 +946,7 @@ struct UpdatedWindow: Error {
     public func disconnect() {
         channel.reset()
         endTurn()
-        forecast.reset()
+        plans.reset()
         acceptedHeads.removeAll()
         observation = nil
         clearPrivateView()
@@ -911,6 +1018,7 @@ struct UpdatedWindow: Error {
             let exclusion:LatencyOutcome? = {
                 if let block = live?.hedgeBlock { return block }
                 if !context.allowHedge || context.retryingPlan { return .recovering }
+                if PlanCoordinator.current?.available == false { return .budgetLimit }
                 if context.trip.rangeVerified { return .verifiedControl }
                 if context.duringSpeech || context.visualOpening != nil || context.requestAnother == nil ||
                     (context.trip.planFirst && (live == nil || !context.automaticOperation)) { return .provisional }
@@ -946,6 +1054,7 @@ struct UpdatedWindow: Error {
                     else { LatencyTrace.record(.backupSkipped,outcome:cause,task:task,step:step,kind:.visual) }
                     throw CancellationError()
                 }
+                guard PlanCoordinator.current?.available != false else { try skip(.budgetLimit) }
                 guard lease?.active != false, self.visualPlans[identity]?.invalidated == false,
                       context.stepStream?.hasIssue != true, context.stepStream?.superseded != true,
                       context.stepStream?.prefixCandidate != true,
@@ -1014,12 +1123,24 @@ struct UpdatedWindow: Error {
                      arrival: PlanningRace? = nil, backup: Bool = false) async throws
         -> Proposal
     {
+        if let scope = PlanCoordinator.current, isPrivateSession {
+            let lane:PlanCoordinator.Lane = backup ? .backup :
+                context?.retryingPlan == true ? .repair : context?.openSpeech != nil ? .evaluation : .visual
+            return try await scope.perform(lane) { [self] attempt in
+                try await requestProposal(context,preview:preview,arrival:arrival,backup:backup,attemptID:attempt.id)
+            }
+        }
+        return try await requestProposal(context,preview:preview,arrival:arrival,backup:backup,attemptID:nil)
+    }
+
+    private func requestProposal(_ context:PlanningContext?, preview:@escaping @MainActor (PlanProgress) -> Void,
+                                 arrival:PlanningRace?, backup:Bool, attemptID:UUID?) async throws -> Proposal {
         let options = (service as? LivePlannerAPI)?.packetSettings ?? settings
         let secret = try await credential()
         try Task.checkCancellation()
         try settings.validate(key: secret)
         let snapshot = isPrivateSession ? memory.snapshot(excluding:context?.trip.id, focusing:context?.trip.openGoal) : nil
-        let nextTurn = isPrivateSession && context != nil ? UUID() : nil
+        let nextTurn = isPrivateSession && context != nil ? (attemptID ?? UUID()) : nil
         let previous = context?.trip.execution.flatMap { receipt -> UUID? in
             if !receipt.states.isEmpty && receipt.states.allSatisfy({ $0 == .skipped }) { return nil }
             return acceptedHeads.last {
@@ -1052,12 +1173,14 @@ struct UpdatedWindow: Error {
         let nativeTools = (service as? LivePlannerAPI)?.canOfferMarkTools == true
         let visualModel = (service as? LivePlannerAPI)?.visualModel
         let slowVisualLink = (service as? LivePlannerAPI)?.slowVisualLink == true
+        let prepared = context.flatMap { preparation.lookup($0.scene) }
         let encodingStarted = ContinuousClock.now
         let packet = try await Task.detached(priority: .userInitiated) {
             try ModelRequest.packet(context,settings:options,conversation:snapshot,turn:nextTurn,parent:previous,
                                     live:live,calm:calm,standaloneFrame:fullFrame,nativeTools:nativeTools,
-                                    visualModel:visualModel,slowVisualLink:slowVisualLink)
+                                    visualModel:visualModel,slowVisualLink:slowVisualLink,prepared:prepared)
         }.value
+        if let matched = packet.preparedID { preparation.consumed(matched) }
         let packetMS = LatencyTrace.ms(since:encodingStarted)
         try Task.checkCancellation()
         var request = URLRequest(url: try settings.endpoint())
@@ -1243,7 +1366,7 @@ extension ModelPlanner {
         request.httpBody = try LocalIntent.request(trip.goal,history:memory.shortcut(for:trip,focusing:trip.goal),launchOnly:true,overlays:menu)
         request.setValue("application/json",forHTTPHeaderField:"Content-Type")
         try Task.checkCancellation()
-        let result = try await service.fetch(request,api:.chat) { _ in }
+        let result = try await requestTool(request)
         try Task.checkCancellation()
         if let (request,only) = menu.resolve(result.content) {
             return .overlay(request,only:only && !LiveRevision.hasFollowup(trip.goal))
@@ -1253,6 +1376,27 @@ extension ModelPlanner {
               let destination = LiveOpening.namedDestination(trip.goal),
               name.normalized == destination.name.normalized, !destination.more else { return nil }
         return intent.instruction.map(FirstAction.Choice.tool)
+    }
+
+    func verifyValue(_ input:SpokenValue, in scene:Snapshot) async throws -> SpokenValue.Source? {
+        guard isPrivateSession, settings.controlledTransport, !scene.focus.secure else { return nil }
+        var request = URLRequest(url:try settings.endpoint())
+        request.httpMethod = "POST"
+        request.httpBody = try input.request()
+        request.setValue("application/json",forHTTPHeaderField:"Content-Type")
+        try Task.checkCancellation()
+        let result = try await requestTool(request)
+        try Task.checkCancellation()
+        return try input.check(result.content,in:scene)
+    }
+
+    private func requestTool(_ request:URLRequest) async throws -> ModelReply {
+        if let scope = PlanCoordinator.current, isPrivateSession {
+            return try await scope.perform(.text) { [self] _ in
+                try await service.fetch(request,api:.chat) { _ in }
+            }
+        }
+        return try await service.fetch(request,api:.chat) { _ in }
     }
 
     func inferIntent(_ words: String, preferred: BrowserSearch.Provider, launchOnly: Bool = false, current: Trip? = nil) async throws -> LocalIntent {
@@ -1272,7 +1416,7 @@ extension ModelPlanner {
         request.httpBody = try LocalIntent.request(words, history:history, launchOnly:launchOnly)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         try Task.checkCancellation()
-        let answer = try await service.fetch(request, api:.chat) { _ in }
+        let answer = try await requestTool(request)
         try Task.checkCancellation()
         let proposed = LocalIntent.decode(answer.content, source:words, preferred:preferred)
         return launchOnly && proposed.isSearch ? .screen : proposed

@@ -1,5 +1,35 @@
 import Foundation
 
+/// Retaining a location across speech revisions requires both the
+/// appropriate model verdict and an independent native identity witness.
+@MainActor package protocol EditableTargetChecking:AnyObject {
+    func editableTarget(at point:Spot, in frame:Snapshot) -> (@MainActor () -> Bool)?
+}
+
+@MainActor package protocol NavigationTargetChecking: AnyObject {
+    func navigationTarget(_ action:SailAction, in frame:Snapshot) -> (@MainActor () -> Bool)?
+}
+
+struct RetainedTarget {
+    let action: SailAction
+    let frame: Snapshot
+    let current: @MainActor () -> Bool
+    var requiresIndependentStep = false
+
+    @MainActor func matches(_ item:PlanItem,in scene:Snapshot) -> Bool {
+        guard item.action == action, !item.needsPermission, !item.requiresMenuPress,
+              !item.requiresNativePress, item.replyPin == nil,
+              item.destinationWindow == nil, !item.reuseLinkTab, item.browserNavigation == nil,
+              scene.monitor == frame.monitor, scene.focus == frame.focus, !scene.focus.secure,
+              frame.browserTitleID == scene.browserTitleID, frame.windowBounds == scene.windowBounds,
+              scene.taken >= frame.taken else { return false }
+        switch action {
+        case .click(_, .single), .scroll(_, .some): return current()
+        default: return false
+        }
+    }
+}
+
 /// An argument or a submission is tied to the exact admitted spelling.
 /// Pointer actions also require an independently retained, rechecked target.
 enum InputDependency {
@@ -11,6 +41,25 @@ enum InputDependency {
         }
     }
     var allowsRetainedHead: Bool { self == .verifiedTarget }
+
+    /// A ready first step need not include a finished payload. While the
+    /// microphone is still extending this utterance, only a byte-exact,
+    /// closed literal can be typed. A planned submission waits separately.
+    static func needsEnd(_ action:SailAction, spoken:String) -> Bool {
+        switch action {
+        case .text(let value):
+            guard !value.isEmpty else { return true }
+            for (left,right) in QuoteScanner.pairs {
+                let wrapped = String(left) + value + String(right)
+                if !value.contains(left), !value.contains(right),
+                   spoken.range(of:wrapped,options:.literal) != nil { return false }
+            }
+            return true
+        case .key(let chord): return chord.description == "return"
+        case .webSearch,.visit,.manageWorkspace: return true
+        default: return false
+        }
+    }
 }
 
 /// Scoped to one call to the input driver. A move toward a target is
@@ -18,13 +67,14 @@ enum InputDependency {
 @MainActor package final class InputMoment {
     package enum Kind: String { case pointer, keyboard, scroll, control }
     @TaskLocal package static var current: InputMoment?
+    private(set) var posted: Date?
     package private(set) var first: (time: TimeInterval, kind: Kind)?
 
     static func tracking(_ action: SailAction) -> InputMoment? {
         switch action {
         case .hold(.modifier,_), .sustain(.modifier): return nil
         case .click, .modifiedClick, .key, .text, .scroll, .drag, .hold, .sustain,
-             .webSearch, .visit, .manageWorkspace: return InputMoment()
+             .launch, .webSearch, .visit, .manageWorkspace: return InputMoment()
         default: return nil
         }
     }
@@ -45,6 +95,7 @@ enum InputDependency {
     package func note(_ kind: Kind, at time: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         guard first == nil, time.isFinite, time >= 0 else { return }
         permitsFirstInput = nil
+        posted = Date()
         first = (time,kind)
         onFirst?(time)
         onFirst = nil
