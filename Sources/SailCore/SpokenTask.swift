@@ -103,6 +103,19 @@ public struct SpokenContext: Sendable, Equatable {
         return current
     }
 
+    /// An explicitly routed turn without a task owner needs no second
+    /// association pass. An existing or parked task retains its own identity.
+    package func routedRequest(_ words:String, continuing linked:UUID?, policy:NavigationPolicy,
+                               correcting:Bool) -> SpokenOffer? {
+        if policy.continuousLive, policy.modelReady, policy.planningRoute != .automatic,
+           !correcting, current == nil, linked == nil, slots.isEmpty,
+           ![.approval,.paused,.question,.guiding].contains(phase) {
+            if let control = explicit(words) { return control }
+            return offer(words,.begin)
+        }
+        return liveRequest(words,continuing:linked,automatic:policy.continuousLive,correcting:correcting)
+    }
+
     /// An automatic Live session never needs a separate task_route request.
     /// Reviewed and compatibility modes retain the explicit association flow.
     public func liveRequest(_ words:String, continuing linked:UUID?, automatic:Bool, correcting:Bool = false) -> SpokenOffer? {

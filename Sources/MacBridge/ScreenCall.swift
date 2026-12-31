@@ -43,6 +43,9 @@ public enum DuplexStatus: Sendable {
     package var localSpeechReviewed: ((Int) -> Void)?
     package var openTaskInput: ((OpenSpeech?) -> Void)?
     package private(set) var openAdmission:OpenSpeech?
+    package var planningRoute: PlanningRoute { stream?.planningRoute ?? .automatic }
+    package var modelReady: Bool { stream?.modelReady == true }
+    package var allowsForecast: Bool { stream?.allowsForecast != false }
 
     private func publishOpenSpeech() {
         guard openTaskInput != nil else { return }
@@ -60,8 +63,6 @@ public enum DuplexStatus: Sendable {
               !failedPeer, speech.task == lastTask?.0, speech.step == lastTask?.1 else { return }
         syncSpeechContext()
         guard let effect = stream?.acceptOpen(reading,for:speech), case .admit = effect else { return }
-        openAdmission = stream?.openAdmission
-        defer { openAdmission = nil }
         handle(effect,run:session)
     }
     public var localDeclined: (() -> Void)?
@@ -421,7 +422,7 @@ public enum DuplexStatus: Sendable {
         if api.wire == .omni {
             omni = OmniSession(operating:operating,wake:options.policy.wake)
         } else if operating {
-            stream = LiveOperator(id:agreement.id,decisions:api.usesLuna,afterTurn:speechTurn,currentProtocol:true)
+            stream = LiveOperator(id:agreement.id,decisions:api.usesLuna,afterTurn:speechTurn,currentProtocol:true,planningPercent:api.effectivePlanningPercent)
         } else {
             captions = LiveCaptions(id:agreement.id,policy:options.policy,classify:options.classify)
         }
@@ -699,7 +700,7 @@ public enum DuplexStatus: Sendable {
                 lastInspection = addition
                 localInspection?(addition)
             }
-            if effect == .none, watching, lastLook != phrase, acceptsQuickTool?() == true {
+            if allowsForecast, effect == .none, watching, lastLook != phrase, acceptsQuickTool?() == true {
                 lastLook = phrase
                 localEffect?(.preflight(phrase,visual:true))
             }
@@ -789,7 +790,7 @@ public enum DuplexStatus: Sendable {
             guard generation == run else { return }
             // Use the first directed fragment to establish the audience.
             // Later words can race their own verdict without waiting for silence.
-            if !opened, !collectingArgument, stream?.addressedDraft == true, stream?.leadingContext.isEmpty != false, acceptsQuickTool?() == true,
+            if allowsForecast, !opened, !collectingArgument, stream?.addressedDraft == true, stream?.leadingContext.isEmpty != false, acceptsQuickTool?() == true,
                let question = conversation?.screenQuestion(text, mode:.automatic),
                LiveOperator.enoughForQuick(text,withMarks:hasQuickMarks?() == true), lastQuick != text,
                LiveOperator.canPreview(question.words) {
@@ -924,6 +925,8 @@ public enum DuplexStatus: Sendable {
                 }
             }
         case .admit(let n, let revision, let text, let think):
+            openAdmission = stream?.openAdmission
+            defer { openAdmission = nil }
             guard state == .sharing, n == speechTurn, conversation?.acceptsUpdates == true else { return }
             if serviceHint == "已停下原操作，正在等改口后的完整目标。" { serviceHint = nil }
             if let label = NameAgreement.Label(text), sessionPlanner?.checkName(text,local:alignedSpeech,turn:n) == true {
@@ -976,6 +979,12 @@ public enum DuplexStatus: Sendable {
                 if started { recordFocusedSearch(stream?.focusedLead(for:n,words:words)) }
                 return
             }
+            if modelReady, allowsForecast, planningRoute != .automatic, hearing,
+               conversation?.hasAdmission == false, quietOperation?() == true,
+               watching || planningRoute == .tools {
+                localEffect?(.preflight(words,visual:planningRoute != .tools))
+                return
+            }
             guard !collectingArgument else { return }
             if recordFocusedSearch(stream?.refreshFocusedSearch(for:n,words:words)) { return }
             guard hearing else { return }
@@ -1008,7 +1017,7 @@ public enum DuplexStatus: Sendable {
             }
             // Don't let a short, unfinished verb consume the entire preview
             // interval. A newly grounded command can race its normal verdict.
-            guard !SpokenContinuation.previewMissingQualifier(words) else { return }
+            guard allowsForecast, !SpokenContinuation.previewMissingQualifier(words) else { return }
             if eligible, watching, acceptsQuickTool?() == true {
                 screenQuestion = conversation?.screenQuestion(words, mode: .automatic)
                 if let question = screenQuestion, lastQuick != words,

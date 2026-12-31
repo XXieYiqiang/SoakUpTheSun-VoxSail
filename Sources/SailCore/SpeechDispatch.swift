@@ -1,5 +1,18 @@
 import Foundation
 
+/// An argument or a submission is tied to the exact admitted spelling.
+/// Pointer actions also require an independently retained, rechecked target.
+enum InputDependency {
+    case currentArgument, verifiedTarget
+    init(_ action:SailAction) {
+        switch action {
+        case .click, .scroll: self = .verifiedTarget
+        default: self = .currentArgument
+        }
+    }
+    var allowsRetainedHead: Bool { self == .verifiedTarget }
+}
+
 /// Scoped to one call to the input driver. A move toward a target is
 /// reversible. A mouse down, key, wheel event or AX press is already issued.
 @MainActor package final class InputMoment {
@@ -10,9 +23,17 @@ import Foundation
     static func tracking(_ action: SailAction) -> InputMoment? {
         switch action {
         case .hold(.modifier,_), .sustain(.modifier): return nil
-        case .click, .modifiedClick, .key, .text, .scroll, .drag, .hold, .sustain, .manageWorkspace: return InputMoment()
+        case .click, .modifiedClick, .key, .text, .scroll, .drag, .hold, .sustain,
+             .webSearch, .visit, .manageWorkspace: return InputMoment()
         default: return nil
         }
+    }
+
+    package struct Superseded: Error {}
+    var permitsFirstInput: (@MainActor () -> Bool)?
+    package var currentAdmission: Bool { first != nil || permitsFirstInput?() != false }
+    package func checkAdmission() throws {
+        if !currentAdmission { throw Superseded() }
     }
 
     package var scrollPane: Patch?
@@ -23,6 +44,7 @@ import Foundation
     var onFirst: ((TimeInterval) -> Void)?
     package func note(_ kind: Kind, at time: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         guard first == nil, time.isFinite, time >= 0 else { return }
+        permitsFirstInput = nil
         first = (time,kind)
         onFirst?(time)
         onFirst = nil

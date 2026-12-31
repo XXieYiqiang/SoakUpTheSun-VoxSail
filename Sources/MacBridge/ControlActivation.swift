@@ -136,6 +136,7 @@ enum ControlActivation {
         try beforeSend()
         // An AX timeout can mean that the target already received the
         // operation. Never synthesize a second click in that case.
+        try InputMoment.current?.checkAdmission()
         InputMoment.current?.note(.control)
         guard AXUIElementPerformAction(control, kAXPressAction as CFString) == .success else {
             throw SailError("无法确认控件是否响应，已停止重复点击。")

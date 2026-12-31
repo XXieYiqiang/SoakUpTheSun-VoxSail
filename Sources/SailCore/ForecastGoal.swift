@@ -53,6 +53,7 @@ struct ForecastPolicy: Equatable {
     let mode: DriveMode
     let review: StepReview
     let live: Bool
+    let route: PlanningRoute
     let local: Bool
     let planner: Bool
     let provider: BrowserSearch.Provider
@@ -71,6 +72,7 @@ struct ForecastPolicy: Equatable {
         mode = policy.mode
         review = policy.stepReview
         live = policy.continuousLive
+        route = policy.planningRoute
         local = policy.localIntents
         planner = policy.preferPlanner
         provider = policy.searchProvider

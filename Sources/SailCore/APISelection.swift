@@ -20,6 +20,8 @@ public struct LiveAPI: Codable, Equatable, Sendable {
     public var model: String
     // Missing in 0.6.0 preferences. Never send a new backend configuration to a third-party gateway.
     public var useLuna: Bool?
+    public var planningPercent: Int?
+    public var effectivePlanningPercent: Int { min(100,max(50,planningPercent ?? 70)) }
     public var supportsLuna: Bool { wire == .live && (try? endpoint()) == LiveSession.endpoint }
     public var usesLuna: Bool { supportsLuna && useLuna != false }
     public init(

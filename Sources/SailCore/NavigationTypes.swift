@@ -567,12 +567,14 @@ public struct NavigationPolicy: Sendable {
     public var visualIntent = false
     /// Continuous conversation alone never authorizes a local submission.
     public var continuousLive = false
+    package var planningRoute: PlanningRoute = .automatic
+    package var modelReady = false
 
     /// An explicit screen handoff owns the next decision. Preview filtering,
     /// initial dispatch and a revised utterance must agree on this boundary.
     var allowsNativeOpening: Bool {
         runsDirectly && localIntents && !preferPlanner &&
-            (!continuousLive || (!visualIntent && visualOpening == nil))
+            (!continuousLive || (!visualIntent && visualOpening == nil && planningRoute != .visual && planningRoute != .parallel))
     }
 
     var allowsLiveShortcut: Bool { continuousLive && allowsNativeOpening }

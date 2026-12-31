@@ -267,21 +267,91 @@ import Foundation
         // Its producer may have started after the Trip's original goal.
         var openingGoal: String?
     }
-    private var addition: LiveAddition?
-    private var speechFlights: SpeechFlights?
-    private let openTask = OpenTaskQueue()
-    private var openLocator:OpenLocator?
-    private var speechAdmission: (task: UUID, worker: UUID, turn: Int)?
-    private var privateDispatch: SpeechDispatch?
-    private var followUp: SpeechDispatch.FollowUp?
+    private var addition: LiveAddition? {
+        get { session.addition }
+        set { session.addition = newValue }
+    }
+    private var speechFlights: SpeechFlights? {
+        get { session.speechFlights }
+        set { session.speechFlights = newValue }
+    }
+    /// One owner of both speculative and admitted work. A new utterance
+    /// invalidates dependencies without resetting the delivery history.
+    @MainActor private final class TaskSession {
+        let openTask = OpenTaskQueue()
+        var revision: UInt64 = 0
+        var addition: LiveAddition?
+        var speechFlights: SpeechFlights?
+        var openLocator: OpenLocator?
+        var speechAdmission: (task: UUID, worker: UUID, turn: Int)?
+        var privateDispatch: SpeechDispatch?
+        var followUp: SpeechDispatch.FollowUp?
+        var firstDispatchAt: TimeInterval?
+        var renewedDispatch: UUID?
+        var openTurn: UUID?
+        var unresolvedSpeech: UUID?
+        var unreviewedTurn: Int?
+        var reviewedOutput = false
+
+        func admit(_ turn:Int?, task:UUID, worker:UUID) {
+            revision &+= 1
+            speechAdmission = turn.map { (task,worker,$0) }
+        }
+
+        func hearing(task:UUID, turn:Int) {
+            revision &+= 1
+            unresolvedSpeech = task
+            unreviewedTurn = turn
+            reviewedOutput = false
+        }
+
+        func resolve() {
+            unresolvedSpeech = nil
+            unreviewedTurn = nil
+            reviewedOutput = false
+        }
+
+        func permits(_ id:UUID, revision stamp:UInt64, dependency:InputDependency) -> Bool {
+            guard let dispatch = privateDispatch, dispatch.id == id else { return false }
+            if revision == stamp { return true }
+            guard unresolvedSpeech == nil, dependency.allowsRetainedHead,
+                  let addition, addition.task == dispatch.task, addition.worker == dispatch.worker,
+                  addition.through >= dispatch.step else { return false }
+            return true
+        }
+    }
+    private let session = TaskSession()
+    private var openTask: OpenTaskQueue { session.openTask }
+    private var openLocator: OpenLocator? {
+        get { session.openLocator }
+        set { session.openLocator = newValue }
+    }
+    private var speechAdmission: (task: UUID, worker: UUID, turn: Int)? {
+        get { session.speechAdmission }
+        set { session.speechAdmission = newValue }
+    }
+    private var privateDispatch: SpeechDispatch? {
+        get { session.privateDispatch }
+        set { session.privateDispatch = newValue }
+    }
+    private var followUp: SpeechDispatch.FollowUp? {
+        get { session.followUp }
+        set { session.followUp = newValue }
+    }
 
     package func beganSpeaking(turn:Int, onset:TimeInterval?) {
         // Snapshot the completed action before a new spelling is admitted.
         // A late transcript cannot make a prior utterance follow a newer input.
         followUp = SpeechDispatch.FollowUp(after:privateDispatch,task:trip?.id,worker:run,turn:turn,onset:onset)
     }
-    private var firstDispatchAt: TimeInterval?
-    private var renewedDispatch: UUID?
+    private var firstDispatchAt: TimeInterval? {
+        get { session.firstDispatchAt }
+        set { session.firstDispatchAt = newValue }
+    }
+    private var renewedDispatch: UUID? {
+        get { session.renewedDispatch }
+        set { session.renewedDispatch = newValue }
+    }
 
     /// The handoff to the input driver, including a still-pending send.
     /// Same uptime domain as voice onset. This is not a delivery receipt.
@@ -318,7 +388,7 @@ import Foundation
 
     private func admitSpeech(_ turn: Int?, for id: UUID) {
         guard trip?.id == id else { return }
-        speechAdmission = turn.map { (id, run, $0) }
+        session.admit(turn,task:id,worker:run)
         if trip?.preparedQuery?.turn != turn { trip?.preparedQuery = nil }
         policy.speechTurn = turn
     }
@@ -352,12 +422,24 @@ import Foundation
         guard let turn, let owner = speechAdmission, owner.task == id else { return false }
         return turn < owner.turn
     }
-    private var openTurn: UUID?
-    private var unresolvedSpeech: UUID?
+    private var openTurn: UUID? {
+        get { session.openTurn }
+        set { session.openTurn = newValue }
+    }
+    private var unresolvedSpeech: UUID? {
+        get { session.unresolvedSpeech }
+        set { session.unresolvedSpeech = newValue }
+    }
     // A quiet, reviewed spelling can end an output wait. It never
     // authorizes input and never erases the pending speech decision.
-    private var unreviewedTurn: Int?
-    private var reviewedOutput = false
+    private var unreviewedTurn: Int? {
+        get { session.unreviewedTurn }
+        set { session.unreviewedTurn = newValue }
+    }
+    private var reviewedOutput: Bool {
+        get { session.reviewedOutput }
+        set { session.reviewedOutput = newValue }
+    }
 
     package func reviewedSpeechBoundary(for task:UUID, turn:Int) {
         guard running, policy.continuousLive, policy.runsDirectly, trip?.id == task,
@@ -387,17 +469,13 @@ import Foundation
             return
         }
         guard running else { return }
-        unresolvedSpeech = id
-        unreviewedTurn = turn
-        reviewedOutput = false
+        session.hearing(task:id,turn:turn)
     }
 
     public func resolveSpeech() {
         trip?.speechCoverage.settle()
         guard unresolvedSpeech != nil else { return }
-        unresolvedSpeech = nil
-        unreviewedTurn = nil
-        reviewedOutput = false
+        session.resolve()
         listeningAfterLaunch?.cancel()
     }
 
@@ -1923,9 +2001,14 @@ extension Navigator {
         guard trip.requests < policy.requests else { throw SailError("已达到本次任务的模型请求上限。") }
         let afterLaunch = trip.steps.count == 1 && trip.liveOpening?.followsWithSearch(trip.goal) == true
         self.trip?.recheckIntent = false
-        // Live already classified the utterance. Let the screen planner see
-        // the complete request, including an unfamiliar destination and its tail.
-        if !policy.continuousLive, !trip.inspectionOnly, policy.visualOpening == nil, !relativeTarget, !asksAboutScreen, !guidedByScreen, policy.localIntents, needsIntent, trip.steps.isEmpty || afterLaunch, !rehearsal, !hintsOnly,
+        // The route belongs to this admission. A quick worker proposes an
+        // instruction only. Both lanes have the same single input consumer.
+        let liveTool = policy.continuousLive && policy.runsDirectly && policy.planningRoute.text &&
+            !awaitingPartial && !awaitingScreenAfterInput && interruptedAction == nil &&
+            !Boundary.sensitive(trip.goal) && !LocalIntent.isAsideOrRefusal(trip.goal)
+        if !policy.continuousLive || liveTool, !trip.inspectionOnly, policy.visualOpening == nil,
+           !relativeTarget, !asksAboutScreen, !guidedByScreen, policy.localIntents, needsIntent,
+           trip.steps.isEmpty || afterLaunch, !rehearsal, !hintsOnly,
             returning == nil, verifyAfterReturn == nil, let local = planner as? ModelPlanner, local.settings.controlledTransport {
             // An early launch was already delivered. Never ask a visual plan
             // to re-open that browser when the remaining clause is a literal
@@ -1945,7 +2028,8 @@ extension Navigator {
             // An ambiguous first action used to pay for a full text round trip
             // before even requesting the first frame. An explicit app or web
             // destination retains the text-only path.
-            if policy.runsDirectly, policy.cadence.pipeline, local.canOverlapIntent,
+            if !liveTool || policy.planningRoute == .parallel,
+               policy.runsDirectly, policy.cadence.pipeline, local.canOverlapIntent,
                trip.steps.isEmpty, trip.requests + 2 <= policy.requests,
                local.privateAnchor(on:display)?.image != nil, browserClause?.browser == nil,
                BrowserClause.opening(trip.goal) == nil, !Boundary.sensitive(trip.goal),
@@ -1954,7 +2038,16 @@ extension Navigator {
             } else {
                 transition(.planning, local.isPrivateSession ? "正在判断任务" : "本机千问正在理解任务，不读取屏幕")
                 self.trip?.requests += 1
-                let intent = try await local.interpret(trip.goal, preferred: policy.searchProvider, current: trip)
+                let intent: LocalIntent
+                do {
+                    intent = try await local.interpret(trip.goal, preferred: policy.searchProvider, current: trip)
+                } catch {
+                    try check(token)
+                    guard liveTool, PlanRecovery.canRetry(error), trip.requests + 1 < policy.requests else { throw error }
+                    // A proposal has no side effects. A failed tool lookup
+                    // can hand off once to the normal grounded planner.
+                    intent = .screen
+                }
                 try check(token)
                 if addition?.worker == token { throw CancellationError() }
                 if let action = intent.instruction, (!afterLaunch && !browserTool) || intent.isSearch {
@@ -2229,6 +2322,14 @@ extension Navigator {
         let requestedAt = Date()
         let ticket = UUID()
         planTicket = ticket
+        let waiting = policy.continuousLive ? Task { @MainActor [weak self] in
+            do { try await Task.sleep(for:.seconds(2)) } catch { return }
+            guard let self, self.run == token, self.phase == .planning, self.planTicket == ticket,
+                  self.preview.isEmpty, self.provisional.isEmpty else { return }
+            self.status = "仍在等待规划结果，可以继续补充或叫停。"
+            self.onChange?()
+        } : nil
+        defer { waiting?.cancel() }
         // Pages the planner can name must survive a burst of background frames
         // until its reply is processed. Expiry and memory limits still apply.
         offeredPages = (ticket, Set(PageHistory.index(context).map(\.id)))
@@ -2380,8 +2481,7 @@ extension Navigator {
                     try await model.shortcut(trip,menu:menu,preferred:provider)
                 },visual:visual)
             }
-            // Only non-continuous input uses a parallel text classifier.
-            return try await FirstAction.choose(stream:nil,quick: {
+            return try await FirstAction.choose(stream:lane,quick: {
                 try await model.interpret(trip.goal, preferred:provider, current:trip)
             },visual:visual)
         }
@@ -4221,6 +4321,16 @@ extension Navigator {
                 LatencyTrace.record(.dispatchReceipt,task:taskID,step:number,kind:kind)
                 self?.onReceipt?(taskID, owner, at, false)
             }
+            let stamp = session.revision, dispatchID = sent.id, dependency = InputDependency(action)
+            // Revalidate after cursor travel, OCR, tab lookup and AX waits.
+            // A retained prefix must have its own explicit step allowance.
+            moment?.permitsFirstInput = { [weak self] in
+                guard let self, self.run == token, self.trip?.id == taskID,
+                      self.trip?.steps.count == number - 1, !self.stopAfterDispatch,
+                      !self.holdingForSpeech, !self.awaitingSpeechRevision,
+                      self.stepStream?.hasIssue != true else { return false }
+                return self.session.permits(dispatchID,revision:stamp,dependency:dependency)
+            }
             privateDispatch = sent
             sending = sent
         } else { sending = nil }
@@ -4282,6 +4392,26 @@ extension Navigator {
                     inserted = count
                 }
             }
+        } catch is InputMoment.Superseded {
+            try check(token)
+            guard sending?.moment?.first == nil else { throw SailError("输入已开始，正在核对实际结果。") }
+            withdrawDispatch()
+            timing?.end(.superseded)
+            awaitingPartial = false
+            trip?.execution?.close()
+            releaseStream()
+            pending = []
+            sequence = nil
+            basis = nil
+            pointer = nil
+            next = .observe
+            if applyAddition(token) { return false }
+            if let current = trip, unresolvedSpeech == current.id {
+                let resumed = try await awaitSpeech(token,message:"已撤回未发出的动作，正在核对最新语音。")
+                guard resumed else { throw SailError("未确认补充内容，旧动作没有发出。") }
+                _ = applyAddition(token)
+            }
+            return false
         } catch let edge as ScrollBoundary {
             try check(token)
             awaitingPartial = false
@@ -4645,9 +4775,10 @@ extension Navigator {
             let moment = sending?.moment
             let pane = moment?.scrollPane ?? updated.visibleWindowPatch ?? .full
             // A composited list or its AX bar can settle after the first
-            // stable image. Probe twice against the original frame and
-            // commit only one observation to the navigation history.
-            for pass in 0...1 {
+            // stable image. Give a delayed compositor a bounded read-only
+            // recovery window. Only the final sample enters the history.
+            let delays: [Duration] = [.milliseconds(140), .milliseconds(280)]
+            for pass in 0...delays.count {
                 guard after.canKeepCue(from:updated), after.browserTitleID == updated.browserTitleID,
                       after.windowBounds == updated.windowBounds, !after.focus.secure else {
                     moment?.scrollReceiver = .pageChanged
@@ -4660,14 +4791,15 @@ extension Navigator {
                 scrollOffset = moment?.readDisplacement?()
                 var history = trip?.attempts ?? AttemptMemory()
                 scrollAdvanced = history.scroll(lines,at:point,from:updated,to:after,pane:pane,offset:scrollOffset)
-                if scrollAdvanced || pass == 1 || (scrollOffset ?? 0) != 0 ||
+                if scrollAdvanced || pass == delays.count || (scrollOffset ?? 0) != 0 ||
+                    unresolvedSpeech != nil || holdingForSpeech ||
                     sending?.issued == nil || addition != nil || stopAfterDispatch || surface.inputIsHeld ||
                     !(surface is any SettlingSurface) {
                     trip?.attempts = history
                     break
                 }
                 let start = ContinuousClock.now
-                try await Task.sleep(for:.milliseconds(140))
+                try await Task.sleep(for:delays[pass])
                 try check(token)
                 after = try await observe(.image,token,confirmingWith:surface as? any SettlingSurface)
                 LatencyTrace.record(.scrollRecheck,LatencyTrace.ms(since:start),
@@ -4724,6 +4856,27 @@ extension Navigator {
                         break
                     }
                 }
+            }
+        }
+        // A slow web view can paint after settle() returns a stable pair.
+        // Reobserve only. Never synthesize another press for a missing receipt.
+        if case .click(let point,.single) = action, let sending, sending.issued != nil,
+           policy.continuousLive, policy.runsDirectly, decision == .allow, !item.needsPermission,
+           !resumingWindow, !stopAfterDispatch, addition == nil, unresolvedSpeech == nil,
+           !surface.inputIsHeld, let observer = surface as? any SettlingSurface,
+           after.canKeepCue(from:updated), !after.focus.secure, after.browserTitleID == updated.browserTitleID,
+           !SpeechDispatch.ClickEffect.inspect(point,before:updated,after:after,
+                    sceneChanged:after.significantlyDiffers(from:updated)).observed {
+            try await Task.sleep(for:.milliseconds(180))
+            try check(token)
+            if addition == nil, !stopAfterDispatch, unresolvedSpeech == nil {
+                let sample = try await observe(.image,token,confirmingWith:observer)
+                try check(token)
+                guard sample.monitor == updated.monitor, sample.monitors == updated.monitors,
+                      !sample.focus.secure, !Boundary.restricted(sample.focus.bundle) else {
+                    throw SailError("点击后的界面已改变，未继续旧步骤。")
+                }
+                after = sample
             }
         }
         var clickEffect:SpeechDispatch.ClickEffect?
@@ -6600,6 +6753,8 @@ extension Navigator {
         policy.steps = min(policy.steps,limits.steps)
         policy.requests = min(policy.requests,limits.requests)
         policy.liveCommand = limits.liveCommand
+        policy.modelReady = limits.modelReady
+        policy.planningRoute = limits.planningRoute
         priorText = recent.text
         enteredTexts = recent.allText
         liveEntries = recent.entries
@@ -6651,7 +6806,7 @@ extension Navigator {
         let previous = addition?.goal ?? current.goal
         let goal = replacement ? text : previous + LiveRevision.additionSeparator + text
         guard goal.count <= 8000 else { return false }
-        if !renewed, speechHold == nil, policy.continuousLive, policy.runsDirectly,
+        if admission?.modelReady != true, !renewed, speechHold == nil, policy.continuousLive, policy.runsDirectly,
            [.planning,.reading,.preparing].contains(phase), !current.forcedInspection,
            (!replacement || text.hasPrefix(previous)), PlanningFocus.comparisonReminder(text,of:previous) {
             resolveSpeech()
@@ -6660,7 +6815,7 @@ extension Navigator {
         }
         // A status nudge carries no new action. Keep the exact pending
         // plan and its turn, while allowing later words to revise it.
-        if !replacement, !renewed, phase == .planning, speechFlights != nil,
+        if admission?.modelReady != true, !replacement, !renewed, phase == .planning, speechFlights != nil,
            policy.continuousLive, policy.runsDirectly, !LiveRevision.literal(previous),
            PlanningFocus.urgency(text), !SpokenContinuation.needsObject(RequestContinuity.latest(previous)) {
             resolveSpeech()
@@ -6740,6 +6895,8 @@ extension Navigator {
         pendingInspection = nil
         resolveSpeech()
         let priorTurn = dispatchTurn(for: expected)
+        policy.planningRoute = admission?.planningRoute ?? .automatic
+        policy.modelReady = admission?.modelReady == true
         // Do not let a previous turn authorize a new literal query.
         // Carry only the verifier, never mode, budget or permissions.
         if let turn, turn != policy.speechTurn, policy.continuousLive {
@@ -7069,11 +7226,15 @@ extension Navigator {
             guard let self, let model, worker == run, ownsOpenSpeech(pending,model:model),
                   let current = trip, current.requests + 1 < policy.requests,
                   current.steps.count < policy.steps else { return .closed }
-            // Let an active plan finish or yield the lane. Foreground
-            // recovery always owns the last request in the task budget.
+            // While a foreground request is outstanding, a settled addition
+            // may use one read-only lane. Never start a parallel review of a
+            // transient syllable or interfere with recovery of the old plan.
+            let busy = planTicket != nil || speechFlights != nil || model.foregroundBusy
+            let settled = pending.quiet && unresolvedSpeech == current.id && phase == .planning &&
+                current.requests + 2 < policy.requests && !planRecovery.isRecovering &&
+                stepStream?.claimedAction != true && model.canReviewAlongsidePlan
             guard !awaitingPartial, !awaitingScreenAfterInput, phase != .performing, phase != .verifying,
-                  !issuedLastControl, reviewWork == nil, addition == nil, planTicket == nil,
-                  speechFlights == nil, !model.foregroundBusy,
+                  !issuedLastControl, reviewWork == nil, addition == nil, !busy || settled,
                   let frame = model.privateAnchor(on:policy.displayID), frame.image != nil else { return .busy }
             guard !SpokenContinuation.preamble(pending.words),
                   !LiveRevision.trailingOnly(pending.words,after:pending.prefix),
@@ -7173,7 +7334,7 @@ extension Navigator {
         let extending = !speech.prefix.isEmpty
         if extending {
             guard let prior, prior.trip == speech.task, prior.spoken.utf8.elementsEqual(speech.prefix.trimmed.utf8),
-                  LiveRevision.continues(words,after:prior.spoken) else { return nil }
+                  words.utf8.starts(with:prior.spoken.utf8), words.utf8.count > prior.spoken.utf8.count else { return nil }
         }
         if phase == .finished {
             return continueRecent(words,for:speech.task,revision:extending ? prior : nil,policy:limits,

@@ -62,6 +62,14 @@ public struct LiveOperator {
 
     private typealias SpeechKey = SpeechDecision.Key
     private var speech = SpeechDecision()
+    private var planningSignal: LiveDecision.Speech?
+    private var openRoute: PlanningRoute?
+    package var planningRoute: PlanningRoute { openRoute ?? planningSignal?.route ?? .automatic }
+    package var modelReady: Bool { planningSignal != nil }
+    package var allowsForecast: Bool {
+        vocabulary != .current || (modelReady && !speech.needsObject &&
+            (planningRoute != .automatic || !speech.settlingClause))
+    }
     private var envelope = SpeechEnvelope()
     package var heldConnector:Bool {
         guard let resumeSpelling, resumeSpelling.text.hasPrefix(committed) else { return false }
@@ -95,6 +103,8 @@ public struct LiveOperator {
             cancelHandoff()
         }
         if previous != speech.progress || !automatic || reviewing {
+            planningSignal = nil
+            openRoute = nil
             splitLink = nil
             prefixDecision = nil
         }
@@ -522,7 +532,7 @@ public struct LiveOperator {
         guard ready, !closed, vocabulary == .current, handback == nil, !openVeto,
               let owner = speech.progress.task, pendingScope == nil, !envelope.missingSource,
               !envelope.awaitingCoverage, !words.isEmpty, words != committed,
-              envelope.raw.trimmed.utf8.elementsEqual(words.trimmed.utf8),
+              envelope.coversActive(words),
               committed.isEmpty || words.utf8.starts(with:committed.utf8),
               envelope.turn == turn, envelope.revision == revision,
               let key = speech.openKey(words,revision:revision), key.turn == turn else { return nil }
@@ -545,7 +555,10 @@ public struct LiveOperator {
         }
         guard scores == nil || (scores?.addressed ?? 0) >= SpeechDecision.audienceFloor else { return .none }
         let effect = admitted(think:reading.planFirst || speech.assessedPlan == true)
-        if case .admit = effect { openAdmission = current }
+        if case .admit = effect {
+            openAdmission = current
+            openRoute = reading.route
+        }
         return effect
     }
     private var pendingScope:ScopeCorrection?
@@ -596,6 +609,8 @@ public struct LiveOperator {
         let isBrake: Bool
         var possibleSubject:String?
         var requestPrefix:String?
+        var prefixEnd:Int?
+        var prefixAt:ContinuousClock.Instant?
         var repair:RepairCue?
     }
     private var resumeSpelling: SpellingRemainder?
@@ -603,7 +618,9 @@ public struct LiveOperator {
         guard !envelope.awaitingCoverage, !directed.isEmpty, directed.hasPrefix(committed) else { return "" }
         return String(directed.dropFirst(committed.count)).trimmed
     }
-    public init(id: String, decisions: Bool = true, afterTurn:Int = 0, currentProtocol: Bool = false) {
+    public init(id: String, decisions: Bool = true, afterTurn:Int = 0, currentProtocol: Bool = false,
+                planningPercent:Int = 70) {
+        speech.planningFloor = Double(min(100,max(50,planningPercent))) / 100
         vocabulary = currentProtocol ? .current : nil
         turn = max(0,afterTurn)
         self.id = id
@@ -618,7 +635,12 @@ public struct LiveOperator {
         let evidence = topicEligible && context.isEmpty && repair == nil && !speech.isAnswer(words)
             && (committed.isEmpty || (topic?.turn == turn && words.hasPrefix(committed)))
             ? SpokenSubject.topic(in:envelope.raw,endingWith:words) : nil
+        let signal = planningSignal
+        let continuation = signal?.revision == .supplement ? openSpeech : nil
+        if signal?.revision == .supplement && continuation == nil { return .none }
         invalidate()
+        planningSignal = signal
+        openAdmission = continuation
         if let evidence, let lastInput {
             topic = Topic(turn:turn,at:lastInput,value:evidence)
             topicEligible = true
@@ -657,7 +679,7 @@ public struct LiveOperator {
     /// A directed fragment may already identify a complete, reversible
     /// opening. Never promote a refusal, a timer, or a superseded spelling.
     public var canOfferOpening: Bool {
-        ready && !closed && !quiet && addressedDraft &&
+        ready && !closed && !quiet && addressedDraft && (vocabulary != .current || modelReady) &&
             (speech.canOfferOpening || (focusRevision != nil && focusRevision == speech.id))
     }
 
@@ -705,6 +727,8 @@ public struct LiveOperator {
         guard ready, !closed, number == turn, !envelope.awaitingCoverage,
               payloadInterval == nil else { return .none }
         if pendingScope != nil { return finishScope() }
+        if !paused, vocabulary == .current, let scores,
+           min(scores.addressed,scores.actionable) < speech.planningFloor { return .none }
         // A general early look must not overtake the argument timer of
         // an action already in progress. Explicitly completed clauses do
         // not reach this state.
@@ -845,6 +869,11 @@ public struct LiveOperator {
         // or object. Its complement must come from adjacent audio.
         let prefix = kept.isEmpty && checkpoint.isEmpty && fragment == nil && vocabulary == .current
             ? SpokenContinuation.requestPrefix(words) : nil
+        var retainedEnvelope = previousEnvelope
+        if kept.isEmpty, checkpoint.isEmpty, fragment == nil, !syntax.negative, !syntax.reported,
+           !syntax.incompleteQuote, !preservingHead {
+            retainedEnvelope.excludeGreeting(words,retaining:prefix)
+        }
         let priorSelection = preservingHead && fragment == nil && kept.isEmpty && SpokenContinuation.preamble(words)
             ? ViewRequirement.annotationSubject(leadingContext) : nil
         let previousTopic = topic
@@ -857,16 +886,18 @@ public struct LiveOperator {
             topic = previousTopic
             motionOwner = previousMotion
         }
-        envelope = previousEnvelope
+        envelope = retainedEnvelope
         if let priorSelection { leadingContext = priorSelection }
         if !preservingHead || fragment != nil { envelope.retire() }
         committed = kept
         resumeSpelling = SpellingRemainder(text: fragment ?? checkpoint, task: speech.progress.task,
                                          isBrake: fragment != nil,
                                          possibleSubject:fragment == nil && kept.isEmpty ? possibleSubject : nil,
-                                         requestPrefix:prefix)
+                                         requestPrefix:prefix,prefixEnd:end,prefixAt:lastInput)
     }
     public mutating func invalidate() {
+        planningSignal = nil
+        openRoute = nil
         pendingScope = nil
         admittedScope = nil
         openAdmission = nil
@@ -1161,7 +1192,11 @@ public struct LiveOperator {
                 return .none
             }
         }
-        let opening = result.flatMap { speech.independentLaunch(words,signal:$0) }
+        if let result, result.ready(at:speech.planningFloor), !openVeto,
+           !envelope.missingSource, envelope.coversActive(words) {
+            planningSignal = result
+        } else { planningSignal = nil }
+        let opening = planningSignal.flatMap { speech.independentLaunch(words,signal:$0) }
         let outcome = speech.receive(.verdict(result, words))
         switch outcome {
         case .none: routingReason = "resolved"
@@ -1288,7 +1323,8 @@ public struct LiveOperator {
     // the tail, change its effort or replace an active trigger.
     private mutating func preparePrefix(_ earlier: String, revision: Int,
                                         decision: LiveDecision.Speech, heard: ContinuousClock.Instant) -> Effect {
-        guard revision > scoredRevision, SpeechDecision.directed(decision), decision.stage != .unfinished, !earlier.isEmpty,
+        guard decision.vocabulary != .current || decision.ready(at:speech.planningFloor),
+              revision > scoredRevision, SpeechDecision.directed(decision), decision.stage != .unfinished, !earlier.isEmpty,
               earlier.count > committed.count, speech.collecting || earlier.count > directed.count,
               !LocalIntent.isAsideOrRefusal(words), !Boundary.sensitive(words) else { return .none }
         if LiveRevision.waitingForLink(after:earlier,in:words) {
@@ -1449,6 +1485,7 @@ public struct LiveOperator {
                 // clause. A legacy effort hint belongs to its exact words.
                 if pending?.anchor == nil || vocabulary == .legacy || speech.assessed { cancelHandoff() }
             }
+            var contribution = delta
             let mediaAge = (e.start_ms ?? 0) - (end ?? 0)
             if !punctuation {
                 observedPause = nil
@@ -1501,8 +1538,24 @@ public struct LiveOperator {
                    age < .seconds(1), automaticAfterPause, !delta.trimmed.isEmpty {
                     repairLink = (owner,cue)
                 }
-                if let prefix = resumeSpelling.requestPrefix, !quiet, age < .seconds(1),
-                   SpokenContinuation.completesRequestPrefix(prefix, with:delta, gap:mediaGap) {
+                let joinGap = resumeSpelling.prefixEnd.flatMap { finish in e.start_ms.map { $0 - finish } }
+                let adjacent = resumeSpelling.requestPrefix != nil && !quiet &&
+                    (resumeSpelling.prefixAt?.duration(to:now) ?? age) < .seconds(1) &&
+                    mediaGap != nil && joinGap.map { (0...250).contains($0) } == true
+                if adjacent, delta.allSatisfy(SpeechEnvelope.isSpacing) {
+                    // A separator owns a media interval, never an action or
+                    // the right to consume an unfinished address.
+                    revision += 1
+                    envelope.append(turn:turn,revision:revision,delta:delta,end:e.end_ms,at:now,
+                                    source:e.event_id,start:e.start_ms)
+                    end = e.end_ms
+                    if let end { lastTimedEnd = end }
+                    track(e.event_id ?? UUID().uuidString,now:now,suppressed:true)
+                    return .none
+                }
+                if adjacent, let prefix = resumeSpelling.requestPrefix,
+                   let tail = envelope.joinAddress(prefix,delta:delta,gap:joinGap) {
+                    contribution = tail
                     words = prefix
                 } else if let subject = resumeSpelling.possibleSubject, let mediaGap, mediaGap <= 400,
                    SpokenContinuation.beginsAdjustment(delta) {
@@ -1515,7 +1568,7 @@ public struct LiveOperator {
             pendingScope = nil
             admittedScope = nil
             openAdmission = nil
-            if !punctuation { openVeto = false }
+            if !punctuation { openVeto = false; planningSignal = nil; openRoute = nil }
             revision += 1
             envelope.append(turn:turn,revision:revision,delta:delta,end:e.end_ms,at:now,
                             source:e.event_id,start:e.start_ms)
@@ -1544,7 +1597,7 @@ public struct LiveOperator {
             if !carry.isEmpty {
                 burst += delta
                 words = SpokenContinuation.joined(carry,burst) ?? burst
-            } else { words += delta }
+            } else { words += contribution }
             if !punctuation, automaticAfterPause, motionOwner == speech.progress || envelope.awaitingCoverage,
                vocabulary == .current, committed.isEmpty, carry.isEmpty, leadingContext.isEmpty,
                repairLink == nil, !speech.isAnswer(words), ExecutionFeatures.reconnectSpeech,

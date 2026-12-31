@@ -108,6 +108,8 @@ import SailCore
         config.activates = true
         config.addsToRecentItems = false
         try Task.checkCancellation()
+        try InputMoment.current?.checkAdmission()
+        InputMoment.current?.note(.control)
         let app = try await NSWorkspace.shared.open([url], withApplicationAt: browser, configuration: config)
         // Once handed to the browser, never retry this request on a focus timeout.
         try Task.checkCancellation()
@@ -443,6 +445,7 @@ import SailCore
         idleSample = nil
         defer { reader.invalidatePlanningFrames() }
         lastOpening = nil
+        try InputMoment.current?.checkAdmission()
         try Boundary(reserved: reserved).validate(item.action)
         if case .visit(let site) = item.action {
             guard let page = BrowserDestination(page:site.url) else { throw SailError("无法核对指定的网址。") }
@@ -571,7 +574,8 @@ import SailCore
             let point = monitor.position(spot)
             func stillHere() -> Bool {
                 let mouse = SystemView.mouse
-                return hypot(mouse.x - q.x,mouse.y - q.y) < 2 && !covered(point) &&
+                return InputMoment.current?.currentAdmission != false &&
+                    hypot(mouse.x - q.x,mouse.y - q.y) < 2 && !covered(point) &&
                     tabWindowIsCurrent(verified,bounds:bounds)
             }
             if try await BrowserTabs.reuse(target,focus:expected,bounds:bounds,linkAt:point,ready:stillHere) {
@@ -585,6 +589,7 @@ import SailCore
         // only the window identity and the count of the submitted prefix.
         // Capture the original tab identities before issuing the only shortcut.
         let originalTabs = item.verifySearchTab ? await tabs(in:verified) : nil
+        try InputMoment.current?.checkAdmission()
         try Task.checkCancellation()
         let editorWindow: AccessibilityProbe.WindowWitness?
         var prefixUnits = 0
@@ -682,6 +687,7 @@ import SailCore
             effective, on: monitor, speed: speed, native: native, keepCursor:follow,
             beforeFirstPress:onArrival,
             guardInput: { [weak self] in
+                try InputMoment.current?.checkAdmission()
                 guard let self, readyForInput(), !IsSecureEventInputEnabled(),
                     CGDisplayBounds(monitor.id) == monitor.bounds
                 else {
@@ -896,7 +902,7 @@ extension MacSurface: BrowserTabRouting {
            BrowserNavigation.supports(focus.bundle), (browserIsFrontmost(browser) || destination.isDirectVisit),
            SystemView.foreground?.processIdentifier == focus.process {
             func current() -> Bool {
-                tabWindowIsCurrent(scene,bounds:bounds)
+                InputMoment.current?.currentAdmission != false && tabWindowIsCurrent(scene,bounds:bounds)
             }
             if try await BrowserTabs.reuse(destination,focus:focus,bounds:bounds,ready:current) {
                 return

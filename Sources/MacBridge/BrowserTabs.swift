@@ -212,6 +212,7 @@ enum BrowserTabs {
         }
         try Task.checkCancellation()
         guard ready(), !IsSecureEventInputEnabled() else { throw changed }
+        try InputMoment.current?.checkAdmission()
         InputMoment.current?.note(.control)
         let result = presses ? AXUIElementPerformAction(button,kAXPressAction as CFString)
             : AXUIElementSetAttributeValue(button,kAXSelectedAttribute as CFString,kCFBooleanTrue)

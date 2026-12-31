@@ -7,8 +7,8 @@
   <key>CFBundleExecutable</key><string>VoxSailTarget</string>
   <key>CFBundleName</key><string>声帆试验窗</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleVersion</key><string>92</string>
-  <key>CFBundleShortVersionString</key><string>0.8.6</string>
+  <key>CFBundleVersion</key><string>100</string>
+  <key>CFBundleShortVersionString</key><string>0.10.0</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>

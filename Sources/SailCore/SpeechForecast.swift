@@ -4,11 +4,14 @@ import Foundation
 public enum SpeechPreparation: Sendable {
     case automatic, words, screen
 
-    /// Live already supplies intent. All its preview producers share one
-    /// visual slot. A text notification alone cannot trigger a model request.
+    /// Only the keyed model decision can opt a live preview into a tool lane.
     func resolved(for policy: NavigationPolicy) -> Self? {
         guard policy.continuousLive else { return self }
-        return self == .words ? nil : .screen
+        switch policy.planningRoute {
+        case .tools: return .words
+        case .parallel, .visual: return .screen
+        case .automatic: return self == .words ? nil : .screen
+        }
     }
 }
 
@@ -160,7 +163,7 @@ public enum SpeechPreparation: Sendable {
               !ScreenReference.isIncomplete(words), !LocalIntent.isAsideOrRefusal(words),
               !Boundary.sensitive(words), ConversationCue.recognize(words) == nil,
               TaskReference.parse(words) == nil else { clearPending(); return }
-        if policy.continuousLive {
+        if policy.continuousLive && !policy.modelReady {
             let destination = LiveOpening.namedDestination(words)
             guard LiveOperator.canPreview(words),
                   !SpokenContinuation.previewMissingQualifier(words),
@@ -276,10 +279,9 @@ public enum SpeechPreparation: Sendable {
                   planner.forecastStillCurrent(frame) else { return nil }
             return frame
         }
-        let wantsVisual = screen != nil && (route == .screen || policy.visualIntent || relative ||
-            words.hasAny(["点","这","那","刚才","屏","页面","列表","选择","图标","切到","第","在哪","改成","看","文件","再","然后"]))
-        let wantsText = !policy.continuousLive && (route != .screen || includeText) && !relative && policy.localIntents
-            && !policy.visualIntent && !policy.preferPlanner
+        let wantsVisual = screen != nil && (route != .words || policy.visualIntent || relative)
+        let textLane = policy.continuousLive ? policy.planningRoute.text : (route != .screen || includeText)
+        let wantsText = textLane && !relative && policy.localIntents && !policy.visualIntent && !policy.preferPlanner
         guard wantsText || wantsVisual else { return }
 
         // Fill only the missing worker of the same prediction. Neither order
@@ -474,7 +476,7 @@ public enum SpeechPreparation: Sendable {
               current.map({ $0.steps.isEmpty && $0.notes.isEmpty && !$0.inspectionOnly && !$0.rehearsal &&
                   $0.execution == nil && $0.mode == selected?.policy.mode && ForecastGoal.same($0.goal,words) }) != false
         else { return nil }
-        if let launchOnly, selected?.policy.live != launchOnly {
+        if let launchOnly, selected?.policy.live != launchOnly, selected?.policy.route.text != true {
             return selected?.visual != nil || selected?.paired == true ? .screen : nil
         }
         let paired = selected?.visual != nil || selected?.paired == true

@@ -107,6 +107,7 @@ import Foundation
         let feed: Events.Continuation
         var last = Instant.now
         var sent = false
+        weak var timing: PlannerTiming?
         var terminal = false
         var buffered = 0
         var received = 0
@@ -370,7 +371,10 @@ import Foundation
         let now = Instant.now
         if slot.sent && !slot.terminal {
             draining[lane] = now + quietWindow
-            if slot.received == 0 && (slot.last.duration(to:now) >= .seconds(3) || draining.count >= Self.initialWindow) {
+            // A model stream can acknowledge and then stall. Stop assigning
+            // work to it, but let unrelated lanes and HTTP finish normally.
+            if slot.timing?.expired == true || (slot.received == 0 &&
+                (slot.last.duration(to:now) >= .seconds(3) || draining.count >= Self.initialWindow)) {
                 retireWhenIdle = true
             }
         }
@@ -482,6 +486,7 @@ import Foundation
         let run = identity
         let (stream, feed) = Events.makeStream(bufferingPolicy:.bufferingOldest(1024))
         let slot = Active(feed: feed)
+        slot.timing = timing
         if lanes.isEmpty {
             // An idle ping never holds up the first write or supplies its timeout.
             stopProbe()

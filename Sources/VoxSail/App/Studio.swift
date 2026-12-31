@@ -1123,6 +1123,8 @@ extension Studio {
         policy.displayID = call.monitor?.id
         policy.speechTurn = call.speechTurn
         policy.visualIntent = call.needsPlanning
+        policy.planningRoute = call.planningRoute
+        policy.modelReady = call.modelReady
         policy.continuousLive = policy.runsDirectly && preferences.realtime.wire == .live
         if policy.continuousLive {
             let turn = call.speechTurn
@@ -1227,7 +1229,8 @@ extension Studio {
     }
 
     private func prepareSpeech(_ words:String, route:SpeechPreparation = .automatic) {
-        guard !nav.openTaskOwns(turn:call.speechTurn), !call.collectingArgument,
+        guard !nav.openTaskOwns(turn:call.speechTurn), !call.collectingArgument || call.modelReady,
+              !privatePolicy.continuousLive || call.allowsForecast,
               !words.isEmpty, !SpokenContinuation.preamble(words), !SpokenContinuation.scopeOnly(words),
               let planner = call.sessionPlanner, let context = voiceContext,
               context.canFinishTurn(in:nav.spokenContext, lastTrip:nav.trip?.id) else { return }
@@ -1447,7 +1450,7 @@ extension Studio {
             call.settle(.withdrawn)
         case .preflight(let heard,let visual):
             guard interpretation == nil, !understanding, call.hearing,
-                  visual || !privatePolicy.continuousLive else { return }
+                  visual || call.planningRoute.text || !privatePolicy.continuousLive else { return }
             let words = pendingWords(heard)
             prepareSpeech(words,route:visual ? .screen : .words)
             if !nav.running { progressHint(visual ? "正在听，同时查看画面。" : "正在听，准备下一步。") }
@@ -1682,8 +1685,8 @@ extension Studio {
             voiceContext = context
             let request = handoffs.begin(turn:call.speechTurn, words:words, policy:privatePolicy,
                                         renewed:arrival == .renewed && privatePolicy.continuousLive)
-            let immediate = context.liveRequest(words, continuing:continuingTask,
-                automatic:request.policy.continuousLive, correcting:correcting)
+            let immediate = context.routedRequest(words,continuing:continuingTask,
+                                                  policy:request.policy,correcting:correcting)
             // Attach before yielding. A completed plan must not turn an
             // already admitted supplement into a standalone task.
             if correcting, request.policy.continuousLive, let extra = immediate,

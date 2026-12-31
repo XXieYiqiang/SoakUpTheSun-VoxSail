@@ -67,9 +67,32 @@ import Foundation
         socketEnabled && channel.health.shouldOpen(lastFailure:channel.lastFailure)
     }
     private var pace = ResponsePace()
+    private var failedAt: ContinuousClock.Instant?
+    private var reconnect: Task<Void,Never>?
+
+    private func recoverTransport() {
+        guard channel.keepForCall else { return }
+        failedAt = .now
+        guard reconnect == nil, prices.tuning.warmQuick == true else { return }
+        reconnect = Task { @MainActor [weak self] in
+            defer { if !Task.isCancelled { self?.reconnect = nil } }
+            // Wait for cancellation to release the affected lane. Never
+            // reset a connection in use or replay an earlier request.
+            for delay in [250,750,2000] {
+                do { try await Task.sleep(for:.milliseconds(delay)) } catch { return }
+                guard let self, channel.keepForCall, !channel.ready else { return }
+                prepareSpeechTransport()
+                if channel.ready { return }
+            }
+        }
+    }
+    private var recoveringLane: Bool { failedAt.map { $0.duration(to:.now) < .seconds(12) } ?? false }
     private var visualLatency = ResponsePace()
     private var activeVisual = [ObjectIdentifier: PlannerTiming]()
     var slowVisualLink: Bool { visualLatency.constrained || !channel.health.usable() }
+    var allowsSpeechReview: Bool {
+        !recoveringLane && activeVisual.count == 1 && activeVisual.values.first?.awaitingStep == true
+    }
     var visualModel: String { prices.model }
     var hedgeBlock:LatencyOutcome? {
         if !prices.tuning.liveBackup.enabled { return .backupOff }
@@ -86,7 +109,8 @@ import Foundation
     }
     var automaticBackup: Bool { prices.tuning.liveBackup == .automatic }
     public var hedgeDelay: Duration {
-        prices.tuning.liveBackup.delay(using: pace)
+        if automaticBackup && recoveringLane { return .milliseconds(1250) }
+        return prices.tuning.liveBackup.delay(using: pace)
     }
     func observedReply(after duration: Duration) {
         if prices.tuning.liveBackup == .automatic { pace.record(duration) }
@@ -155,6 +179,9 @@ import Foundation
 
     public func cancelPending() {
         pace = ResponsePace()
+        failedAt = nil
+        reconnect?.cancel()
+        reconnect = nil
         visualLatency = ResponsePace()
         activeVisual.removeAll()
         channel.keepForCall = false
@@ -187,7 +214,8 @@ import Foundation
         let payload = request.httpBody ?? Data()
         let visual = receive != nil || payload.range(of: Data("\"continuation\"".utf8)) != nil
             || payload.range(of: Data("\"image_url\"".utf8)) != nil
-        let quick = payload.range(of:Data("\"quick_tools\"".utf8)) != nil
+        let quick = !visual && (payload.range(of:Data("\"quick_tools\"".utf8)) != nil ||
+            payload.range(of:Data("\"mac_task\"".utf8)) != nil)
         let queue = visual ? visualRequests : quick ? quickRequests : decisions
         let timing = PlannerTiming(visual: visual)
         if visual { activeVisual[ObjectIdentifier(timing)] = timing }
@@ -314,6 +342,10 @@ import Foundation
             throw invalid
         }
         let plan = body["plan_first"] as? Bool == true
+        let format = body["response_format"] as? Map
+        let schema = format?["json_schema"] as? Map
+        let toolRequest = images == 0 && link == nil && (body["quick_tools"] as? Bool == true ||
+            schema?["name"] as? String == "mac_task")
         let limit = max(plan ? 3072 : 256, body["max_tokens"] as? Int ?? 1536)
         let protocolType = prices.api
         var packet: Map = [
@@ -406,10 +438,10 @@ import Foundation
         // transports. Reuse an idle HTTPS connection when the socket stalls.
         // Retries and simultaneous HTTP attempts need an independent path.
         let alternate = timing.alternate
-        let isolateHTTP = timing.isRetry || (alternate && (timing.primaryOnHTTP ||
+        let isolateHTTP = timing.isRetry || recoveringLane || (alternate && (timing.primaryOnHTTP ||
             activeVisual.values.contains { $0 !== timing && $0.usingHTTP }))
         let socket = (!alternate || (timing.primaryOnHTTP && channel.ready)) && attemptSocket && ((taskID != nil && images > 0)
-            || (link == nil && body["quick_tools"] as? Bool == true))
+            || toolRequest)
         let contextLimit = prices.tuning.contextLimit
         let imageEstimate = images * 4096
         let standalone = packet
@@ -485,9 +517,18 @@ import Foundation
         }
         let reply: ModelReply
         do {
-            if linked, officialAPI, images > 0, network is PrivateTransport {
+            if officialAPI, network is PrivateTransport, toolRequest || (linked && images > 0) {
                 let interval = max(pace.interval, hedgeEnabled ? hedgeDelay : .zero)
-                reply = try await timing.boundSilence(interval:interval, effort:effort, planning:plan, fetchReply)
+                let firstAction = !plan && effort != .high && effort != .medium &&
+                    link?["steps"] as? Int == 0 && automaticBackup
+                let mode:PlannerTiming.Deadline = toolRequest ? .tool : firstAction ? .firstAction : .ordinary
+                do {
+                    reply = try await timing.boundSilence(interval:interval, effort:effort, planning:plan,
+                                                          deadline:mode, fetchReply)
+                } catch {
+                    if timing.expired { recoverTransport() }
+                    throw error
+                }
             } else {
                 reply = try await fetchReply()
             }

@@ -28,6 +28,62 @@ struct SpeechEnvelope {
     }
     private(set) var fragments:[Fragment] = []
     private var totalBytes = 0
+
+    // Absolute offsets into this turn. Never find a request by fuzzy suffix
+    // matching. Only a rejected, non-executable salutation can advance start.
+    private var startByte = 0
+    private var addressJoin:Range<Int>?
+    private var sourceIDs = Set<String>()
+    private var validIDs = true
+
+    var effectiveBytes:Range<Int> { startByte..<totalBytes }
+
+    private func bytes(_ part:Range<Int>) -> String? {
+        let base = totalBytes - raw.utf8.count
+        guard part.lowerBound >= base, part.upperBound <= totalBytes else { return nil }
+        return String(bytes:raw.utf8.dropFirst(part.lowerBound-base).prefix(part.count),encoding:.utf8)
+    }
+
+    mutating func excludeGreeting(_ draft:String, retaining prefix:String?) {
+        guard accepted.isEmpty, gap == nil, addressJoin == nil,
+              let span = bytes(effectiveBytes), span.utf8.elementsEqual(draft.utf8),
+              !LiveRevision.literal(span), !ConversationCue.cutsLiveInput(span),
+              !Boundary.sensitive(span) else { return }
+        if let prefix, span.utf8.suffix(prefix.utf8.count).elementsEqual(prefix.utf8) {
+            startByte = totalBytes - prefix.utf8.count
+        } else if SpokenContinuation.preamble(span) {
+            startByte = totalBytes
+        }
+    }
+
+    // Rejoin only the split neutral form. The query, application alias,
+    // punctuation after the address and original media cursor stay intact.
+    mutating func joinAddress(_ prefix:String, delta:String, gap:Int?) -> String? {
+        let rest = delta.drop(while:Self.isSpacing)
+        guard let span = bytes(effectiveBytes), span.utf8.starts(with:prefix.utf8),
+              span.dropFirst(prefix.count).allSatisfy(Self.isSpacing),
+              SpokenContinuation.completesRequestPrefix(prefix,with:String(rest),gap:gap) else { return nil }
+        let first = startByte + prefix.utf8.count
+        addressJoin = first..<(totalBytes + delta.utf8.count - rest.utf8.count)
+        return String(rest)
+    }
+
+    static func isSpacing(_ c:Character) -> Bool {
+        (c.isWhitespace && !c.isNewline) || SpeechLexicon.separators.contains(c)
+    }
+
+    func coversActive(_ spelling:String) -> Bool {
+        guard validIDs, !missingSource, gap == nil, !spelling.trimmed.isEmpty,
+              let last = fragments.last, last.revision == revision, last.bytes.upperBound == totalBytes,
+              let original = bytes(effectiveBytes) else { return false }
+        if let join = addressJoin {
+            guard startByte <= join.lowerBound, join.upperBound <= totalBytes,
+                  let a = bytes(startByte..<join.lowerBound), let b = bytes(join.upperBound..<totalBytes)
+            else { return false }
+            return (a+b).trimmed.utf8.elementsEqual(spelling.trimmed.utf8)
+        }
+        return original.trimmed.utf8.elementsEqual(spelling.trimmed.utf8)
+    }
     private(set) var missingSource = false
 
     mutating func append(turn:Int, revision:Int, delta:String, end:Int?, at now:ContinuousClock.Instant,
@@ -37,6 +93,8 @@ struct SpeechEnvelope {
         if source == nil && !delta.allSatisfy({ $0.isWhitespace || SpeechLexicon.separators.contains($0) }) {
             missingSource = true
         }
+        if let source, source.isEmpty || sourceIDs.count >= LiveOperator.speechLimit ||
+            !sourceIDs.insert(source).inserted { validIDs = false }
         let endByte = totalBytes + delta.utf8.count
         if fragments.count == 256 { fragments.removeFirst() }
         fragments.append(Fragment(source:source,revision:revision,previous:self.revision,
@@ -54,13 +112,19 @@ struct SpeechEnvelope {
     func completesAddress(head: String, revision: Int, spelling: String) -> Bool {
         guard let prefix = SpokenContinuation.requestPrefix(head),
               let index = fragments.lastIndex(where: { $0.revision == revision }),
-              index + 1 < fragments.count, let end = fragments[index].endMS,
-              let start = fragments[index + 1].startMS, end >= 0, start >= end,
-              fragments[index + 1].source != nil, fragments[index + 1].previous == revision,
-              spelling.hasPrefix(head) else { return false }
-        let next = spelling.utf8.dropFirst(head.utf8.count).prefix(fragments[index + 1].bytes.count)
-        guard let delta = String(bytes: next, encoding: .utf8) else { return false }
-        return SpokenContinuation.completesRequestPrefix(prefix, with:delta, gap:start - end)
+              let end = fragments[index].endMS, end >= 0, spelling.hasPrefix(head) else { return false }
+        var previous = revision
+        for fragment in fragments.dropFirst(index + 1) {
+            guard fragment.previous == previous, fragment.source != nil,
+                  let start = fragment.startMS, start >= end, start - end <= 250,
+                  let delta = bytes(fragment.bytes) else { return false }
+            let rest = delta.drop(while:Self.isSpacing)
+            if !rest.isEmpty {
+                return SpokenContinuation.completesRequestPrefix(prefix,with:String(rest),gap:start-end)
+            }
+            previous = fragment.revision
+        }
+        return false
     }
 
     mutating func assessed(_ source:String, signal:LiveDecision.Speech?) {
@@ -213,7 +277,7 @@ struct SpeechEnvelope {
             self.gap = nil
         } else {
             let rolledBack = clause.count > draft.trimmed.count && clause.hasSuffix(draft.trimmed)
-            guard rolledBack || (draft.trimmed == raw.trimmed &&
+            guard rolledBack || (coversActive(draft) &&
                 SpeechSyntax.repeatsOpeningMotion(raw,suffix:clause)) else { return nil }
         }
         return clause.trimmed

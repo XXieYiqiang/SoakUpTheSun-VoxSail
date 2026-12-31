@@ -54,15 +54,25 @@ import os
     var usingHTTP: Bool { transport == .http && !ended }
     var primaryOnHTTP: Bool { alternate && arbitration?.primary?.transport == .http }
     var isRetry: Bool { origin?.stage == .retry && origin?.turn == turn }
-    private var expired = false
+    private(set) var expired = false
+    enum Deadline {
+        case ordinary, tool, firstAction
+        func quietWindow(_ interval: Duration) -> Duration {
+            switch self {
+            case .ordinary: return max(.seconds(6),interval * 2)
+            case .tool: return min(.seconds(3),max(.milliseconds(1500),interval))
+            case .firstAction: return min(.seconds(6),max(.seconds(3),interval + .seconds(1)))
+            }
+        }
+    }
 
     // Bound silence on a live visual request, not total generation time.
     // No timer touches a shared socket or cancels a different request.
-    func boundSilence(interval:Duration, effort:ThinkingLevel, planning:Bool,
+    func boundSilence(interval:Duration, effort:ThinkingLevel, planning:Bool, deadline mode:Deadline = .ordinary,
                       _ send:@escaping @MainActor @Sendable () async throws -> ModelReply) async throws -> ModelReply {
         try Task.checkCancellation()
-        let quiet = max(.seconds(6),interval * 2)
-        let extra:Duration = effort == .high ? .seconds(24) :
+        let quiet = mode.quietWindow(interval)
+        let extra:Duration = mode == .tool ? .seconds(1) : effort == .high ? .seconds(24) :
             (planning || effort == .medium ? .seconds(12) : .seconds(4))
         // Closing the result channel is the deadline. A stalled system
         // transport may unwind much later and must never publish a reply.
@@ -80,7 +90,8 @@ import os
             var deadline = ContinuousClock.now + quiet
             while !Task.isCancelled {
                 do { try await Task.sleep(until:deadline,clock:.continuous) } catch { return }
-                guard let self, awaitingStep, let sent, !work.isCancelled else { return }
+                guard let self, !ended, !accepted, !work.isCancelled else { return }
+                let sent = self.sent ?? queued
                 let events = wire.withLock { $0 }
                 // An acknowledgement buys generation time once. Only new
                 // content can extend the idle deadline of a partial row.

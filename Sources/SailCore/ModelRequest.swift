@@ -95,6 +95,12 @@ enum ModelRequest {
             let activeGoal = settings.privateSession && direct && !specialized && !inspecting && !context.duringSpeech
                 ? PlanningFocus.current(liveGoal, after:trip.speechCoverage.observedNavigation) : liveGoal
             data["goal"] = activeGoal
+            if settings.privateSession, direct, !inspecting, !specialized, review == nil {
+                data["taskProgress"] = ["recordedSteps":trip.steps.count,
+                                        "freshSpeech":context.incomingSpeechTurn != nil,
+                                        "pendingVerification":context.verifyReceiptOnly || trip.execution != nil]
+                instruction += "\n结合本次语音与回执，只规划尚未完成的增量。先做不依赖后文的独立首步。改口替换未执行部分，重复不重做。已下发但结果未知时先核对，不得补发。输入和提交依赖完整参数与已确认焦点，页面变化后重新观察。"
+            }
             if let rule = trip.viewRule {
                 instruction += "\n" + rule.instruction
                 if let hint = context.metricHint { data["visibleMeasurements"] = hint }
@@ -586,6 +592,9 @@ struct UpdatedWindow: Error {
     }
     private var visualPlans = [UUID:ActiveView]()
     var foregroundBusy:Bool { visualPlans.values.contains { !$0.job.isCancelled && !$0.invalidated } }
+    var canReviewAlongsidePlan:Bool {
+        visualPlans.count == 1 && quickPlans.isEmpty && (service as? LivePlannerAPI)?.allowsSpeechReview != false
+    }
     func ownsForeground(_ turn:Int) -> Bool {
         visualPlans.values.contains { $0.turn == turn && !$0.job.isCancelled && !$0.invalidated }
     }
@@ -742,7 +751,7 @@ struct UpdatedWindow: Error {
     var cloudSession: Bool { service is LivePlannerAPI }
     // Reuse both sides when the text and frame predictions are already in flight.
     var canOfferMarkTools:Bool { (service as? LivePlannerAPI)?.canOfferMarkTools == true }
-    var canOverlapIntent: Bool { cloudSession && !forecast.visualOnly }
+    var canOverlapIntent: Bool { service is any PrivateSessionTransport && !forecast.visualOnly }
     public private(set) var memory = ConversationHistory()
     func flagUncertainName(_ turn:Int,target:NameAgreement.Label,previous:String?) {
         guard turn > 0, turn >= (memory.nameCheck?.turn ?? 0) else { return }

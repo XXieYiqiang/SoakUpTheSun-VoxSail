@@ -174,6 +174,7 @@ struct SpeechDecision {
     /// is for a clear first move. Sensitive edits and unsteady hypotheses
     /// require equally strong evidence for both answers.
     static let audienceFloor = 0.60
+    var planningFloor = 0.70
     private static let openingFloor = 0.30
     static func directed(_ signal: LiveDecision.Speech) -> Bool {
         signal.stage != .background && signal.scores.addressed >= audienceFloor
@@ -453,7 +454,9 @@ struct SpeechDecision {
                   SpeechAct(replacement) == .request else { return false }
             return Reading(replacement,context:context).scope != .explicit
         }
-        return reading.scope != .explicit && reading.meaning == .request && !ConversationCue.hasReplacement(text)
+        // The scoped model response establishes relation. A continuation
+        // can be a noun or an answer without a new imperative verb.
+        return reading.scope != .explicit && !ConversationCue.hasReplacement(text)
     }
     mutating func withholdSpelling() {
         guard case .pending(var item) = state else { return }
@@ -668,13 +671,43 @@ struct SpeechDecision {
             }
             guard let signal, Self.directed(signal), !text.trimmed.isEmpty else { return .decline }
             let reading = Reading(text, context: context)
+            if signal.vocabulary == .current, signal.stage != .unfinished,
+               !signal.ready(at:planningFloor), !reading.answer, !reading.forbidden {
+                // An unconfirmed route cannot silently turn into the default
+                // screen path. Legacy generic scores can settle at quiet.
+                if signal.route != .automatic || signal.revision == .supplement {
+                    state = .collecting(source)
+                    return .collect
+                }
+                if case .admit = assessment(signal,reading,source:source,text:text) {
+                    state = .directed(source,signal,reading)
+                    return .prepare
+                }
+            }
+            // A model-selected route already establishes the first step. Keep
+            // scope, revocation and input dependencies separate from routing.
+            if signal.ready(at:planningFloor), signal.stage == .ready,
+               !reading.forbidden, !reading.preamble, !reading.sensitive, !reading.answer,
+               context.stillOwns(source.context), source.context.step == context.step,
+               !source.awaitsGap, !source.revising, !source.detachedValue,
+               !LiveRevision.literal(text), !SpokenSubject.pendingLocation(text) {
+                let opening = LiveOpening.match(text,names:context.applicationNames)
+                let independent = opening?.prefix == text.trimmed
+                if independent { return .admit(plan:false) }
+                if signal.revision == .supplement, context.task != nil, !context.selecting,
+                   reading.scope != .explicit, !ConversationCue.hasReplacement(text) {
+                    return .admit(plan:false)
+                }
+                if signal.route != .automatic, !reading.needsObject, !reading.refining,
+                   !source.varyingObject, reading.scope != .explicit { return .admit(plan:false) }
+            }
             let result = assessment(signal, reading, source: source, text:text)
             // Bare scores often anticipate the predicate of a noun-first
             // clause. Hold the exact spelling through one quiet interval.
             // A grounded opening, question, explicit plan or independently
             // identified command is not gated by its position in the turn.
             if case .admit(let plan) = result, signal.vocabulary == .current, signal.stage == .ready,
-               !source.sentenceEnd, !reading.closedClause, !reading.answer,
+               signal.route == .automatic, signal.revision == nil, !source.sentenceEnd, !reading.closedClause, !reading.answer,
                reading.scope == .ordinary, !reading.continuation, !source.extending,
                reading.meaning == .request,
                text.trimmed.count <= 3 || (source.id.revision > 1 &&

@@ -74,6 +74,13 @@ struct ServiceSettings: View {
             TextField("实时接口完整 HTTPS 地址", text: $live.address)
         }
         if livePreset != 0 { TextField("实时模型 ID", text: $live.model) }
+        if live.wire == .live {
+            OptionLine("开始规划", "委托和首步两项置信度都达到阈值才提前规划。操作仍须通过权限与现场校验。") {
+                Stepper("\(live.effectivePlanningPercent)%", value: Binding(
+                    get: { live.effectivePlanningPercent }, set: { live.planningPercent = $0 }
+                ), in: 50...100, step: 5).frame(width: 120)
+            }
+        }
         if live.supportsLuna {
             OptionLine("辅助判断", "自动操作时，Live 主动交接与分段判定并行。首步明确即可开始，可能产生额外用量。") {
                 Picker("主动交接", selection: Binding(get: { live.usesLuna }, set: { live.useLuna = $0 })) {

@@ -480,10 +480,12 @@ extension Proposal {
         // be in flight. Its original deadline never moves with new audio.
         if let live = order.last(where: {
             jobs[$0.id] != nil && streams[$0.id]?.superseded != true &&
-            PlanningFocus.fieldExtension(request.goal,after:$0.request.goal) &&
             Self.reusable($0.request,for:request)
         }), live.request.turn == request.turn, request.turn != nil {
-            let limit = live.started + Self.prefixLifetime
+            // Give a still-valid independent step a short chance to finish
+            // before paying for a second view of the very same screen.
+            let field = PlanningFocus.fieldExtension(request.goal,after:live.request.goal)
+            let limit = live.started + (field ? Self.prefixLifetime : SpeechRechecks.first)
             if limit > .now {
                 for entry in order where entry.id != live.id { retire(entry.id) }
                 LatencyTrace.record(.planJoined,task:batchTask,kind:.visual)
