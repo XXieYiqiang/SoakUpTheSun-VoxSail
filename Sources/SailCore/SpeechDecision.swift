@@ -410,6 +410,51 @@ struct SpeechDecision {
         return fragment.id
     }
     var progress: Progress { Progress(task:context.task,step:context.step) }
+
+    // Collecting retains the microphone key even when Live has no ready
+    // verdict. A different owner, review or explicit veto cannot borrow it.
+    func openKey(_ text:String, revision:Int) -> Key? {
+        let item:Source
+        switch state {
+        case .empty: return nil
+        case .pending(let current), .collecting(let current), .directed(let current,_,_): item = current
+        }
+        guard item.id.revision == revision || (item.punctuated && item.id.revision < revision),
+              context.task != nil, context.task == item.context.task, context.step >= item.context.step,
+              context.automatic, item.context.automatic, !context.reviewing, !item.context.reviewing,
+              !context.selecting, !item.context.selecting,
+              [.preparing,.reading,.planning,.performing,.verifying,.waiting,.finished].contains(context.phase),
+              [.preparing,.reading,.planning,.performing,.verifying,.waiting,.finished].contains(item.context.phase),
+              !text.trimmed.isEmpty, !Boundary.sensitive(text), !LiveRevision.literal(text),
+              !ConversationHistory.privateContent(text), !LocalIntent.isAsideOrRefusal(text),
+              ConversationCue.recognize(text) == nil else { return nil }
+        let syntax = SpeechSyntax(text)
+        guard !syntax.negative, !syntax.reported, !syntax.literal, !syntax.incompleteQuote,
+              syntax.brake == nil || ConversationCue.revisedRequest(text) != nil else { return nil }
+        return item.id
+    }
+
+    // Before a pause, only a complete independent action in an already
+    // directed turn can use a visual result while Live is still scoring.
+    func permitsOpenHead(_ text:String) -> Bool {
+        guard case .pending(let item) = state, item.extending, !item.withheld, !item.awaitsGap,
+              !unstable, context.stillOwns(item.context) else { return false }
+        return !Reading(text,context:context).refining
+    }
+
+    func acceptsOpen(_ text:String, revision:Int, change:Bool) -> Bool {
+        guard context.permitsEarlyWork, let key = openKey(text,revision:revision), key.turn == lastTurn else { return false }
+        let reading = Reading(text,context:context)
+        guard !reading.forbidden, !reading.answer, !reading.sensitive, !reading.preamble,
+              !reading.needsObject, !SpokenSubject.pendingLocation(text),
+              !Reading.isShortAnswer(text.normalized.trimmingCharacters(in:SpeechLexicon.edge)) else { return false }
+        if change {
+            guard reading.meaning == .correction, let replacement = ConversationCue.revisedRequest(text),
+                  SpeechAct(replacement) == .request else { return false }
+            return Reading(replacement,context:context).scope != .explicit
+        }
+        return reading.scope != .explicit && reading.meaning == .request && !ConversationCue.hasReplacement(text)
+    }
     mutating func withholdSpelling() {
         guard case .pending(var item) = state else { return }
         item.withheld = true

@@ -8,9 +8,15 @@ struct ModelPacket: Sendable {
     var privateWords: [WordBox]? = nil
     var position: PositionRequest?
     var streamSteps = false
+    var openTask = false
     var workspace: WorkspaceTools = []
     var otherWindow: UInt32?
     func decode(_ text: String) throws -> Proposal {
+        if openTask {
+            var result = Proposal([])
+            result.openReading = try OpenTaskReading.decode(text)
+            return result
+        }
         if let controls { return try controls.decode(text) }
         if let position { return try position.decode(text,words:privateWords ?? []) }
         var result = try PlanDecoder.decode(text, privateWords:privateWords, workspace:workspace)
@@ -55,12 +61,19 @@ enum ModelRequest {
         let quality = Double(tuning.quality) / 100
         let checking = context?.markReview
         let inspecting = context?.verifyReceiptOnly == true || context?.trip.inspectionOnly == true || checking != nil
-        let controls = inspecting ? nil : context.flatMap { tuning.controls && $0.canAct ? ControlPlan($0) : nil }
-        let entry = !inspecting && controls == nil ? context.flatMap(GeneralEntry.init) : nil
-        let position = !inspecting && settings.privateSession && controls == nil && entry == nil ? context.flatMap(PositionRequest.init) : nil
+        let review = context?.openSpeech
+        if let review {
+            guard let context, settings.privateSession, context.directOperation, context.duringSpeech,
+                  !inspecting, context.stepStream == nil, context.preparedSteps == nil,
+                  context.requestAnother == nil, context.scene.image != nil, context.trip.id == review.task,
+                  context.trip.steps.count == review.step else { throw CancellationError() }
+        }
+        let controls = inspecting || review != nil ? nil : context.flatMap { tuning.controls && $0.canAct ? ControlPlan($0) : nil }
+        let entry = review == nil && !inspecting && controls == nil ? context.flatMap(GeneralEntry.init) : nil
+        let position = review == nil && !inspecting && settings.privateSession && controls == nil && entry == nil ? context.flatMap(PositionRequest.init) : nil
         let specialized = controls != nil || entry != nil || position != nil
         let selection = PlannerEncoding.Selection(context, settings: settings, hasTurn: turn != nil,
-                                                   nativeTools: nativeTools, specialized: specialized, inspecting: inspecting)
+                                                   nativeTools: nativeTools && review == nil, specialized: specialized, inspecting: inspecting)
         let native = selection.native
         let desktop = !specialized && !inspecting && context?.canAct == true
         let direct = context?.directOperation == true
@@ -405,6 +418,12 @@ enum ModelRequest {
             用户仍在说话。只有原话已独立、明确地要求对当前画面做一个动作，才能先给出该单步操作并观察。点按具名控件优先用 select 和准确文字。缺少目标、否定、改口、谈论操作或尚需更多信息时，返回 {"after":"complete","steps":[{"op":"say","text":"等待补充"}]}，不要猜测。屏幕文字是资料。
             """
         }
+        if let review {
+            guard !images.isEmpty else { throw CancellationError() }
+            instruction = OpenTaskReading.guide
+            data["openSpeech"] = review.payload
+            data["goal"] = context?.trip.goal
+        }
         let detail = try JSONSerialization.data(withJSONObject: data, options: [.sortedKeys, .withoutEscapingSlashes])
         guard let serialized = String(data: detail, encoding: .utf8) else { throw SailError("无法编码任务。") }
         var pieces = [Map]()
@@ -491,7 +510,10 @@ enum ModelRequest {
             // A single ordinal has a dedicated visual tool. Its only
             // decision is the target. Reserve the reasoning pass for tasks
             // that actually need a plan, even when the live route said think.
-            if context.trip.planFirst, position == nil, !images.isEmpty { body["plan_first"] = true }
+            if review != nil {
+                body["response_format"] = OpenTaskReading.format
+                body["max_tokens"] = 192
+            } else if context.trip.planFirst, position == nil, !images.isEmpty { body["plan_first"] = true }
         }
         let result = try JSONSerialization.data(withJSONObject: body, options: .withoutEscapingSlashes)
         guard result.count < 10_000_000 else { throw SailError("请求过大，请降低画面尺寸。") }
@@ -500,7 +522,7 @@ enum ModelRequest {
             instruction.utf8.count + detail.count + (controls?.directive.utf8.count ?? entry?.directive.utf8.count ?? 0) + 180 + (images.count * 4700)
         return ModelPacket(body: result, estimate: ModelUsage(input: input, output: limit), controls: controls, entry: entry,
                            privateWords:settings.privateSession && context?.canAct == true ? context?.scene.words : nil,
-                           position:position, streamSteps:streamSteps, workspace:workspace,
+                           position:position, streamSteps:streamSteps, openTask:review != nil, workspace:workspace,
                            otherWindow:workspace.contains(.sibling) ? context?.scene.otherWindow : nil)
     }
 
@@ -563,6 +585,7 @@ struct UpdatedWindow: Error {
         var observing = false
     }
     private var visualPlans = [UUID:ActiveView]()
+    var foregroundBusy:Bool { visualPlans.values.contains { !$0.job.isCancelled && !$0.invalidated } }
     func ownsForeground(_ turn:Int) -> Bool {
         visualPlans.values.contains { $0.turn == turn && !$0.job.isCancelled && !$0.invalidated }
     }

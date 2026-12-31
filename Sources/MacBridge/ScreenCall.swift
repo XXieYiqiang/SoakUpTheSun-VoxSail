@@ -41,6 +41,29 @@ public enum DuplexStatus: Sendable {
     public var active: Bool { state != .idle }
     public var localInspection: ((String) -> Void)?
     package var localSpeechReviewed: ((Int) -> Void)?
+    package var openTaskInput: ((OpenSpeech?) -> Void)?
+    package private(set) var openAdmission:OpenSpeech?
+
+    private func publishOpenSpeech() {
+        guard openTaskInput != nil else { return }
+        guard state == .sharing, operating, linkedTasks, quietOperation?() == true,
+              conversation?.acceptsUpdates == true, localReview == nil, routeWait == nil,
+              !failedPeer, let speech = stream?.openSpeech, speech.turn == speechTurn,
+              speech.task == lastTask?.0, speech.step == lastTask?.1 else { openTaskInput?(nil); return }
+        openTaskInput?(speech)
+    }
+
+    package func receiveOpenReading(_ reading:OpenTaskReading, for speech:OpenSpeech, session:UUID) {
+        guard generation == session, state == .sharing, operating, linkedTasks,
+              speech.turn == speechTurn, quietOperation?() == true,
+              conversation?.acceptsUpdates == true, localReview == nil, routeWait == nil,
+              !failedPeer, speech.task == lastTask?.0, speech.step == lastTask?.1 else { return }
+        syncSpeechContext()
+        guard let effect = stream?.acceptOpen(reading,for:speech), case .admit = effect else { return }
+        openAdmission = stream?.openAdmission
+        defer { openAdmission = nil }
+        handle(effect,run:session)
+    }
     public var localDeclined: (() -> Void)?
     public var localEffect: ((DuplexConversation.Effect) -> Void)?
     public var localTaskStop: (() -> Void)?
@@ -635,6 +658,7 @@ public enum DuplexStatus: Sendable {
                 let sameTurn = priorTurn == speechTurn
                 let revised = priorRevision != stream.spellingRevision || !sameTurn
                 let judged = stream.assessedRevision != nil
+                if revised || judged { publishOpenSpeech() }
                 let waiting = stream.waitingOnCoverage
                 let stage:LatencyStage?
                 if !held && waiting { stage = .speechGap }
@@ -757,6 +781,8 @@ public enum DuplexStatus: Sendable {
             if let measurement { localInputTiming?(measurement) }
             forward(.heard(turn, text, final: false),notify:false)
             guard generation == run else { return }
+            // Reserve the task lane before a generic preview can start.
+            publishOpenSpeech()
             // A completed conjunction can release a previously scored
             // first step. The tail still needs its own verdict and timers.
             let opened = stream?.scoredOpening != nil && claimScoredOpening(turn)
@@ -846,6 +872,7 @@ public enum DuplexStatus: Sendable {
                 feedback.quiet(turn)
                 forward(.quiet(turn))
                 if payloadInterval != nil { revisit(turn,paused:true,run:run) }
+                publishOpenSpeech()
                 do { try await Task.sleep(until:start.advanced(by:checks.followUp),clock:.continuous) }
                 catch { return }
                 guard !Task.isCancelled, generation == run, speechTurn == turn, state == .sharing else { return }
@@ -880,6 +907,7 @@ public enum DuplexStatus: Sendable {
                     // Expiry may withdraw pending work, never authorize input.
                     let admitted = awaitingDecision
                     stream?.invalidate()
+                    openTaskInput?(nil)
                     omni?.invalidate()
                     if admitted { forward(.expireRevision(turn)) }
                     else { localEffect?(.revisionExpired) }
@@ -1114,9 +1142,14 @@ public enum DuplexStatus: Sendable {
         if lastTask?.0 != updated?.0 || lastTask?.1 != updated?.1 || lastTask?.2 != updated?.2 {
             stream?.cancelObservation()
         }
+        // Finalization retires the old worker. A still-open microphone
+        // source must be rebound to the completed receipt even at the same step.
+        let advanced = lastTask?.0 != updated?.0 || lastTask?.1 != updated?.1 ||
+            (updated?.2 == .finished && lastTask?.2 != .finished)
         lastTask = updated
         selectionOwner = (selecting ?? entry.selectingTarget) ? updated?.0 : nil
         syncSpeechContext()
+        if advanced { publishOpenSpeech() }
         lastReceipt = entry.progressSummary
         sendProgress(lastReceipt)
     }
@@ -1371,6 +1404,7 @@ public enum DuplexStatus: Sendable {
     }
 
     private func handBack(stopping: Bool) {
+        openTaskInput?(nil)
         handoffJob?.cancel()
         handoffJob = nil
         meanwhileJob?.cancel()
@@ -1428,6 +1462,7 @@ public enum DuplexStatus: Sendable {
             return
         }
         stream?.invalidate()
+        openTaskInput?(nil)
         conversation?.closeTurn()
         draft = ""
         heard = ""

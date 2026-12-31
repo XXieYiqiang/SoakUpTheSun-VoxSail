@@ -300,14 +300,29 @@ import SailCore
             self?.continuation = SpokenContinuation()
             self?.call.sessionPlanner?.discardPreviews()
         }
+        call.openTaskInput = { [weak self] speech in
+            guard let self else { return }
+            guard self.assistsLocally, self.privatePolicy.continuousLive, self.call.seesScreen,
+                  let model = self.call.sessionPlanner, let speech, self.call.monitor != nil,
+                  self.linkedTask == speech.task || (self.linkedTask == nil && self.nav.phase == .finished) else {
+                self.nav.withdrawOpenSpeech()
+                return
+            }
+            let session = self.call.sessionID
+            self.nav.receiveOpenSpeech(speech,model:model) { [weak self] current, reading in
+                guard let self, self.assistsLocally, self.privatePolicy.continuousLive,
+                      self.call.seesScreen, self.call.sessionPlanner === model else { return }
+                self.call.receiveOpenReading(reading,for:current,session:session)
+            }
+        }
         call.localSpeechReviewed = { [weak self] turn in
             guard let self, self.assistsLocally, self.call.speechTurn == turn,
                   let id = self.linkedTask, self.liveRevision?.trip == id else { return }
-            self.nav.reviewedSpeechBoundary(for:id, turn:turn)
+            if !self.nav.openTaskOwns(turn:turn) { self.nav.reviewedSpeechBoundary(for:id, turn:turn) }
         }
         call.localInspection = { [weak self] words in
             guard let self, self.assistsLocally, let prior = self.liveRevision,
-                  self.linkedTask == prior.trip else { return }
+                  self.linkedTask == prior.trip, !self.nav.openTaskOwns(turn:self.call.speechTurn) else { return }
             self.nav.inspectAfterCompletion(prior.goal(for:words),for:prior.trip)
         }
         call.localTurn = { [weak self] signal in
@@ -322,8 +337,11 @@ import SailCore
                 let upcoming = revision?.trip == id ? revision?.goal(for:words) : words
                 self.nav.heardMore(for:id, candidate:upcoming, turn:turn)
             }
-            if case .admitted = signal, !self.call.awaitingDecision { self.nav.resolveSpeech() }
-            if case .quiet(let turn) = signal, !self.call.awaitingDecision {
+            if case .admitted(let turn,let revision,let words,_,_,_) = signal {
+                self.nav.claimOpenSpeech(turn:turn,revision:revision,words:words)
+                if !self.call.awaitingDecision { self.nav.resolveSpeech() }
+            }
+            if case .quiet(let turn) = signal, !self.call.awaitingDecision, !self.nav.openTaskOwns(turn:turn) {
                 // A shorter query may be deliberate. On silence route the
                 // exact admitted words again, after ScreenCall updates its draft.
                 if let held = self.possibleReminder, held.turn == turn {
@@ -1209,7 +1227,8 @@ extension Studio {
     }
 
     private func prepareSpeech(_ words:String, route:SpeechPreparation = .automatic) {
-        guard !call.collectingArgument, !words.isEmpty, !SpokenContinuation.preamble(words), !SpokenContinuation.scopeOnly(words),
+        guard !nav.openTaskOwns(turn:call.speechTurn), !call.collectingArgument,
+              !words.isEmpty, !SpokenContinuation.preamble(words), !SpokenContinuation.scopeOnly(words),
               let planner = call.sessionPlanner, let context = voiceContext,
               context.canFinishTurn(in:nav.spokenContext, lastTrip:nav.trip?.id) else { return }
         if !privatePolicy.continuousLive, context.hasTargets, route != .screen,
@@ -1445,6 +1464,30 @@ extension Studio {
             }
         case .reconsider(let heard, let correcting):
             possibleReminder = nil
+            if let speech = call.openAdmission {
+                guard let model = call.sessionPlanner, privatePolicy.continuousLive,
+                      voiceContext?.canFinishTurn(in:nav.spokenContext,lastTrip:nav.trip?.id) == true else {
+                    call.report(.withdrawn)
+                    return
+                }
+                if correcting, let revised = ConversationCue.revisedRequest(heard),
+                   continuingTask == speech.task, nav.awaitingReplacement(turn:speech.turn) {
+                    do {
+                        try nav.updatePrivate(revised,for:speech.task,policy:privatePolicy,planner:model,
+                                              turn:speech.turn,replacingRequest:true)
+                        acceptLiveAddition(revised,model:model,revision:LiveRevision(trip:speech.task,spoken:revised))
+                    } catch {
+                        voiceHint = error.localizedDescription
+                        call.report(.paused)
+                    }
+                } else if !correcting, let updated = nav.continueOpen(speech,words:heard,prior:liveRevision,
+                                                                     policy:privatePolicy,planner:model) {
+                    acceptLiveAddition(heard,model:model,revision:updated,turn:speech.turn)
+                } else {
+                    call.report(.withdrawn)
+                }
+                return
+            }
             if !correcting, let task = linkedTask, linkedSpeech?.turn != call.speechTurn,
                !continuation.hasPendingScope(turn:call.speechTurn), !understanding, interpretation == nil {
                 let turn = call.speechTurn

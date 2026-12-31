@@ -310,6 +310,9 @@ public struct Trip: Identifiable, Sendable {
     public var phase: TravelPhase
     public var result = ""
     public var requests = 0
+    // Include reviews in the spending limit, but they have never executed a plan.
+    var speechReviews = 0
+    var hasPlanRequests:Bool { requests > speechReviews }
     public let mode: DriveMode
     public let rehearsal: Bool
     public var duration: TimeInterval { (ended ?? Date()).timeIntervalSince(started) }
@@ -434,6 +437,7 @@ public struct PlanningContext: Sendable {
     var preparedSteps: PreparedSteps?
     var visualOpening: VisualOpening?
     var duringSpeech = false
+    var openSpeech:OpenSpeech?
     var resumingElsewhere = false
     var taskSlots: [SpokenContext.Slot] = []
     public var canAct: Bool { trip.mode != .coach }
@@ -461,6 +465,7 @@ public struct Proposal: Sendable, Equatable {
     public var after: Outcome
     // The ID comes from our own transport. No model output sets this field.
     var privateReply: UUID?
+    var openReading:OpenTaskReading?
     // A light first look cannot consume the live model's request to
     // reason about the remainder of a longer task.
     var preservePlanning = false

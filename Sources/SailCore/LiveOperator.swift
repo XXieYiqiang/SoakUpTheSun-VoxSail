@@ -512,6 +512,42 @@ public struct LiveOperator {
         var confirmed:Bool
     }
     private var lastLookup: (turn:Int, at:ContinuousClock.Instant)?
+    private var openVeto = false
+    package private(set) var openAdmission:OpenSpeech?
+
+    // The microphone is the only source of the pending words. A hidden
+    // rejection, missing interval or detached suffix must not be repaired
+    // with a visual model's interpretation of the screen.
+    package var openSpeech:OpenSpeech? {
+        guard ready, !closed, vocabulary == .current, handback == nil, !openVeto,
+              let owner = speech.progress.task, pendingScope == nil, !envelope.missingSource,
+              !envelope.awaitingCoverage, !words.isEmpty, words != committed,
+              envelope.raw.trimmed.utf8.elementsEqual(words.trimmed.utf8),
+              committed.isEmpty || words.utf8.starts(with:committed.utf8),
+              envelope.turn == turn, envelope.revision == revision,
+              let key = speech.openKey(words,revision:revision), key.turn == turn else { return nil }
+        return OpenSpeech(task:owner,step:speech.progress.step,turn:turn,revision:revision,
+                          words:words,prefix:committed,quiet:quiet)
+    }
+
+    package mutating func acceptOpen(_ reading:OpenTaskReading, for claim:OpenSpeech) -> Effect {
+        guard let current = openSpeech, current.sameSource(claim),
+              reading.relation == .extend || reading.relation == .correct,
+              speech.acceptsOpen(words,revision:revision,change:reading.relation == .correct),
+              let lastInput, lastInput.duration(to:.now) < Self.chatterLifetime else { return .none }
+        // A second semantic assessment can establish continuity, never
+        // accelerate an open argument, repair, or an unaddressed new turn.
+        if !quiet {
+            guard !committed.isEmpty, reading.relation == .extend,
+                  !speech.holdingArgument, LiveRevision.ownsStep(committed,in:words),
+                  speech.hasDirectAssessment || (reading.gesture != nil && speech.permitsOpenHead(words))
+            else { return .none }
+        }
+        guard scores == nil || (scores?.addressed ?? 0) >= SpeechDecision.audienceFloor else { return .none }
+        let effect = admitted(think:reading.planFirst || speech.assessedPlan == true)
+        if case .admit = effect { openAdmission = current }
+        return effect
+    }
     private var pendingScope:ScopeCorrection?
     package private(set) var admittedScope:ScopeCorrection?
 
@@ -833,6 +869,8 @@ public struct LiveOperator {
     public mutating func invalidate() {
         pendingScope = nil
         admittedScope = nil
+        openAdmission = nil
+        openVeto = false
         motionOwner = nil
         topic = nil
         subjectContext = nil
@@ -1072,6 +1110,8 @@ public struct LiveOperator {
         for id in equivalentIDs { versions.removeValue(forKey:id) }
         equivalentIDs.removeAll()
         scores = result?.scores
+        openVeto = result == nil || result?.revision == .unchanged || result?.revision == .observation ||
+            result?.stage == .background || (result?.scores.addressed ?? 0) < SpeechDecision.audienceFloor
         if automaticAfterPause, let lastLookup, lastLookup.turn + 1 == turn,
            lastLookup.at.duration(to:now) < Self.chatterLifetime,
            let result, speech.canCorrectScope(result), committed.isEmpty, leadingContext.isEmpty,
@@ -1474,6 +1514,8 @@ public struct LiveOperator {
             }
             pendingScope = nil
             admittedScope = nil
+            openAdmission = nil
+            if !punctuation { openVeto = false }
             revision += 1
             envelope.append(turn:turn,revision:revision,delta:delta,end:e.end_ms,at:now,
                             source:e.event_id,start:e.start_ms)
