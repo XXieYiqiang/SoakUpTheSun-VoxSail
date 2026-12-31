@@ -3600,8 +3600,10 @@ extension Navigator {
             }
             var earlyTarget:RetainedTarget?
             if let evidence = policy.evidence, item.action.changesDesktop, held == nil,
-               typing == nil, draftCompletion == nil, !surface.inputIsHeld,
-               let spoken = session.conversation.intents[evidence.id]?.revision?.spoken {
+               typing == nil, draftCompletion == nil, !surface.inputIsHeld {
+                guard let spoken = session.conversation.inputSource(evidence,task:current.id) else {
+                    throw SailError("本次操作的语音依据已过期，未继续操作。")
+                }
                 // Do not dispatch a proposal behind a newer, unclassified
                 // spelling. A wakeup reruns target checks and applies any
                 // replacement before a payload reaches the input driver.
@@ -3777,8 +3779,7 @@ extension Navigator {
                 if let evidence = policy.evidence, policy.continuousLive, policy.runsDirectly,
                    typing == nil, !localReturn, verifyAfterReturn == nil, !hintsOnly,
                    case .currentArgument = InputDependency(action) {
-                    guard let spoken = session.conversation.intents[evidence.id]?.revision?.spoken,
-                          session.conversation.owns(evidence,task:current.id) else {
+                    guard let spoken = session.conversation.inputSource(evidence,task:current.id) else {
                         throw SailError("本次输入的语音依据已过期，未继续操作。")
                     }
                     if let input = SpokenValue(action,spoken:spoken), !input.literal {
@@ -4506,6 +4507,16 @@ extension Navigator {
         // the last focus check. No key can be sent after that boundary.
         if stepStream?.hasIssue == true { timing?.end(.superseded); return false }
         if policy.continuousLive, applyAddition(token) { timing?.end(.superseded); return false }
+        if let evidence = policy.evidence, let id = trip?.id, action.changesDesktop,
+           held == nil, typing == nil, draftCompletion == nil, !surface.inputIsHeld {
+            guard let spoken = session.conversation.inputSource(evidence,task:id) else {
+                throw SailError("语音要求已变化，未发出旧操作。")
+            }
+            if !copiedValue, let spelling = policy.disputesSpelling,
+               let input = SpokenValue(action,spoken:spoken), spelling(evidence,spoken,input.value) {
+                throw SailError("两次听写的字词不一致，未输入或提交。请说明这个词具体是哪几个字。")
+            }
+        }
         if copiedValue {
             guard case .text(let value) = action, !updated.focus.secure,
                   scene.monitor == updated.monitor, scene.focus.sameWindow(as:updated.focus),
@@ -4617,6 +4628,13 @@ extension Navigator {
                       self.trip?.steps.count == number - 1, !self.stopAfterDispatch,
                       !self.holdingForSpeech, !self.awaitingSpeechRevision,
                       self.stepStream?.hasIssue != true else { return false }
+                if let dispatchEvidence {
+                    guard let bound = self.policy.evidence,
+                          self.session.conversation.inputSource(bound,task:taskID) != nil,
+                          bound == dispatchEvidence ||
+                            (dependency.allowsRetainedHead && self.addition?.retainedTarget != nil)
+                    else { return false }
+                }
                 if let proof = self.addition?.retainedTarget ?? earlyTarget,
                    !proof.matches(deliveryItem,in:updated) { return false }
                 return ledger.owns(actionID) && self.session.permits(dispatchID,revision:stamp,dependency:dependency)
@@ -7667,7 +7685,7 @@ extension Navigator {
     }
 
     package func withdrawOpenSpeech() {
-        openTask.reset()
+        openTask.withdraw()
         if openLocator?.admitted != true { openLocator = nil }
     }
 
@@ -7711,7 +7729,7 @@ extension Navigator {
             old.review?.cancel()
             openLocator = nil
         }
-        if running, unresolvedSpeech == nil, !holdingForSpeech {
+        if !speech.retainOnly, running, unresolvedSpeech == nil, !holdingForSpeech {
             // A new microphone turn may have no prior admission yet.
             // Protect the existing task before the next input check.
             heardMore(for:speech.task,turn:speech.turn)

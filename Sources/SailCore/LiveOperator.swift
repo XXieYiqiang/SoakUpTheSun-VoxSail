@@ -568,6 +568,11 @@ public struct LiveOperator {
     // rejection, missing interval or detached suffix must not be repaired
     // with a visual model's interpretation of the screen.
     package var openSpeech:OpenSpeech? {
+        guard let signal = openReview, !signal.retainOnly else { return nil }
+        return signal
+    }
+
+    package var openReview:OpenSpeech? {
         guard ready, !closed, vocabulary == .current, handback == nil, !openVeto,
               !timeline.invalid, !timeline.hasAmendment,
               let owner = speech.progress.task, pendingScope == nil, !envelope.missingSource,
@@ -579,9 +584,9 @@ public struct LiveOperator {
         // One unscored spelling may use a read-only review if Live is
         // delayed. When Live is responding, an incomplete argument can
         // prepare the picture without buying a new request per syllable.
-        if modelStream && !quiet && scores != nil { return nil }
         return OpenSpeech(task:owner,step:speech.progress.step,turn:turn,revision:revision,
-                          words:words,prefix:committed,quiet:quiet,awaitingVerdict:modelStream && scores == nil)
+                          words:words,prefix:committed,quiet:quiet,awaitingVerdict:modelStream && scores == nil,
+                          retainOnly:modelStream && !quiet && scores != nil)
     }
 
     package mutating func acceptOpen(_ reading:OpenTaskReading, for claim:OpenSpeech) -> Effect {

@@ -3,6 +3,40 @@ import Speech
 import Foundation
 import SailCore
 
+/// Check only the letters the planner is about to write. A different
+/// spelling is evidence of uncertainty only when the same, unambiguous
+/// context encloses both values. The local candidate never leaves here.
+enum SpellingComparison {
+    static func disputes(_ value:String, in words:String, local:String) -> Bool {
+        guard (2...32).contains(value.count), value.allSatisfy(\.isLetter),
+              words.count <= 240, local.count <= 240,
+              let range = words.range(of:value,options:.literal),
+              words[range.upperBound...].range(of:value,options:.literal) == nil else { return false }
+        func context(_ s:Substring) -> [Character] {
+            s.filter { !$0.isWhitespace && !$0.isPunctuation }.map { $0 }
+        }
+        let left = context(words[..<range.lowerBound]).suffix(2)
+        let right = context(words[range.upperBound...]).prefix(2)
+        guard left.count == 2, right.count == 2 else { return false }
+        let length = value.count
+        func slot(_ text:[Character]) -> ArraySlice<Character>? {
+            guard text.count >= left.count + length + right.count else { return nil }
+            var match:ArraySlice<Character>?
+            for start in left.count...(text.count - length - right.count) {
+                let end = start + length
+                guard text[start-left.count..<start].elementsEqual(left),
+                      text[end..<end+right.count].elementsEqual(right) else { continue }
+                guard match == nil else { return nil }
+                match = text[start..<end]
+            }
+            return match
+        }
+        guard let heard = slot(context(words[...])), heard.elementsEqual(value),
+              let other = slot(context(local[...])), other.allSatisfy(\.isLetter) else { return false }
+        return String(heard).lowercased() != String(other).lowercased()
+    }
+}
+
 /// A one-way pulse from a local reader. No spelling, decision, target or
 /// credential can be supplied by the preparation path.
 struct LocalPreparationClock {
@@ -133,6 +167,18 @@ struct LocalPreparationClock {
               (0...3).contains(ProcessInfo.processInfo.systemUptime - (origin + latest.end))
         else { return nil }
         return latest.words
+    }
+
+    // A final recognition segment can include trailing silence beyond
+    // the Live transcript. Require a separately measured pause matching
+    // this exact onset and end before discounting that silence.
+    func disputes(_ value:String, in words:String, onset:Double, pause:LiveInputTiming.Pause) -> Bool {
+        guard live, let origin, let latest, latest.stable, pause.matchesSpeech,
+              abs(origin + latest.start - onset) < 0.45,
+              origin + latest.end >= pause.time - 0.32,
+              (0...3).contains(ProcessInfo.processInfo.systemUptime - (origin + latest.end))
+        else { return false }
+        return SpellingComparison.disputes(value,in:words,local:latest.words)
     }
 
     func close() {

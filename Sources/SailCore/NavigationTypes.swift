@@ -610,6 +610,8 @@ public struct NavigationPolicy: Sendable {
     // Set on the short-lived preview copy only, never on an execution policy.
     package var previewPositionHint: String?
     package var liveCommand: (@MainActor @Sendable (String) -> LiveCommand.State)?
+    // A device-only reading may dispute a proposed spelling, never supply it.
+    package var disputesSpelling: (@MainActor @Sendable (SpeechRequest,String,String) -> Bool)?
     public var canReviewMarks: (@MainActor @Sendable () -> Bool)?
     public var liveSeesScreen: (@MainActor @Sendable () -> Bool)?
     var focusBrowser: BrowserSearch.Browser?

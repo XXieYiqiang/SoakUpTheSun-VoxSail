@@ -53,7 +53,7 @@ public enum DuplexStatus: Sendable {
         guard openTaskInput != nil else { return }
         guard state == .sharing, operating, linkedTasks, quietOperation?() == true,
               conversation?.acceptsUpdates == true, localReview == nil, routeWait == nil,
-              !failedPeer, let speech = stream?.openSpeech, speech.turn == speechTurn,
+              !failedPeer, let speech = stream?.openReview, speech.turn == speechTurn,
               speech.task == lastTask?.0, speech.step == lastTask?.1 else { openTaskInput?(nil); return }
         openTaskInput?(speech)
     }
@@ -255,6 +255,13 @@ public enum DuplexStatus: Sendable {
         guard sessionReady, capture != nil, quietOperation?() == true,
               lastTask?.2 != .question, routeWait == nil, !failedPeer else { return nil }
         return nameWitness?.aligned(onset:speechOnset,span:stream?.heardSpan)
+    }
+    package func disputesSpelling(_ evidence:SpeechRequest, words:String, value:String) -> Bool {
+        guard operating, state == .sharing, sessionReady, capture != nil, !failedPeer,
+              routeWait == nil, quietOperation?() == true, lastTask?.2 != .question,
+              speechTurn == evidence.turn, let onset = speechOnset, let pause = localPause,
+              NameWitness.enabled, let nameWitness else { return false }
+        return nameWitness.disputes(value,in:words,onset:onset,pause:pause)
     }
     private var failedPeer = false
     private enum MediaDrop: Error { case peer }

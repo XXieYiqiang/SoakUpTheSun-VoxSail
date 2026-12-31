@@ -249,4 +249,17 @@ import Foundation
         active == request.id && owner == task && !revoked.contains(task) &&
             intents[request.id]?.request.revision == request.revision
     }
+
+    // Ownership also survives a pause or failed assignment so context can
+    // be recovered. Only a bound worker may request a new desktop effect.
+    func inputSource(_ request:SpeechRequest, task:UUID) -> String? {
+        guard owns(request,task:task), let intent = intents[request.id], intent.request == request,
+              let bound = intent.revision, bound.trip == task else { return nil }
+        switch intent.state {
+        case .planning(let id), .checking(let id):
+            // ActionLedger independently fences any unsettled delivery.
+            return id == task ? bound.spoken : nil
+        default: return nil
+        }
+    }
 }

@@ -11,6 +11,9 @@ package struct OpenSpeech: Sendable, Equatable {
     let prefix: String
     let quiet: Bool
     var awaitingVerdict = false
+    // A score arrived after we started reading this exact spelling.
+    // Do not start another read or consume it until the caller is ready.
+    var retainOnly = false
 
     func sameSource(_ other: Self) -> Bool {
         task == other.task && step == other.step && turn == other.turn && revision == other.revision &&
@@ -247,6 +250,13 @@ package struct OpenTaskReading: Sendable, Equatable {
     }
 
     func submit(_ speech:OpenSpeech, prepare:@escaping Prepare, read:@escaping Read, deliver:@escaping Deliver) {
+        if speech.retainOnly {
+            guard latest?.sameSource(speech) == true else { withdraw(); return }
+            pending.cancel()
+            next = nil
+            if active?.speech.sameSource(speech) != true && result == nil { withdraw() }
+            return
+        }
         if let prior = latest, prior.task == speech.task {
             guard speech.turn > prior.turn || (speech.turn == prior.turn && speech.revision >= prior.revision) else { return }
             if prior.sameSource(speech) {
@@ -260,7 +270,8 @@ package struct OpenTaskReading: Sendable, Equatable {
                 if lastAttempt?.sameSource(speech) == true { return }
             }
         }
-        if latest?.task != speech.task || latest?.turn != speech.turn || latest?.step != speech.step { reset() }
+        if let owner = latest ?? lastAttempt,
+           owner.task != speech.task || owner.turn != speech.turn || owner.step != speech.step { reset() }
         result = nil
         latest = speech
         let job = Job(speech:speech,prepare:prepare,read:read,deliver:deliver)
@@ -333,17 +344,23 @@ package struct OpenTaskReading: Sendable, Equatable {
         return active
     }
 
-    func reset() {
+    // A transient disappearance of a draft cancels the read, not the
+    // cost already paid by this task, step and microphone turn.
+    func withdraw() {
         pending.cancel()
         active?.cancel()
         active = nil
-        lastAttempt = nil
         latest = nil
         next = nil
         started = nil
         waitingSince = nil
-        lastLaunch = nil
         result = nil
+    }
+
+    func reset() {
+        withdraw()
+        lastAttempt = nil
+        lastLaunch = nil
         used = 0
     }
 }

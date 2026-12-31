@@ -1142,6 +1142,11 @@ extension Studio {
             policy.liveCommand = { [weak call] words in
                 call?.commandState(for: words, turn: turn) ?? .unavailable
             }
+            let session = call.sessionID
+            policy.disputesSpelling = { [weak call] evidence, words, value in
+                guard let call, call.sessionID == session else { return false }
+                return call.disputesSpelling(evidence,words:words,value:value)
+            }
         }
         policy.canReviewMarks = { [weak self] in
             guard let self else { return false }
