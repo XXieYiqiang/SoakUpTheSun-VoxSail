@@ -144,6 +144,22 @@ struct BrowserClause {
         query = term
     }
 
+    /// The foreground application has already changed. Only a freshly
+    /// admitted, complete search can follow an activation receipt. Never
+    /// extract a tail from arbitrary history, an edit, or a partial send.
+    static func followingActivation(_ trip: Trip, provider: BrowserSearch.Provider) -> (words:String, browser:BrowserSearch.Browser)? {
+        guard trip.mode == .automatic, !trip.rehearsal, !trip.inspectionOnly,
+              !trip.planFirst, trip.steps.last?.delivery == .desktop,
+              trip.steps.filter({ $0.delivery == .desktop }).count == 1,
+              trip.steps.allSatisfy({ $0.delivery == .desktop || $0.delivery == .observation }) else { return nil }
+        let clauses = trip.goal.components(separatedBy:LiveRevision.additionSeparator)
+        guard clauses.count == 2, let name = opening(clauses[0]),
+              let browser = BrowserSearch.Browser.exactName(name),
+              let next = BrowserClause(clauses[1]), next.genericBrowser || next.browser == browser,
+              next.acceptsWebQuery(provider) else { return nil }
+        return (clauses[1].trimmed,browser)
+    }
+
     /// A repeat can confirm a pending query, never select a different provider,
     /// browser or search scope. Only compare against an already parsed query.
     enum Echo { case same, growing, unrelated }

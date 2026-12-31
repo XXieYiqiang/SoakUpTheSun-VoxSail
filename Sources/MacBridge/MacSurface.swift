@@ -497,7 +497,10 @@ import SailCore
         let recipient: UInt32?
         if let p = effective.point {
             let position = monitor.position(p)
-            guard !covered(position) else { throw SailError("提示栏遮住了目标，请移动提示栏后再试。") }
+            guard !covered(position) else {
+                if case .scroll = effective { throw ObstructedTarget(reason:.covered) }
+                throw SailError("提示栏遮住了目标，请移动提示栏后再试。")
+            }
             let automaticPointer: Bool
             switch effective {
             case .click: automaticPointer = automaticOperation()
@@ -655,16 +658,23 @@ import SailCore
                 if let original {
                     guard let actual, CFEqual(actual.element,original.element),
                           AccessibilityProbe.sameFrame(actual.bounds,original.bounds) else {
-                        throw SailError("鼠标到达后滚动区域已变化，未发送滚轮。")
+                        InputMoment.current?.scrollReceiver = .paneChanged
+                        throw ObstructedTarget(reason:.unresolved)
                     }
                 }
-                try actual?.bind(InputMoment.current,monitor:monitor,lines:lines)
+                try actual?.bind(InputMoment.current,monitor:monitor,window:verified.windowBounds,lines:lines)
                 let rows = SystemView.windows(browser:expected.process)
                 let (front,box) = SystemView.current(visibleWindows:rows)
                 guard front.sameWindow(as:expected), !front.secure, box == verified.windowBounds,
-                      SystemView.eventWindow(at:position) == expected.window,
                       verified.browserTitleID.map({ SystemView.browserTitleID(of:front,in:rows) == $0 }) ?? true
-                else { throw SailError("接收滚动的窗口或页面已切换，未发送滚轮。") }
+                else {
+                    InputMoment.current?.scrollReceiver = .pageChanged
+                    throw SailError("接收滚动的窗口或页面已切换，未发送滚轮。")
+                }
+                guard SystemView.eventWindow(at:position) == expected.window else {
+                    InputMoment.current?.scrollReceiver = .covered
+                    throw ObstructedTarget(reason:.covered)
+                }
             }
         }
         var lastCheck = -Double.infinity
@@ -675,6 +685,7 @@ import SailCore
                 guard let self, readyForInput(), !IsSecureEventInputEnabled(),
                     CGDisplayBounds(monitor.id) == monitor.bounds
                 else {
+                    if case .scroll = effective { InputMoment.current?.scrollReceiver = .inputUnavailable }
                     throw SailError("焦点、权限或屏幕已改变，本次输入已停止。")
                 }
                 if let desktopTarget, let spot = effective.point {
@@ -693,11 +704,22 @@ import SailCore
                 }
                 guard !desktop, let active = SystemView.external,
                       active.processIdentifier == expected.process, active.launchDate == expected.launched else {
+                    if case .scroll = effective { InputMoment.current?.scrollReceiver = .pageChanged }
                     throw SailError("焦点已改变，本次输入已停止。")
                 }
                 if let target = effective.point, driver.pressedCount == 0 || driver.retained != nil {
                     let p = monitor.position(target)
-                    guard !covered(p), hardwareIsIdle else { throw SailError("目标位置被遮挡或你正在操作键鼠。") }
+                    guard hardwareIsIdle else {
+                        if case .scroll = effective { InputMoment.current?.scrollReceiver = .manualInput }
+                        throw SailError("正在操作键鼠，本次输入已停止。")
+                    }
+                    if covered(p) {
+                        if case .scroll = effective {
+                            InputMoment.current?.scrollReceiver = .covered
+                            throw ObstructedTarget(reason:.covered)
+                        }
+                        throw SailError("目标位置被遮挡，已停止操作。")
+                    }
                     if let recipient {
                         guard automaticOperation(), SystemView.eventWindow(at: p) == recipient else {
                             throw SailError("操作前接收窗口已改变，已停止。")
@@ -725,7 +747,10 @@ import SailCore
                 let title = beforeKey && item.isBrowserShortcut(in: expected.bundle) ? verified.browserTitleID : nil
                 let rows = title.map { _ in SystemView.windows(browser: expected.process) }
                 let (focus, rect) = SystemView.current(visibleWindows: rows)
-                guard !focus.secure else { throw SailError("已切入受保护输入框，停止输入。") }
+                guard !focus.secure else {
+                    if case .scroll = effective { InputMoment.current?.scrollReceiver = .inputUnavailable }
+                    throw SailError("已切入受保护输入框，停止输入。")
+                }
                 if beforeKey {
                     guard focus.field == expected.field, focus.textFocus == expected.textFocus else {
                         throw SailError("按键前输入焦点已切换。")

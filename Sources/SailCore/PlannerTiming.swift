@@ -26,11 +26,12 @@ import os
     private var ended = false
     // URLSession runs off the main actor. Copy only the status and failure
     // class, without another actor hop in the response stream.
-    private nonisolated let http = OSAllocatedUnfairLock(initialState: (status: Int?.none, network: false, generated: false))
+    private nonisolated let http = OSAllocatedUnfairLock(initialState: (status: Int?.none, network: false))
 
     private struct WireTimes: Sendable {
         var event: ContinuousClock.Instant?
         var content: ContinuousClock.Instant?
+        var lastContent: ContinuousClock.Instant?
         var serverMS: Int?
     }
     private nonisolated let wire = OSAllocatedUnfairLock(initialState: WireTimes())
@@ -63,31 +64,42 @@ import os
         let quiet = max(.seconds(6),interval * 2)
         let extra:Duration = effort == .high ? .seconds(24) :
             (planning || effort == .medium ? .seconds(12) : .seconds(4))
+        // Closing the result channel is the deadline. A stalled system
+        // transport may unwind much later and must never publish a reply.
+        let (results, sink) = AsyncThrowingStream<ModelReply,Error>.makeStream()
         let work = Task { @MainActor in
-            try Task.checkCancellation()
-            return try await send()
+            do {
+                try Task.checkCancellation()
+                let response = try await send()
+                try Task.checkCancellation()
+                sink.yield(response)
+                sink.finish()
+            } catch { sink.finish(throwing:error) }
         }
         let timer = Task { @MainActor [weak self] in
             var deadline = ContinuousClock.now + quiet
             while !Task.isCancelled {
                 do { try await Task.sleep(until:deadline,clock:.continuous) } catch { return }
-                guard let self, awaitingOutput, let sent, !accepted, !work.isCancelled else { return }
+                guard let self, awaitingStep, let sent, !work.isCancelled else { return }
                 let events = wire.withLock { $0 }
-                if events.content != nil { return }
-                // Starting a standalone fallback resets sent. A real event
-                // buys generation time once, never per keepalive.
-                deadline = sent + quiet + (events.event != nil ? extra : .zero)
+                // An acknowledgement buys generation time once. Only new
+                // content can extend the idle deadline of a partial row.
+                deadline = events.lastContent.map { $0 + quiet } ??
+                    (sent + quiet + (events.event != nil ? extra : .zero))
                 if deadline > .now { continue }
                 expired = true
+                sink.finish(throwing:URLError(.timedOut))
                 work.cancel()
                 return
             }
         }
-        defer { timer.cancel() }
-        let result = await withTaskCancellationHandler { await work.result } onCancel: { work.cancel() }
+        defer { timer.cancel(); work.cancel(); sink.finish() }
+        var iterator = results.makeAsyncIterator()
+        let result = try await iterator.next()
         try Task.checkCancellation()
         if expired { throw URLError(.timedOut) }
-        return try result.get()
+        guard let result else { throw CancellationError() }
+        return result
     }
 
     func hedgeSkipped(_ cause: LatencyOutcome) {
@@ -229,7 +241,7 @@ import os
         self.turn = turn
         if let completed, (0..<Int.max).contains(completed) { nextStep = completed + 1 }
         if let packetMS { record(.packetBuild,packetMS,kind:category) }
-        if let arbitration, arbitration.primary === self {
+        if let arbitration, arbitration.primary === self, arbitration.thresholdMS > 0 {
             record(.backupArmed,arbitration.thresholdMS,outcome:.started,step:nextStep)
         }
         record(.requestQueue, queueMS, kind: category)
@@ -275,12 +287,24 @@ import os
     // This flag also works with diagnostics off. A partial tool argument is
     // evidence of generation, not yet a usable preview or an accepted step.
     nonisolated func generatedContent() {
-        wire.withLock { if $0.content == nil { $0.content = .now } }
-        http.withLock { $0.generated = true }
+        wire.withLock {
+            $0.lastContent = .now
+            if $0.content == nil { $0.content = $0.lastContent }
+        }
         Task { @MainActor in if !ended { milestones(nil) } }
     }
-    var awaitingOutput: Bool {
-        sent != nil && !responded && !ended && !http.withLock { $0.generated }
+    nonisolated func contentAdvanced() {
+        wire.withLock { $0.lastContent = .now }
+    }
+    var awaitingStep: Bool { sent != nil && !ended && !expired && !accepted }
+    // A partial argument is useful while bytes are arriving. It is not
+    // an action and must not disarm recovery for a stalled connection.
+    func canBackUp(at now:ContinuousClock.Instant = .now) -> Bool {
+        guard awaitingStep else { return false }
+        if let last = wire.withLock({ $0.lastContent }) {
+            return last.duration(to:now) >= SpeechFlights.prefixLifetime
+        }
+        return !responded
     }
 
     func received(_ progress: PlanProgress) {
@@ -350,6 +374,10 @@ import os
         // Only a directly observed HTTP response can substantiate that code.
         let failure = (error as? StatusFailure)?.code ?? (error as? ResponseChannel.Rejection)?.status
         let status = info.status ?? (failure == 302 ? nil : failure)
+        if result == .timeout, !accepted, let sent {
+            let stage:LatencyStage = wire.withLock { $0.event == nil } ? .waitingForEvent : .waitingForStep
+            record(stage,LatencyTrace.ms(since:sent),outcome:.timeout)
+        }
         milestones(result)
         record(.requestEnd, LatencyTrace.ms(since: queued), outcome: result, status: status)
     }

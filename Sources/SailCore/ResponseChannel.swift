@@ -207,7 +207,7 @@ import Foundation
             if !started, result.hasGeneratedContent {
                 started = true
                 timing?.generatedContent()
-            }
+            } else if delta?.isEmpty == false { timing?.contentAdvanced() }
             if let steps {
                 for step in result.steps(delta, reader: &reader) {
                     try checkOwner()

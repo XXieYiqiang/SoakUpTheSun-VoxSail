@@ -147,6 +147,40 @@ struct SpokenSubject {
         return request.value
     }
 
+    // A recognition gap must be wholly inside the named location. Parse
+    // the request independently of the interrupted name. Pauses between
+    // predicate and value count only for classification, never for typing.
+    static func scopedLookup(_ raw:String, covering prefix:String) -> Bool {
+        guard raw.count <= 210, !Boundary.sensitive(raw), !LiveRevision.literal(raw),
+              !ConversationCue.hasReplacement(raw), !LocalIntent.isAsideOrRefusal(raw) else { return false }
+        let syntax = SpeechSyntax(raw)
+        guard !syntax.negative, !syntax.replacement, syntax.brake == nil,
+              !syntax.reported, !syntax.literal, !syntax.incompleteQuote else { return false }
+        let body = SpokenContinuation.afterLead(raw)
+        let partial = SpokenContinuation.afterLead(prefix)
+        guard partial.count > 1, body.hasPrefix(partial) else { return false }
+        // Examine only the bounded location and the verb immediately
+        // following it. A second clause must never repair a rejected one.
+        let parts = body.split(whereSeparator:{ SpeechLexicon.separators.contains($0) })
+        guard (1...2).contains(parts.count), let first = parts.first,
+              let parsed = String(first).captures(requests) else { return false }
+        let lead = parsed[1]
+        guard lead.hasPrefix(partial), lead.count <= 50,
+              (partial.count...lead.count).contains(where:{ end in
+                  let rest = String(lead.dropFirst(end))
+                  return (rest.isEmpty || SpokenContinuation.preamble(rest)) &&
+                      locationOnly(String(lead.prefix(end))) != nil
+              }) else { return false }
+        var value = parsed[3].trimmed
+        if parts.count == 2 {
+            guard value.isEmpty || value.allSatisfy(SpeechLexicon.filler.contains) else { return false }
+            value = String(parts[1]).trimmed
+        }
+        guard !value.isEmpty, !SpeechLexicon.acknowledgement(value),
+              !SpokenContinuation.preamble(value), let subject = lookupValue(in:parsed[2]+value) else { return false }
+        return subject == value
+    }
+
     // A rollback inside a single noun would splice the first syllable to
     // the next packet. Carry only contiguous spelling already present in
     // the current draft, never reconstruct rejected verbs from raw audio.

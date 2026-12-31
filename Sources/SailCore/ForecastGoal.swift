@@ -27,6 +27,25 @@ enum ForecastGoal {
     }
 }
 
+/// Scheduling only. Sharing a burst never grants permission to reuse a
+/// result. Each consumer still checks the current turn, task and scene.
+enum SpeechRevision {
+    static func grows(_ next:String, after previous:String) -> Bool {
+        guard !previous.isEmpty, next.utf8.starts(with:previous.utf8), next != previous,
+              !LiveRevision.literal(next), !Boundary.sensitive(next),
+              !LocalIntent.isAsideOrRefusal(next), !SpokenSubject.changesLocation(next,after:previous)
+        else { return false }
+        return PlanningFocus.growing(next,after:previous)
+    }
+
+    // A rolling quiet interval with an absolute deadline per burst.
+    // New packets can replace pending work but cannot defer it forever.
+    static func deadline(from start:ContinuousClock.Instant, now:ContinuousClock.Instant,
+                         quiet:Duration, maximum:Duration) -> ContinuousClock.Instant {
+        min(start + maximum, now + quiet)
+    }
+}
+
 /// Retain values affecting tool choice, execution permission or budget.
 /// Never hold a reference to the live controller in a forecast.
 struct ForecastPolicy: Equatable {

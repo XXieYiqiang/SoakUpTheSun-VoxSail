@@ -22,6 +22,7 @@ public enum LatencyStage: String, Codable, Sendable, CaseIterable {
     case backupArmed, backupSkipped, backupWon, revisionBatch, focusReused, entryRetained, goalReduced
     case scopePrevented, evidenceRead, evidenceKept, targetRebound, methodExhausted
     case inputVerified, resultChecked, scrollProgress, annotationMounted
+    case scrollReceiver, scrollOffset, scrollContent, scrollRecheck, waitingForEvent, waitingForStep
     case firstVisibleEffect, dispatchReceipt, scrollRetarget, scrollAdjusted, planJoined, tailProtected
     case run, planning, observation, preflight, dispatch, settling, replayBlocked
 
@@ -40,12 +41,15 @@ public enum LatencyOutcome: String, Codable, Sendable {
     case network, rejected, invalid, ignored, repeated, uncertain, unrecognized, socketLimit
     case notRouted, incompleteSpeech, noSpeechDecision
     case missingApp, missingWindow, covered, outside, unverified
+    case backupOff, budgetLimit, busy, recovering, provisional, verifiedControl, inProgress, unsent
+    case paneChanged, paneBoundary, pageChanged, opposite, manualInput, inputUnavailable
 
     public var needsAttention: Bool {
         switch self {
         case .failed, .timeout, .blocked, .unchanged, .network, .rejected, .socketLimit, .invalid, .repeated,
              .uncertain, .unrecognized, .notRouted, .incompleteSpeech, .noSpeechDecision,
-             .missingApp, .missingWindow, .covered, .outside, .unverified: return true
+             .missingApp, .missingWindow, .covered, .outside, .unverified, .paneChanged, .pageChanged, .opposite,
+             .manualInput, .inputUnavailable: return true
         default: return false
         }
     }

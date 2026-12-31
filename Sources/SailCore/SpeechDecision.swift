@@ -48,12 +48,15 @@ struct SpeechDecision {
         var punctuated = false
         var sentenceEnd = false
         var fragmentDirected = false
+        var withheld = false
+        var settling = false
         var varyingObject = false
         var detachedValue = false
+        var revising = false
         // Only the verdict on this exact spelling may be delayed. Nil means
         // there is no affirmative result to release at the next quiet gap.
         var deferredPlan:Bool?
-        var awaitsGap:Bool { !sentenceEnd && (varyingObject || detachedValue) }
+        var awaitsGap:Bool { !sentenceEnd && (settling || varyingObject || detachedValue || revising) }
     }
 
     /// Inspected once for a scored spelling. In particular, the wait timer
@@ -279,6 +282,7 @@ struct SpeechDecision {
     }
 
     private func assessment(_ signal: LiveDecision.Speech, _ reading: Reading, source: Source, text:String) -> Outcome {
+        if signal.revision == .observation && !ViewRequirement.readOnlyComparison(text) { return .collect }
         guard reading.belongs(to: context, since: source.context), !reading.forbidden,
               !(signal.legacyWait && reading.sensitive) else { return .decline }
         if signal.stage == .unfinished || reading.preamble || SpokenSubject.pendingLocation(text) { return .collect }
@@ -370,6 +374,11 @@ struct SpeechDecision {
         item.varyingObject = true
         state = .pending(item)
     }
+    mutating func trackRevision() {
+        guard case .pending(var item) = state, context.permitsEarlyWork else { return }
+        item.revising = true
+        state = .pending(item)
+    }
     mutating func trackSearchValue(_ text:String) {
         guard case .pending(var item) = state, context.permitsEarlyWork, !item.extending,
               !context.selecting, BrowserClause.possibleSearchValue(text) != nil else { return }
@@ -377,6 +386,8 @@ struct SpeechDecision {
         state = .pending(item)
     }
     var holdingArgument: Bool { source?.awaitsGap == true }
+    var revising:Bool { source?.revising == true }
+    var settlingClause:Bool { source?.settling == true }
     var hasDeferredPlan:Bool { source?.deferredPlan != nil }
     var id: Key? { source?.id }
     var collectingID: Key? {
@@ -389,7 +400,7 @@ struct SpeechDecision {
     /// and the task that heard it. An ordinary keyed score can still arrive
     /// later for an edit, an unclear fragment, or a just-revised argument.
     func handoffRelation(_ words: String, extending: Bool) -> Relation? {
-        guard let source, source.context.task == context.task else { return nil }
+        guard let source, !source.withheld, !source.settling, source.context.task == context.task else { return nil }
         let reading: Reading
         if case .directed(_, let signal, let known) = state {
             guard known.canReview(signal), corroborated(signal,known,source) else { return nil }
@@ -541,6 +552,7 @@ struct SpeechDecision {
         case .pending(let value), .collecting(let value): source = value
         default: return false
         }
+        guard !source.withheld else { return false }
         let reading = Reading(text, context: context)
         guard !reversibleOnly || reading.scope == .reversible else { return false }
         if let signal {
@@ -577,9 +589,32 @@ struct SpeechDecision {
             revisions |= 1
         case .verdict(let signal, let text):
             guard case .pending(let source) = state else { return .none }
+            if signal?.withholdsAction == true {
+                var held = source
+                held.withheld = true
+                state = .collecting(held)
+                return .collect
+            }
             guard let signal, Self.directed(signal), !text.trimmed.isEmpty else { return .decline }
             let reading = Reading(text, context: context)
             let result = assessment(signal, reading, source: source, text:text)
+            // Bare scores often anticipate the predicate of a noun-first
+            // clause. Hold the exact spelling through one quiet interval.
+            // A grounded opening, question, explicit plan or independently
+            // identified command is not gated by its position in the turn.
+            if case .admit(let plan) = result, signal.vocabulary == .current, signal.stage == .ready,
+               !source.sentenceEnd, !reading.closedClause, !reading.answer,
+               reading.scope == .ordinary, !reading.continuation, !source.extending,
+               reading.meaning == .request,
+               text.trimmed.count <= 3 || (source.id.revision > 1 &&
+                   !SpeechLexicon.command.begins(SpokenContinuation.afterLead(text)) &&
+                   SpokenContinuation.objectPredicate(text) == nil && !LiveRevision.hasFollowup(text)) {
+                var held = source
+                held.settling = true
+                held.deferredPlan = plan
+                state = .directed(held,signal,reading)
+                return .prepare
+            }
             // Two complete matching predicates can corroborate a ready
             // direction even when the last packet is just a particle.
             // Keep it provisional until the same revision reaches quiet.
@@ -592,8 +627,11 @@ struct SpeechDecision {
                 state = .directed(held,signal,reading)
                 return .prepare
             }
-            if case .admit(let plan) = result, source.detachedValue, !source.sentenceEnd,
-               !reading.sensitive, !reading.answer {
+            if case .admit(let plan) = result, source.detachedValue || source.revising,
+               !source.sentenceEnd, !reading.closedClause, !reading.sensitive, !reading.answer,
+               reading.meaning == .request,
+               !(source.revising && !source.detachedValue &&
+                 (ViewRequirement.standaloneComparison(text) || RequestContinuity.refersToSelection(text))) {
                 var held = source
                 held.deferredPlan = plan
                 state = .directed(held,signal,reading)
@@ -619,7 +657,7 @@ struct SpeechDecision {
             if case .prepare = result { state = .directed(source, signal, reading) }
             return result
         case .delegation(let text, let plan):
-            guard let source, source.context.task == context.task, !SpokenSubject.pendingLocation(text) else { return .none }
+            guard let source, !source.withheld, !source.settling, source.context.task == context.task, !SpokenSubject.pendingLocation(text) else { return .none }
             // A route choice has no replacement probability for a known
             // weak, explicit action. Keep that spelling inert.
             if case .directed(_, let signal, let known) = state {

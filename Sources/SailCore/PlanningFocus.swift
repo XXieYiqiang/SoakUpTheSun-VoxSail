@@ -75,7 +75,18 @@ enum PlanningFocus {
            matched.original.count < goal.trimmed.count, BrowserClause(goal) == nil {
             return matched.original
         }
-        guard goal.contains(split), !LiveRevision.literal(goal), !Boundary.sensitive(goal) else { return goal }
+        guard !LiveRevision.literal(goal), !Boundary.sensitive(goal) else { return goal }
+        // ASR can append a comparison without inserting a turn separator.
+        // Only remove an exact movement that has a displacement receipt.
+        if let navigation, !navigation.isEmpty, goal.utf8.starts(with:navigation.utf8),
+           goal.count > navigation.count, SpeechSyntax.ViewportStep(navigation)?.canFinish == true ||
+                LiveCommand.parsedScrollLines(navigation) != nil {
+            let raw = String(goal.dropFirst(navigation.count))
+            let tail = raw.hasPrefix(split) ? String(raw.dropFirst(split.count)) : raw
+            if ViewRequirement(tail)?.comparison == true, !LocalIntent.isAsideOrRefusal(tail),
+               !LiveRevision.isCorrection(tail), !ConversationCue.hasReplacement(tail) { return tail }
+        }
+        guard goal.contains(split) else { return goal }
         var remaining = goal
         if let navigation, !navigation.isEmpty, goal.hasPrefix(navigation + split) {
             let tail = String(goal.dropFirst(navigation.count + split.count))

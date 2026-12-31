@@ -1,5 +1,9 @@
 import Foundation
 
+@MainActor package protocol ScrollTargeting: AnyObject {
+    func scrollTarget(in scene:Snapshot) -> Spot?
+}
+
 extension Snapshot {
     // Anchor in the visible part of the foreground window. Pointer position
     // is not a selection — it may still be over the previous text field.
@@ -11,16 +15,17 @@ extension Snapshot {
         return area.valid ? area : nil
     }
 
-    package var scrollAnchor: Spot? {
+    package var scrollAnchor: Spot? { scrollCandidates.first }
+
+    package var scrollCandidates: [Spot] {
         let box = (windowBounds ?? monitor.bounds).intersection(monitor.bounds)
-        guard !box.isNull, box.width >= 36, box.height >= 48 else { return nil }
-        for fraction in [(0.50,0.58),(0.64,0.70),(0.37,0.43)] {
+        guard !box.isNull, box.width >= 36, box.height >= 48 else { return [] }
+        return [(0.50,0.58),(0.64,0.70),(0.37,0.43)].compactMap { fraction in
             let point = CGPoint(x:box.minX + box.width * fraction.0,y:box.minY + box.height * fraction.1)
             if case .bounds(let field) = focus.editorArea, field.height < box.height/4,
-               field.insetBy(dx:-4,dy:-4).contains(point) { continue }
+               field.insetBy(dx:-4,dy:-4).contains(point) { return nil }
             return monitor.normalized(point)
         }
-        return nil
     }
 }
 
@@ -46,6 +51,7 @@ struct AttemptMemory: Sendable {
     private var attempts = [Attempt]()
     private var scrollPlace: Place?
     private var trail = [[UInt8]]()
+    private var scrollPane:Patch?
     private var exhausted: (at: Spot, direction:Int, image:[UInt8])?
 
     /// Coarse block means are compared by coverage. No screenshot or
@@ -97,14 +103,14 @@ struct AttemptMemory: Sendable {
         guard case .scroll(let lines,let p) = action, let exhausted, scrollPlace == Place(scene),
               !Self.explicitScroll(goal), lines.signum() == exhausted.direction else { return false }
         let point = p ?? scene.scrollAnchor ?? Spot(0.5,0.5)
-        return point.distance(to:exhausted.at) < 0.28 && Self.same(exhausted.image,Self.cells(scene))
+        return point.distance(to:exhausted.at) < 0.28 && Self.same(exhausted.image,Self.cells(scene,area:scrollPane ?? .full))
     }
     /// Confirm vertical displacement in independent bands of the same pane.
     /// An animated card, focus flash or changing spinner is insufficient.
     static func moved(_ a:Luma, _ b:Luma, at point:Spot, lines:Int, pane:Patch = .full) -> Bool {
         let w = a.width, h = a.height
         guard w == b.width, h == b.height, w>=24, h>=32 else { return false }
-        guard lines != 0, pane.valid else { return false }
+        guard lines != 0, point.valid, pane.valid, pane.contains(point) else { return false }
         let left = max(0,Int(pane.x*Double(w)))
         let span = min(w-left,Int(pane.w*Double(w)))
         let top = max(0,Int(pane.y*Double(h)))
@@ -141,9 +147,12 @@ struct AttemptMemory: Sendable {
     }
     mutating func scroll(_ lines:Int, at spot:Spot?, from before:Snapshot, to after:Snapshot, pane:Patch = .full, offset:Double? = nil) -> Bool {
         let point = spot ?? before.scrollAnchor ?? Spot(0.5,0.5)
-        let old = Self.cells(before), new = Self.cells(after)
-        if scrollPlace != Place(before) || (trail.last.map { !Self.same($0,old) } ?? true) {
-            scrollPlace = Place(before); trail = [old]
+        guard lines != 0, point.valid, pane.valid, pane.contains(point),
+              before.windowBounds == after.windowBounds, after.canKeepCue(from:before),
+              after.browserTitleID == before.browserTitleID else { return false }
+        let old = Self.cells(before,area:pane), new = Self.cells(after,area:pane)
+        if scrollPlace != Place(before) || scrollPane != pane || (trail.last.map { !Self.same($0,old) } ?? true) {
+            scrollPlace = Place(before); scrollPane = pane; trail = [old]
         }
         let repeated = trail.contains { !$0.isEmpty && Self.same($0,new) }
         let moved = before.sample.flatMap { a in after.sample.map { Self.moved(a,$0,at:point,lines:lines,pane:pane) } } ?? false
@@ -168,8 +177,7 @@ struct AttemptMemory: Sendable {
         // repeated multi-screen cycle still needs an independent offset.
         let visual = !contrary && (anchors || moved) && (!repeated || trail.count == 1)
         // AX offsets grow downward while content moves upward.
-        let advanced = after.canKeepCue(from:before) && after.browserTitleID == before.browserTitleID &&
-            (offset.map { $0.isFinite && $0 * Double(lines.signum()) < 0 } ?? visual)
+        let advanced = !contrary && (offset.map { $0.isFinite && $0 * Double(lines.signum()) < 0 } ?? visual)
         if trail.count >= 6 { trail.removeFirst() }
         if !new.isEmpty { trail.append(new) }
         exhausted = advanced ? nil : (point,lines.signum(),new)

@@ -145,7 +145,17 @@ enum SpeechLexicon {
         }
         return clause.captures(#"(?:麻烦|请|你|现在|先|暂时){0,4}(?:暂停|停下?|稍等|等等|等一下|等一等|等会儿?|等一会儿?|别(?:做|动|急|操作|执行|继续)?|不要继续)(?:一下|一会儿?|当前任务|任务|操作)?"#) != nil
     }
-    private static let filler = Set("嗯哦呃额哎诶")
+    static let filler = Set("嗯哦呃额哎诶噢唔啊")
+
+    // Only whole response particles are disposable. A negative answer,
+    // discarded noun or quoted fragment must never expose a new command.
+    static func acknowledgement(_ input:String) -> Bool {
+        let parts = input.normalized.split { separators.contains($0) || $0.isWhitespace }
+        return !parts.isEmpty && parts.allSatisfy { part in
+            let word = part.drop(while:filler.contains)
+            return word.isEmpty || ["是","是的","对","对的","好","好的","ok"].contains(String(word))
+        }
+    }
     private static let breath = Set("，,、")
 
     /// Only the suffix of a non-literal, already admitted spelling can be

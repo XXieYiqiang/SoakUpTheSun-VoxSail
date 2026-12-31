@@ -215,7 +215,10 @@ public final class PrivateTransport: StepTransport, @unchecked Sendable {
             for try await byte in stream {
                 if data.isEmpty { timing?.firstEvent(); timing?.generatedContent() }
                 data.append(byte)
-                if data.count % 4096 == 0 { try Task.checkCancellation() }
+                if data.count % 4096 == 0 {
+                    try Task.checkCancellation()
+                    timing?.contentAdvanced()
+                }
                 guard data.count <= 2_000_000 else { throw SailError("回复过长，请开启流式传输或缩短回答。") }
             }
             try Task.checkCancellation()
@@ -249,7 +252,7 @@ public final class PrivateTransport: StepTransport, @unchecked Sendable {
                 if !generated, accumulator.hasGeneratedContent {
                     generated = true
                     timing?.generatedContent()
-                }
+                } else if delta?.isEmpty == false { timing?.contentAdvanced() }
                 if let steps {
                     for item in accumulator.steps(delta,reader:&reader) {
                         try Task.checkCancellation()

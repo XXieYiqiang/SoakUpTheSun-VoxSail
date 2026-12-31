@@ -549,6 +549,7 @@ struct UpdatedWindow: Error {
     /// A later utterance may have several alternate plans for the same screen.
     /// Watch every producer until it exits, including a branch with no output.
     private struct ActiveView {
+        let turn:Int?
         let scene:Snapshot
         let job:Task<Proposal,Error>
         let stream:StepStream?
@@ -559,6 +560,9 @@ struct UpdatedWindow: Error {
         var observing = false
     }
     private var visualPlans = [UUID:ActiveView]()
+    func ownsForeground(_ turn:Int) -> Bool {
+        visualPlans.values.contains { $0.turn == turn && !$0.job.isCancelled && !$0.invalidated }
+    }
     private var quickPlans = [UUID:Task<LocalIntent,Error>]()
     var onPrivateFrame: (@MainActor (Snapshot?,Data?) -> Void)?
     private var liveMotion = MotionTiles()
@@ -847,29 +851,44 @@ struct UpdatedWindow: Error {
                          preview:@escaping @MainActor (PlanProgress) -> Void) async throws -> Proposal {
         let identity = UUID()
         let work = Task { @MainActor in
-            if adoptForecast, let early = try await forecast.takePrediction(context,planner:self) {
+            // Start the watchdog at admission, including when the primary
+            // is already running. A provisional draft has no budget itself.
+            let lease = PlanningLease.current
+            @MainActor func primary(_ race: PlanningRace?) async throws -> Proposal? {
                 try Task.checkCancellation()
-                return early
+                if adoptForecast, let early = try await self.forecast.takePrediction(context,planner:self,race:race) {
+                    try Task.checkCancellation()
+                    return early
+                }
+                try Task.checkCancellation()
+                guard context.visualOpening == nil else {
+                    throw SailError("说话时的画面或请求已变化，未重新发起操作。")
+                }
+                guard context.stepStream?.hasIssue != true, context.stepStream?.claimedAction != true,
+                      lease?.state != .closed else { throw CancellationError() }
+                return nil
             }
-            try Task.checkCancellation()
-            guard context.visualOpening == nil else {
-                throw SailError("说话时的画面或请求已变化，未重新发起操作。")
-            }
-            if context.stepStream?.hasIssue == true { throw CancellationError() }
             // Only check competing visual work when reserving. A retiring
             // request must not disarm the next turn at admission.
             let live = service as? LivePlannerAPI
-            guard context.allowHedge, context.canAct, context.scene.image != nil,
-                  context.trip.viewRule == nil || (!context.duringSpeech && context.metricHint == nil),
-                  !context.trip.rangeVerified,
+            // Local measurements are evidence for both contenders. They
+            // do not mean the model has produced an executable step.
+            let exclusion:LatencyOutcome? = {
+                if let block = live?.hedgeBlock { return block }
+                if !context.allowHedge || context.retryingPlan { return .recovering }
+                if context.trip.rangeVerified { return .verifiedControl }
+                if context.duringSpeech || context.visualOpening != nil || context.requestAnother == nil ||
+                    (context.trip.planFirst && (live == nil || !context.automaticOperation)) { return .provisional }
+                return nil
+            }()
+            guard exclusion == nil, context.canAct, context.scene.image != nil,
                   let reserve = context.requestAnother, let connection = service as? any PrivateSessionTransport,
-                  live?.hedgeEnabled ?? connection.canHedge,
-                  !context.trip.planFirst || (live != nil && !context.duringSpeech && context.automaticOperation)
-            else {
-                if live != nil, context.canAct, context.scene.image != nil, !context.duringSpeech {
-                    LatencyTrace.record(.backupSkipped,outcome:live?.hedgeEnabled == true ? .skipped : .blocked,
+                  live != nil || connection.canHedge else {
+                if live != nil, context.canAct, context.scene.image != nil {
+                    LatencyTrace.record(.backupSkipped,outcome:exclusion ?? .blocked,
                                         task:context.trip.id,step:context.trip.steps.count+1,kind:.visual)
                 }
+                if let draft = try await primary(nil) { return draft }
                 return try await ask(context,preview:preview)
             }
             let race = PlanningRace()
@@ -879,10 +898,10 @@ struct UpdatedWindow: Error {
             let step = context.trip.steps.count + 1
             let proposed = try await race.first(after:delay, checkSilence:live?.automaticBackup == true,
                 temporarilyBusy: {
-                    guard live != nil, self.visualPlans[identity]?.invalidated == false,
+                    guard live != nil, lease?.active != false, self.visualPlans[identity]?.invalidated == false,
                           context.stepStream?.superseded != true, context.stepStream?.prefixCandidate != true,
                           context.stepStream?.claimedAction != true,
-                          race.primary?.awaitingOutput == true else { return false }
+                          race.primary?.awaitingStep == true else { return false }
                     return !connection.canHedge || self.visualPlans.count >= 3 ||
                         context.mayHedge?(context.trip.goal) == false
                 }) {
@@ -892,12 +911,14 @@ struct UpdatedWindow: Error {
                     else { LatencyTrace.record(.backupSkipped,outcome:cause,task:task,step:step,kind:.visual) }
                     throw CancellationError()
                 }
-                guard self.visualPlans[identity]?.invalidated == false, context.stepStream?.superseded != true,
+                guard lease?.active != false, self.visualPlans[identity]?.invalidated == false,
+                      context.stepStream?.hasIssue != true, context.stepStream?.superseded != true,
                       context.stepStream?.prefixCandidate != true,
                       context.mayHedge?(context.trip.goal) != false else { try skip(.superseded) }
-                guard live == nil || primary != nil else { try skip(.ignored) }
-                guard context.stepStream?.claimedAction != true, primary?.awaitingOutput != false else { try skip(.ignored) }
-                guard connection.canHedge, self.visualPlans.count < 3 else { try skip(.blocked) }
+                if let block = live?.hedgeBlock { try skip(block) }
+                guard live == nil || primary?.awaitingStep == true else { try skip(.unsent) }
+                guard context.stepStream?.claimedAction != true, primary?.canBackUp() != false else { try skip(.inProgress) }
+                guard connection.canHedge, self.visualPlans.count < 3 else { try skip(.busy) }
                 if let view = self.latestView, view.taken > context.scene.taken,
                    !view.canKeepCue(from:context.scene) || view.browserTitleID != context.scene.browserTitleID {
                     try skip(.unverified)
@@ -908,8 +929,14 @@ struct UpdatedWindow: Error {
                 backup = true
             } run: {
                 let alternate = backup
+                if !alternate {
+                    if let draft = try await primary(race) { return draft }
+                    // A failed forecast cannot spawn a third contender.
+                    if backup { throw CancellationError() }
+                }
                 return try await PlannerTiming.$contest.withValue(race) {
                     try await self.ask(context, preview: { progress in
+                        guard lease?.active != false, !Task.isCancelled, race.acceptingProgress else { return }
                         race.onProgress(progress)
                         preview(progress)
                     }, arrival:race, backup:alternate)
@@ -922,7 +949,7 @@ struct UpdatedWindow: Error {
             }
             return proposed
         }
-        visualPlans[identity] = ActiveView(scene:context.scene,job:work,stream:context.stepStream)
+        visualPlans[identity] = ActiveView(turn:context.incomingSpeechTurn,scene:context.scene,job:work,stream:context.stepStream)
         defer { visualPlans.removeValue(forKey:identity) }
         let outcome = await withTaskCancellationHandler { await work.result } onCancel: { work.cancel() }
         try Task.checkCancellation()

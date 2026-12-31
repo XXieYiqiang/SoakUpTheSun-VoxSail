@@ -97,6 +97,34 @@ struct SpeechEnvelope {
         }
     }
 
+    // The candidate can start after an already retired response. Map it
+    // back to whole source events. No suffix search, normalization, holes,
+    // or reuse of a verdict on a different byte range.
+    private func covers(_ spelling:String, gap:Gap) -> Bool {
+        let lower = totalBytes - spelling.utf8.count
+        guard !missingSource, totalBytes == raw.utf8.count, lower >= 0,
+              let first = fragments.firstIndex(where:{ $0.bytes.lowerBound == lower }),
+              let held = fragments.first(where:{ $0.revision == gap.first }),
+              held.bytes.lowerBound >= lower + gap.head.utf8.count,
+              raw.utf8.dropFirst(lower).elementsEqual(spelling.utf8),
+              lower == 0 || SpeechLexicon.acknowledgement(String(decoding:raw.utf8.prefix(lower),as:UTF8.self))
+        else { return false }
+        var ids = Set(fragments[..<first].compactMap(\.source))
+        var previous:Fragment?
+        for item in fragments[first...] {
+            guard let source = item.source, !source.isEmpty, ids.insert(source).inserted,
+                  let start = item.startMS, let end = item.endMS, start >= 0, end >= start,
+                  item.revision == item.previous + 1 else { return false }
+            if let previous {
+                guard previous.revision == item.previous, previous.bytes.upperBound == item.bytes.lowerBound else { return false }
+                guard let priorEnd = previous.endMS, start >= priorEnd,
+                      start - priorEnd <= SpeechRechecks.quietMS else { return false }
+            }
+            previous = item
+        }
+        return true
+    }
+
     mutating func confirm(_ spelling:String, source:String, signal:LiveDecision.Speech,
                           progress:SpeechDecision.Progress, now:ContinuousClock.Instant) -> Bool {
         guard let gap else { return true }
@@ -106,15 +134,28 @@ struct SpeechEnvelope {
               signal.scores.addressed >= SpeechDecision.audienceFloor,
               signal.scores.actionable >= SpeechDecision.audienceFloor,
               let current = fragments.last, current.source == source, current.assessedThrough == totalBytes,
-              let start = fragments.firstIndex(where:{ $0.revision == gap.first }),
-              fragments[start...].allSatisfy({ $0.source != nil && $0.revision == $0.previous + 1 }),
-              raw.utf8.elementsEqual(spelling.utf8),
+              current.stage == signal.stage, covers(spelling,gap:gap),
               spelling.utf8.starts(with:gap.head.utf8), !SpokenSubject.restrictedSpelling(spelling),
               !LiveRevision.literal(spelling), SpeechAct(spelling) == .request,
               !SpokenContinuation.needsObject(spelling),
               !LocalIntent.isAsideOrRefusal(spelling) else { return false }
-        for (a,b) in zip(fragments[start...],fragments[(start+1)...]) {
-            if let end = a.endMS, let next = b.startMS, next - end > SpeechRechecks.quietMS { return false }
+        // The model can disambiguate an unfamiliar comparison field.
+        // It cannot bridge an audio gap, grant input or change the scope.
+        if signal.revision == .observation {
+            guard accepted.isEmpty, signal.scores.addressed >= 0.90, signal.scores.actionable >= 0.90,
+                  ViewRequirement.readOnlyComparison(spelling) else { return false }
+            self.gap = nil
+            return true
+        }
+        // The interrupted object may be the location *before* the verb.
+        // Only an intact, directed query can close that span. Leave the
+        // original spelling and the usual argument settling checks intact.
+        if accepted.isEmpty, !gap.head.isEmpty, signal.scores.addressed >= 0.90,
+           let held = fragments.first(where:{ $0.revision == gap.through }),
+           let through = String(bytes:spelling.utf8.prefix(held.bytes.upperBound - (totalBytes - spelling.utf8.count)),encoding:.utf8),
+           SpokenSubject.scopedLookup(spelling, covering:through) {
+            self.gap = nil
+            return true
         }
         // A delayed background result may arrive before any prefix was
         // admitted. The *new* verdict must independently cover a complete

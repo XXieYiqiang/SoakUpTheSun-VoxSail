@@ -16,6 +16,9 @@ import Foundation
     }
 
     package var scrollPane: Patch?
+    package var scrollRange: ScrollRange?
+    package var scrollReceiver:LatencyOutcome = .unverified
+    package var sameScrollPane: (@MainActor () -> Bool)?
     package var readDisplacement: (@MainActor () -> Double?)?
     var onFirst: ((TimeInterval) -> Void)?
     package func note(_ kind: Kind, at time: TimeInterval = ProcessInfo.processInfo.systemUptime) {

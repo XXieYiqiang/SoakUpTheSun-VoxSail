@@ -18,6 +18,7 @@ public enum SpeechPreparation: Sendable {
 @MainActor final class SpeechForecast {
     final class Generation {
         enum State { case running, recoverable, finished }
+        @MainActor lazy var timing = PlanningRace()
         var state = State.running
         var allowsReplacement = true
         var offered = false
@@ -94,22 +95,20 @@ public enum SpeechPreparation: Sendable {
                 policy.visualIntent == other.visualIntent && policy.liveApplicationNames == other.liveApplicationNames
         }
     }
-    private var pending: Pending?
-    private var delayed: Task<Void, Never>?
+    private let revisions = RevisionBuffer<Pending>()
+    private var pending: Pending? { revisions.value }
     // Permit a newly grounded spelling to replace a scheduled but unsent
     // screen read. A worker already using a channel cannot grant a second one.
     func canRefineScreen(_ words:String, turn:Int) -> Bool {
         guard let draft = pending, draft.route == .screen, draft.policy.speechTurn == turn,
-              draft.policy.continuousLive, delayed != nil, !draft.key.isEmpty,
+              draft.policy.continuousLive, !draft.key.isEmpty,
               !LiveRevision.literal(draft.words), !LiveRevision.literal(words),
               !ConversationCue.hasReplacement(words) else { return false }
         let key = ForecastGoal.key(words)
         return key.utf8.count > draft.key.utf8.count && key.utf8.starts(with:draft.key.utf8)
     }
     private func clearPending() {
-        delayed?.cancel()
-        delayed = nil
-        pending = nil
+        revisions.cancel()
     }
     private var previewTurn: Int? {
         pending?.policy.speechTurn ?? candidates.last?.policy.speechTurn ?? selected?.policy.speechTurn
@@ -146,6 +145,7 @@ public enum SpeechPreparation: Sendable {
     func prepare(_ words: String, planner: ModelPlanner, scene: Snapshot?, policy: NavigationPolicy,
                  route: SpeechPreparation, onFirst: (@MainActor (VisualOpening) -> Void)? = nil) {
         guard ExecutionFeatures.preparePlans else { return }
+        if policy.continuousLive, let turn = policy.speechTurn, planner.ownsForeground(turn) { return }
         if let turn = policy.speechTurn, let prior = previewTurn, turn != prior {
             guard turn > prior else { return }
             clearPreviews()
@@ -185,8 +185,7 @@ public enum SpeechPreparation: Sendable {
             // Admission of the longer request never waits for this slot.
             if policy.continuousLive, policy.speechTurn != nil,
                latest.visual?.isCancelled == false, latest.generation.state == .running,
-               key.hasPrefix(latest.key), !ConversationCue.cutsLiveInput(words),
-               !ConversationCue.hasReplacement(words) {
+               SpeechRevision.grows(key,after:latest.key) {
                 clearPending()
                 return
             }
@@ -195,16 +194,18 @@ public enum SpeechPreparation: Sendable {
         if let previous, previous.key == key, previous.route != .automatic, route != .automatic {
             // Keep the original deadline. Text and visual events may be
             // received in either order and repeated on every captured frame.
-            if route == .words { pending?.text = true }
-            else {
-                pending?.route = .screen
-                // Opening tickets use the exact visual spelling, including
-                // punctuation omitted from the association key.
-                if previous.onFirst == nil || onFirst != nil { pending?.words = words }
-                if let scene, previous.scene.map({ scene.taken >= $0.taken }) != false {
-                    pending?.scene = scene
-                } else if scene == nil { pending?.scene = nil }
-                if let onFirst { pending?.onFirst = onFirst }
+            revisions.update { draft in
+                if route == .words { draft.text = true }
+                else {
+                    draft.route = .screen
+                    // Opening tickets use the exact visual spelling, including
+                    // punctuation omitted from the association key.
+                    if previous.onFirst == nil || onFirst != nil { draft.words = words }
+                    if let scene, previous.scene.map({ scene.taken >= $0.taken }) != false {
+                        draft.scene = scene
+                    } else if scene == nil { draft.scene = nil }
+                    if let onFirst { draft.onFirst = onFirst }
+                }
             }
             return
         }
@@ -227,17 +228,13 @@ public enum SpeechPreparation: Sendable {
             scene.map { (-0.55...0).contains($0.taken.timeIntervalSinceNow) } == true &&
             (ClickAlignment.exactControl(words) != nil || SpokenContinuation.suppliesSelection(words) ||
              ScreenReference.position(in:words) != nil)
-        let limit = first.advanced(by:.milliseconds(150))
-        let due = grounded ? now : route == .automatic ? limit : min(limit,now.advanced(by:.milliseconds(65)))
-        pending = Pending(key:key,revision:revision,policy:policy,first:first,words:words,
-                          route:route,scene:route == .words ? nil : scene,
-                          onFirst:onFirst,text:route == .words)
-        delayed = Task { [weak self, weak planner] in
-            do { try await Task.sleep(until:due,clock:.continuous) } catch { return }
-            guard !Task.isCancelled, let self, let draft = pending else { return }
-            pending = nil
-            delayed = nil
-            guard let planner, planner.memory.revision == draft.revision else { return }
+        let next = Pending(key:key,revision:revision,policy:policy,first:first,words:words,
+                           route:route,scene:route == .words ? nil : scene,
+                           onFirst:onFirst,text:route == .words)
+        revisions.collect(next,from:first,now:now,quiet:grounded ? .zero :
+            .milliseconds(route == .automatic ? 150 : 65),maximum:.milliseconds(150)) {
+            [weak self, weak planner] draft in
+            guard let self, let planner, planner.memory.revision == draft.revision else { return }
             schedule(draft.words,planner:planner,scene:draft.scene,policy:draft.policy,route:draft.route,
                      onFirst:draft.onFirst,revision:draft.revision,includeText:draft.text)
         }
@@ -263,6 +260,8 @@ public enum SpeechPreparation: Sendable {
                           route:SpeechPreparation,onFirst:(@MainActor (VisualOpening) -> Void)?,
                           revision:UInt64,includeText:Bool = false) {
         let key = ForecastGoal.key(words)
+        // The foreground may have been admitted during the debounce.
+        if policy.continuousLive, let turn = policy.speechTurn, planner.ownsForeground(turn) { return }
         // Do not occupy a visual request slot for a likely native
         // browser tool. A preview itself never selects a destination.
         if policy.continuousLive {
@@ -372,7 +371,9 @@ public enum SpeechPreparation: Sendable {
                 generation.visualStarted = .now
                 let proposal: Proposal?
                 do {
-                    proposal = try await planner?.predict(preparation)
+                    proposal = try await PlannerTiming.$contest.withValue(generation.timing) {
+                        try await planner?.predict(preparation)
+                    }
                     generation.state = .finished
                     if !Task.isCancelled { generation.completed = proposal }
                 } catch {
@@ -564,7 +565,7 @@ public enum SpeechPreparation: Sendable {
         try? await takePrediction(current,planner:nil)
     }
 
-    func takePrediction(_ current: PlanningContext, planner: ModelPlanner?) async throws -> Proposal? {
+    func takePrediction(_ current: PlanningContext, planner: ModelPlanner?, race: PlanningRace? = nil) async throws -> Proposal? {
         guard ownerTask == nil || ownerTask == current.trip.id, var candidate = selected,
               let job = candidate.visual, let before = candidate.scene else { return nil }
         guard eligible(candidate,for:current,planner:planner), !job.isCancelled else {
@@ -601,6 +602,8 @@ public enum SpeechPreparation: Sendable {
             return nil
         }
         if !needsFullPlan, !Task.isCancelled { candidate.progress?.bind(to:current, before:before) }
+        if joined { race?.adopted = candidate.generation.timing }
+        defer { race?.adopted = nil }
         let owner = selection
         readingScreen = job
         let result = await withTaskCancellationHandler { await job.value } onCancel: { job.cancel() }
@@ -649,6 +652,11 @@ public enum SpeechPreparation: Sendable {
         }
         guard result.instructions.allSatisfy({ PreparedSteps.stillMatches($0, before:before, now:current.scene) }) else {
             return nil
+        }
+        // A backup may already own a streamed step. Elect the adopted
+        // final on the same channel before publishing it to the navigator.
+        if race != nil, let id = result.privateReply {
+            try current.stepStream?.claimFinal(id,checked:result)
         }
         candidate.progress?.close()
         accepted = true

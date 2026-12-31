@@ -110,6 +110,10 @@ enum StepContinuity {
     }
 
     static func reminder(_ words:String, of goal:String, unissued:Bool) -> Bool {
+        // Activation is idempotent while its owner is still working.
+        // A request for a new window or another activation is distinct.
+        if words.trimmed.utf8.elementsEqual(goal.trimmed.utf8),
+           BrowserClause.opening(goal) != nil { return true }
         if PlanningFocus.urgency(words) { return true }
         if case .same = PlanningFocus.progress(words,goal:goal) { return true }
         guard plain(words), plain(goal), !LiveRevision.hasFollowup(words),

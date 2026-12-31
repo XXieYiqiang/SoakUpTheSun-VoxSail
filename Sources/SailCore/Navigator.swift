@@ -144,12 +144,15 @@ import Foundation
         }
     }
     private var outsideConversation = Set<UUID>()
+    private var departedBrowser: (display:UInt32, at:TimeInterval)?
     public func beginPrivateConversation() {
+        departedBrowser = nil
         outsideConversation = Set(parked.map(\.id))
         if let id = trip?.id { outsideConversation.insert(id) }
         endConversation()
     }
     public func finishPrivateConversation() {
+        departedBrowser = nil
         // Any saved image belongs to the authenticated call that created it.
         clearReturnImages()
         outsideConversation = []
@@ -652,6 +655,25 @@ import Foundation
     private var freshPlanRequired = false
     private var repairDelay: Task<Void, Error>?
     private var retries = 0
+    // A recovery proposal can only relocate the wheel that was never sent.
+    // Store no AX references or pixels across the planner call.
+    private struct ScrollRecovery {
+        let run:UUID
+        let goal:String
+        let place:AttemptMemory.Place
+        let window:CGRect?
+        let point:Spot
+        let lines:Int
+
+        func permits(_ action:SailAction, in scene:Snapshot, goal:String) -> Bool {
+            guard case .scroll(let count,let proposed?) = action,
+                  goal == self.goal, count.signum() == lines.signum(), count.magnitude <= lines.magnitude,
+                  place == AttemptMemory.Place(scene), scene.windowBounds == window else { return false }
+            let before = scene.monitor.position(point), after = scene.monitor.position(proposed)
+            return hypot(after.x - before.x,after.y - before.y) >= 8
+        }
+    }
+    private var scrollRecovery: ScrollRecovery?
     private var recovery = UnsentRecovery()
     private var stalled = 0
     private var lastInput: SailAction?
@@ -1471,6 +1493,7 @@ import Foundation
         anchorWork?.cancel()
         anchorWork = nil
         run = UUID()
+        scrollRecovery = nil
         worker?.cancel()
         worker = nil
         advance?.cancel()
@@ -1827,6 +1850,13 @@ extension Navigator {
         }
         // A first-turn language decision can complete browser and application
         // requests without any screen capture or simulated keyboard input.
+        if policy.continuousLive, let departedBrowser, uptime() - departedBrowser.at < 15,
+           policy.displayID == departedBrowser.display, trip.steps.isEmpty,
+           ScreenReference.position(in:trip.goal) != nil || RequestContinuity.refersToSelection(trip.goal),
+           let window = surface as? BrowserChecking,
+           !BrowserSearch.Browser.allCases.contains(where:{ window.browserIsFrontmost($0) }) {
+            throw SailError("刚才的浏览器窗口已关闭，原结果不在前台。请先恢复结果页或指定要重新搜索的内容。")
+        }
         let relativeTarget = !trip.inspectionOnly && ScreenReference.needsScreen(trip.goal)
         let asksAboutScreen = DeviceDialogue().interpret(trip.goal) == .look
         let browserClause = !policy.continuousLive && !policy.preferPlanner && (planner as? ModelPlanner)?.isPrivateSession == true
@@ -1971,7 +2001,7 @@ extension Navigator {
                 LatencyTrace.record(.evidenceKept,task:trip.id,kind:.observe)
             } else if scene.words.isEmpty, let reader, scene.image != nil {
                 if ExecutionFeatures.overlapReading, parallelLabels, policy.continuousLive,
-                   scope.singleScreen, MetricComparison.benefitsFromVision(scope.words),
+                   scope.singleScreen || scope.scope == .list, MetricComparison.benefitsFromVision(scope.words),
                    (planner as? PixelComparisonPlanner)?.canDeferComparisonLabels == true {
                     let read = ComparisonRead(reader:reader,scene:scene)
                     parallelRead = read
@@ -2089,6 +2119,10 @@ extension Navigator {
             recalled: recalled, crop: crop, feedback: feedback)
         if scope?.scope != .list { listEvidence = ListEvidence() }
         context.metricHint = metricFrame?.comparison.hint
+        if let scope, scope.scope == .list {
+            listEvidence.begin(scope,task:trip.id,in:scene)
+            context.metricHint = listEvidence.previous(for:scope,task:trip.id,in:scene)
+        }
         if let frame = metricFrame, let summary = listEvidence.observe(frame) {
             context.metricHint = frame.comparison.hint + "\n" + summary
         }
@@ -2096,7 +2130,9 @@ extension Navigator {
         if (planner as? ModelPlanner)?.isPrivateSession == true {
             context.labelReading = reading
             context.avoidMarks = textRegions[scene.monitor.id] ?? []
-            if repeats > 0, case .click(let target,_) = lastInput, crop?.contains(target) == true {
+            if let recovery = scrollRecovery, recovery.run == token {
+                context.missedAt = recovery.point
+            } else if repeats > 0, case .click(let target,_) = lastInput, crop?.contains(target) == true {
                 context.missedAt = target
             }
         }
@@ -2155,14 +2191,16 @@ extension Navigator {
         if policy.continuousLive {
             let owner = trip.id
             context.reportTools = { [weak self] summary in
-                guard let self, run == token, self.trip?.id == owner, planTicket == ticket else { return }
+                guard PlanningLease.current?.active != false, let self, run == token,
+                      self.trip?.id == owner, planTicket == ticket else { return }
                 self.trip?.notePlanning(summary)
             }
             context.mayHedge = { [weak self] goal in
                 // Never pay twice for an older prefix while the user is
                 // extending it. Keep the last slot for the actual next step.
-                guard let self, let current = self.trip, current.id == owner,
-                      unresolvedSpeech == nil, current.requests + 1 < policy.requests else { return false }
+                guard let self, run == token, planTicket == ticket, phase == .planning,
+                      let current = self.trip, current.id == owner, unresolvedSpeech == nil,
+                      current.requests + 1 < policy.requests else { return false }
                 return pendingGoal(for:owner)?.utf8.elementsEqual(goal.utf8) == true
             }
         }
@@ -2272,8 +2310,9 @@ extension Navigator {
             return .init(scene:source, labels:reading, checker:check, turn:turn)
         }()
         let visible: @MainActor (StepStream?) -> @MainActor (PlanProgress) -> Void = { lane in
-            { [weak lane] progress in
-                guard lane?.superseded != true else { return }
+            let lease = PlanningLease.current
+            return { [weak lane] progress in
+                guard lease?.active != false, lane?.superseded != true, lane?.prefixCandidate != true else { return }
                 showProgress(progress)
             }
         }
@@ -2318,6 +2357,13 @@ extension Navigator {
                 try reserve()
             }) { update,lane in
                 var fresh = request
+                // Only the immutable capture and raw OCR survive a scope
+                // change. A crop or ranked values belong to the old goal.
+                if !fresh.trip.goal.utf8.elementsEqual(update.goal.utf8) {
+                    fresh.metricHint = nil
+                    fresh.metricRegions = []
+                    fresh.crop = nil
+                }
                 fresh.retryingPlan = false
                 fresh.trip.goal = update.goal
                 fresh.incomingSpeechTurn = update.turn
@@ -2453,7 +2499,9 @@ extension Navigator {
                 try check(token)
                 guard addition == nil else { throw CancellationError() }
                 if let scope, let metric = MetricComparison.evaluate(goal:scope.words,words:words) {
-                    viewCache = ComparisonFrame(task:trip.id,scene:source.withLabels(words),intent:scope,comparison:metric)
+                    let frame = ComparisonFrame(task:trip.id,scene:source.withLabels(words),intent:scope,comparison:metric)
+                    viewCache = frame
+                    if scope.scope == .list { _ = listEvidence.observe(frame) }
                     comparisonLeadMS = metric.unresolved == nil ? min(240,comparisonLeadMS + 45) : max(35,comparisonLeadMS - 30)
                     if let reason = metric.unresolved {
                         LatencyTrace.record(reason,outcome:.unverified,task:trip.id,kind:.observe,count:metric.reviewAreas.count)
@@ -2784,7 +2832,9 @@ extension Navigator {
     /// Only a matching Live verdict can activate a shortcut. A preview, a
     /// saved task or an earlier conversation never authorizes a new send.
     private func prepareLiveOperation(_ current: Trip, token: UUID) async throws -> Bool {
-        guard policy.allowsLiveShortcut, let status = policy.liveCommand, current.requests == 0,
+        let following = BrowserClause.followingActivation(current,provider:policy.searchProvider)
+        guard policy.allowsLiveShortcut, let status = policy.liveCommand,
+              current.requests == 0 || following != nil, retries == 0,
               current.missingApplication == nil, !current.inspectionOnly, !current.checkingPosition,
               !rehearsal, !hintsOnly, !readOnlyReturn, returning == nil, verifyAfterReturn == nil,
               interruptedAction == nil, !awaitingPartial, !awaitingScreenAfterInput,
@@ -2793,7 +2843,12 @@ extension Navigator {
               let window = surface as? BrowserChecking else { return false }
         var source = current.goal
         var previous = inheritedBrowser.flatMap { $0.task == current.id ? $0.app : nil }
-        if !current.steps.isEmpty {
+        if let following {
+            guard window.browserIsFrontmost(following.browser),
+                  policy.speechTurn == admittedSpeech(for:current.id) else { return false }
+            previous = following.browser
+            source = following.words
+        } else if !current.steps.isEmpty {
             if current.steps.count == 1, let opening = current.liveOpening,
                let browser = BrowserSearch.Browser.exactName(opening.name),
                launchedBrowser?.app == browser, searchOwner === model, launchedBrowser?.screen == policy.displayID {
@@ -3165,15 +3220,15 @@ extension Navigator {
             {
                 continue
             }
-            // The first, single-step visual proposal can identify the
-            // receiver. Bind the sign to the complete live request before
+            // A visual proposal can identify the receiver. Bind the
+            // direction and distance to the complete live request before
             // checking scope, permissions, duplicates or dispatch receipts.
             if fromModel, policy.continuousLive, policy.runsDirectly,
-               current.steps.isEmpty, current.viewRule == nil, pending.count == 1,
+               current.steps.isEmpty, current.viewRule == nil,
                current.goal == trip?.goal, addition == nil, held == nil,
                !current.inspectionOnly, !hintsOnly, case .scroll(let lines,let at) = item.action,
-               let move = SpeechSyntax.ViewportStep(current.goal) {
-                let amount = move.bounded(lines)
+               let amount = SpeechSyntax.ViewportStep(current.goal)?.bounded(lines) ??
+                   LiveCommand.parsedScrollLines(current.goal) {
                 if amount != lines {
                     item.action = .scroll(amount,at)
                     LatencyTrace.record(.scrollAdjusted,task:current.id,kind:.scroll)
@@ -3181,7 +3236,11 @@ extension Navigator {
             }
             // A scroll with no position must be bound before asking for confirmation.
             if case .scroll(let lines, nil) = item.action {
-                guard let anchor = scene.scrollAnchor else { throw SailError("无法确认窗口的可滚动区域。") }
+                let anchor:Spot?
+                if policy.runsDirectly, let receiver = surface as? any ScrollTargeting {
+                    anchor = receiver.scrollTarget(in:scene)
+                } else { anchor = scene.scrollAnchor }
+                guard let anchor else { throw SailError("无法确认窗口的可滚动区域。") }
                 item.action = .scroll(lines, anchor)
                 LatencyTrace.record(.scrollRetarget,task:current.id,kind:.scroll)
             }
@@ -3560,6 +3619,10 @@ extension Navigator {
 
     private func requireScope(_ item:PlanItem,in frame:Snapshot) throws {
         guard let active = trip, item.action.changesDesktop else { return }
+        if listEvidence.terminal, let scope = active.viewRule,
+           listEvidence.owns(scope,task:active.id,in:frame) {
+            throw SailError("已到滚动边界，仅核对了已见范围，已停止继续输入。")
+        }
         let pendingRule = addition.flatMap { $0.task == active.id ? ViewRequirement($0.goal) : nil }
         for rule in [active.viewRule,pendingRule].compactMap({ $0 }) {
             var confirmed:Patch?
@@ -3944,6 +4007,10 @@ extension Navigator {
             }
             throw SailError("原方案对应的窗口已变化，已取消剩余操作。")
         }
+        if let recovery = scrollRecovery, recovery.run == token, action.changesDesktop,
+           !recovery.permits(action,in:updated,goal:goal) {
+            throw SailError("未找到同一页面上新的滚动位置，未发送其他操作。")
+        }
         // A new utterance can renew one successful navigation action. Never
         // clear transaction history or carry the exception to another item.
         let renewed = consumeRenewal(item, in: updated, decision: decision)
@@ -4093,6 +4160,16 @@ extension Navigator {
             privateDispatch = sent
             sending = sent
         } else { sending = nil }
+        defer {
+            if case .scroll = action, let sending, let moment = sending.moment {
+                let receiver = moment.first == nil && moment.scrollReceiver == .ok
+                    ? LatencyOutcome.failed : moment.scrollReceiver
+                LatencyTrace.record(.scrollReceiver,outcome:receiver,
+                                    task:sending.task,step:sending.step,kind:.scroll)
+                moment.sameScrollPane = nil
+                moment.readDisplacement = nil
+            }
+        }
         func withdrawDispatch() {
             guard let sending, run == sending.worker, trip?.id == sending.task,
                   privateDispatch?.id == sending.id else { return }
@@ -4141,6 +4218,30 @@ extension Navigator {
                     inserted = count
                 }
             }
+        } catch let edge as ScrollBoundary {
+            try check(token)
+            awaitingPartial = false
+            guard let sending, sending.issued == nil, sending.moment?.scrollReceiver == .paneBoundary,
+                  case .scroll = action else { throw edge }
+            withdrawDispatch()
+            timing?.end(.paneBoundary)
+            guard let current = trip, let scope = current.viewRule, scope.scope == .list,
+                  listEvidence.owns(scope,task:current.id,in:updated), !listEvidence.terminal,
+                  addition == nil, !surface.inputIsHeld, !stopAfterDispatch else { throw edge }
+            // No wheel was posted. Give the planner one read-only summary
+            // pass. Do not retry at a different pointer or replay the row.
+            listEvidence.reachedBoundary()
+            releaseStream()
+            trip?.execution?.close()
+            pending = []
+            sequence = nil
+            basis = nil
+            pointer = nil
+            nextCue = nil
+            next = .observe
+            fromModel = true
+            feedback = edge.localizedDescription + "请按已核对的范围回答，说明缺失依据，不再操作。"
+            return false
         } catch let error as ApplicationNotFound {
             // Resolution failed before NSWorkspace received anything. Only
             // this failure is safe to replan; an activation timeout is not.
@@ -4177,6 +4278,7 @@ extension Navigator {
             awaitingPartial = false
             trip?.execution?.close()
             let point: Spot, operation: String
+            var relocatingScroll = false
             switch action {
             case .click(let target, _):
                 trip?.blockedClick = error.reason
@@ -4186,21 +4288,35 @@ extension Navigator {
                 guard !surface.inputIsHeld else { throw error }
                 point = target
                 operation = "移动鼠标"
-            case .scroll(_,let target?):
+            case .scroll(let lines,let target?):
                 // Only a known pre-dispatch miss may trigger relocation.
                 // A real window or tab change cannot inherit this plan.
-                guard sending?.issued == nil, !surface.inputIsHeld, retries == 0,
-                      policy.continuousLive, policy.runsDirectly, fromModel else { throw error }
-                let live = try await observe(.image, token)
-                guard live.canKeepCue(from:updated), live.browserTitleID == updated.browserTitleID,
-                      addition == nil, unresolvedSpeech == nil else { throw error }
+                if let moment = sending?.moment, moment.scrollReceiver == .unverified {
+                    switch error.reason {
+                    case .covered: moment.scrollReceiver = .covered
+                    case .outside: moment.scrollReceiver = .outside
+                    case .missing: moment.scrollReceiver = .missingWindow
+                    default: break
+                    }
+                }
+                guard let sending, sending.moment != nil, sending.issued == nil,
+                      !surface.inputIsHeld, retries == 0, !stopAfterDispatch, !item.needsPermission,
+                      policy.continuousLive, policy.runsDirectly,
+                      fromModel || SpeechSyntax.satisfiedByScroll(goal,lines:lines) else { throw error }
+                let live = try await observe(.image, token, confirmingWith:surface as? any SettlingSurface)
+                guard live.canKeepCue(from:updated), live.windowBounds == updated.windowBounds,
+                      live.browserTitleID == updated.browserTitleID, !live.focus.secure,
+                      addition == nil, unresolvedSpeech == nil, trip?.goal == goal else { throw error }
+                scrollRecovery = ScrollRecovery(run:token,goal:goal,place:AttemptMemory.Place(live),
+                                                window:live.windowBounds,point:target,lines:lines)
+                relocatingScroll = true
                 point = target
                 operation = "滚动"
             default: throw error
             }
             // No press was sent. Obtain one fresh proposal, never
             // replay the old coordinates or transfer a manual approval.
-            guard policy.visualOpening == nil, fromModel, decision == .allow, policy.runsDirectly,
+            guard policy.visualOpening == nil, fromModel || relocatingScroll, decision == .allow, policy.runsDirectly,
                   (planner as? ModelPlanner)?.isPrivateSession == true, retries == 0, held == nil,
                   inserted == 0, !checkPrint, !localReturn, !resumingWindow, spokenForm == nil,
                   draftCompletion == nil, typing == nil, !readOnlyReturn, trip?.checkingPosition != true,
@@ -4209,7 +4325,10 @@ extension Navigator {
             sequence = nil
             trip?.execution?.close()
             feedback = "坐标 \(ModelRequest.coord(point)) 没有发出\(operation)。" + error.reason.rawValue
-            if updated.monitor.position(point).y - updated.monitor.bounds.minY < 44 {
+            if relocatingScroll {
+                fromModel = true
+                feedback += " 保持原目标和方向，依据新画面重定位同一列表的可滚动正文，避开浮层、固定栏和原落点。无法确认时说明原因。"
+            } else if updated.monitor.position(point).y - updated.monitor.bounds.minY < 44 {
                 feedback += " 顶部目标未能核对为前台应用菜单项。请核对应用状态，改用已确认的窗口操作或可见控件，不要重试同一位置。"
             } else {
                 feedback += " 根据最新画面重新找入口，不要重复原位置。"
@@ -4229,6 +4348,7 @@ extension Navigator {
             LatencyTrace.record(.dispatchReceipt,task:sending.task,step:sending.step,kind:action.latencyKind)
             onReceipt?(sending.task,sending.turn,uptime(),false)
         }
+        if case .scroll = action { scrollRecovery = nil }
         if let result = rangeResult {
             let issued = rangeMoment?.first != nil
             if !issued { withdrawDispatch() }
@@ -4451,8 +4571,53 @@ extension Navigator {
                                      canAdapt: !resumingWindow && decision == .allow,
                                      destination: item.destinationWindow, delivered: deliveredCharacters)
         try check(token)
+        if policy.continuousLive, closes, !updated.focus.sameWindow(as:after.focus),
+           !BrowserNavigation.supports(after.focus.bundle) {
+            departedBrowser = (updated.monitor.id,uptime())
+        } else if action.changesDesktop { departedBrowser = nil }
+        var scrollAdvanced = false
+        var scrollOffset:Double?
+        if case .scroll(let lines,let point) = action, policy.runsDirectly {
+            let moment = sending?.moment
+            let pane = moment?.scrollPane ?? updated.visibleWindowPatch ?? .full
+            // A composited list or its AX bar can settle after the first
+            // stable image. Probe twice against the original frame and
+            // commit only one observation to the navigation history.
+            for pass in 0...1 {
+                guard after.canKeepCue(from:updated), after.browserTitleID == updated.browserTitleID,
+                      after.windowBounds == updated.windowBounds, !after.focus.secure else {
+                    moment?.scrollReceiver = .pageChanged
+                    break
+                }
+                guard moment?.sameScrollPane?() != false else {
+                    moment?.scrollReceiver = .paneChanged
+                    break
+                }
+                scrollOffset = moment?.readDisplacement?()
+                var history = trip?.attempts ?? AttemptMemory()
+                scrollAdvanced = history.scroll(lines,at:point,from:updated,to:after,pane:pane,offset:scrollOffset)
+                if scrollAdvanced || pass == 1 || (scrollOffset ?? 0) != 0 ||
+                    sending?.issued == nil || addition != nil || stopAfterDispatch || surface.inputIsHeld ||
+                    !(surface is any SettlingSurface) {
+                    trip?.attempts = history
+                    break
+                }
+                let start = ContinuousClock.now
+                try await Task.sleep(for:.milliseconds(140))
+                try check(token)
+                after = try await observe(.image,token,confirmingWith:surface as? any SettlingSurface)
+                LatencyTrace.record(.scrollRecheck,LatencyTrace.ms(since:start),
+                                    task:sending?.task,step:sending?.step,kind:.scroll)
+            }
+            let opposite = (scrollOffset ?? 0) * Double(lines.signum()) > 0
+            LatencyTrace.record(scrollOffset == nil ? .scrollContent : .scrollOffset,
+                                outcome:scrollAdvanced ? .ok : opposite ? .opposite : .unchanged,
+                                task:sending?.task,step:sending?.step,kind:.scroll)
+        }
         if case .scroll = action, policy.runsDirectly,
-           !after.canKeepCue(from:updated) || after.browserTitleID != updated.browserTitleID {
+           !after.canKeepCue(from:updated) || after.browserTitleID != updated.browserTitleID ||
+           after.windowBounds != updated.windowBounds || after.focus.secure ||
+           sending?.moment?.scrollReceiver == .paneChanged {
             timing?.end(.unverified)
             releaseStream()
             sequence = nil
@@ -4580,10 +4745,8 @@ extension Navigator {
         // target-specific evidence can consume a later spoken reminder.
         var changed = changedTab || sceneChanged || clickEffect?.observed == true ||
             (effect != .unchanged && effect != .unknown)
-        if case .scroll(let lines,let point) = action, policy.runsDirectly {
-            let pane = sending?.moment?.scrollPane ?? updated.visibleWindowPatch ?? .full
-            let offset = sending?.moment?.readDisplacement?()
-            changed = trip?.attempts.scroll(lines,at:point,from:updated,to:after,pane:pane,offset:offset) == true
+        if case .scroll(let lines,_) = action, policy.runsDirectly {
+            changed = scrollAdvanced
             LatencyTrace.record(.scrollProgress,outcome:changed ? .ok : .unchanged,
                                 task:trip?.id,step:trip?.steps.count,kind:.scroll)
             if !changed {
@@ -4595,15 +4758,24 @@ extension Navigator {
                 timing?.end(.unchanged)
                 if policy.runsDirectly { automaticInputs.observed(action,changed:false,after:after) }
                 if let delivered { trip?.execution?.observed(delivered,changed:false) }
-                if let offset, offset != 0 { throw SailError("列表移动方向与请求不符，已停止后续步骤。") }
+                if let offset = scrollOffset, offset != 0 { throw SailError("列表位移证据不一致，已停止后续步骤。") }
                 throw SailError("已发出滚动，未确认目标区域前进，未重复输入或使用旧画面。")
             }
-            if fromModel, policy.continuousLive, pending.count == 1, trip?.goal == goal,
+            if let current = trip, let scope = current.viewRule, scope.scope == .list,
+               listEvidence.owns(scope,task:current.id,in:updated) {
+                listEvidence.moved(in:sending?.moment?.scrollPane,range:sending?.moment?.scrollRange,offset:scrollOffset)
+            }
+            if policy.continuousLive, SpeechSyntax.satisfiedByScroll(goal,lines:lines) {
+                trip?.speechCoverage.observedNavigation = goal
+            }
+            if fromModel, policy.continuousLive, trip?.goal == goal,
                trip?.viewRule == nil, addition == nil, pendingInspection == nil,
                SpeechSyntax.satisfiedByScroll(goal,lines:lines) {
-                // The movement was just verified on the original receiver.
-                // Finish through the normal tail and delivery checks.
+                // A wheel receipt exhausts a single movement request, even
+                // when the planner streamed more steps on the old frame.
                 releaseStream()
+                sequence = nil
+                pending = Array(pending.prefix(1))
                 next = .complete
             }
         }
@@ -5005,6 +5177,10 @@ extension Navigator {
 
     private func interpret(_ sourceItem: PlanItem, scene sourceScene: Snapshot, token: UUID) async throws -> String? {
         let (item,scene) = try await checkedMark(sourceItem,scene:sourceScene,token:token)
+        let partialRank = fromModel && trip.map { current in
+            guard let scope = current.viewRule, scope.scope == .list, scope.comparison else { return false }
+            return !listEvidence.owns(scope,task:current.id,in:scene) || !listEvidence.connected
+        } == true
         var detail = item.reason
         var output: String?
         let action = item.action
@@ -5127,6 +5303,9 @@ extension Navigator {
                 (moved ? "画面已经变化" : "在等待时间内没有明显变化")
             feedback = detail
         case .paint(let supplied, let replace, let follow):
+            if partialRank {
+                throw SailError("目前只核对了部分列表，无法确认全列表排名，未标注未经核实的结果。")
+            }
             let automatic = policy.runsDirectly && (fromModel || !rehearsal)
             let rendering = InkPresentation(goal: trip?.goal ?? "", automatic: automatic)
             let pins = present(supplied, using: rendering, on: scene.monitor)
@@ -5280,10 +5459,11 @@ extension Navigator {
             try check(token)
             next = .observe
             detail = "已收到补充"
-        case .answer(let text):
+        case .answer(let response):
+            let text = partialRank ? "仅限已查看的区域，尚未核实全列表排名。\n" + response : response
             let automatic = fromModel && policy.runsDirectly
             let rendering = InkPresentation(goal: trip?.goal ?? "", automatic: automatic)
-            let displayed = item.replyPin.flatMap { present([$0], using: rendering, on: scene.monitor).first }
+            let displayed = partialRank ? nil : item.replyPin.flatMap { present([$0], using: rendering, on: scene.monitor).first }
             let marked = ink.visible.contains { newMarks.contains($0.revision) && $0.shapeOnly }
             if policy.continuousLive, displayed == nil, item.isFinding, !marked {
                 finding = String(text.prefix(140))
@@ -6061,7 +6241,10 @@ extension Navigator {
             !goal.contains("\n") && !ScreenReference.needsScreen(goal)
         trip?.recheckIntent = direct
         trip?.planFirst = visual
-        policy.visualIntent = !direct
+        let search = !visual && policy.liveCommand != nil && !awaitingPartial &&
+            !awaitingScreenAfterInput && !issuedLastControl && interruptedAction == nil &&
+            trip.flatMap { BrowserClause.followingActivation($0,provider:policy.searchProvider) } != nil
+        policy.visualIntent = !direct && !search
     }
 
     private func followsObservedTab(_ item:PlanItem, in scene:Snapshot, goal:String) -> Bool {
@@ -6374,7 +6557,8 @@ extension Navigator {
     }
 
     public func addPrivate(_ text:String, for expected:UUID, replacement:Bool, planner service:ModelPlanner,
-                           planFirst:Bool = false, turn:Int? = nil, renewed:Bool = false) -> Bool {
+                           planFirst:Bool = false, turn:Int? = nil, renewed:Bool = false,
+                           admission:NavigationPolicy? = nil) -> Bool {
         guard service.isPrivateSession, planner === service, let current = trip, current.id == expected,
               !staleSpeech(turn, for: expected),
               phase.active, ![.paused,.question,.approval,.guiding].contains(phase),
@@ -6472,6 +6656,16 @@ extension Navigator {
         pendingInspection = nil
         resolveSpeech()
         let priorTurn = dispatchTurn(for: expected)
+        // Do not let a previous turn authorize a new literal query.
+        // Carry only the verifier, never mode, budget or permissions.
+        if let turn, turn != policy.speechTurn, policy.continuousLive {
+            policy.liveCommand = nil
+            policy.speechTurn = turn
+            if let admission, admission.speechTurn == turn, admission.allowsLiveShortcut,
+               admission.displayID == policy.displayID, admission.searchProvider == policy.searchProvider {
+                policy.liveCommand = admission.liveCommand
+            }
+        }
         admitSpeech(turn, for: expected)
         repairDelay?.cancel()
         addition = LiveAddition(task:expected,worker:run,goal:goal,through:limit,planFirst:planFirst,
@@ -6492,7 +6686,12 @@ extension Navigator {
                 && current.missingApplication == nil && (
                     LiveOpening.leadingApp(goal,names:policy.liveApplicationNames) != nil ||
                     (surface as? BrowserChecking)?.desktopLaunchNames.map { LiveOpening.desktop(goal,names:$0) != nil } == true)
-            if let speechFlights, !canLaunch, !speechFlights.latest.goal.utf8.elementsEqual(goal.utf8),
+            var revised = current
+            revised.goal = goal
+            revised.planFirst = planFirst
+            let canSearch = policy.allowsLiveShortcut && policy.liveCommand != nil &&
+                BrowserClause.followingActivation(revised,provider:policy.searchProvider) != nil
+            if let speechFlights, !canLaunch, !canSearch, !speechFlights.latest.goal.utf8.elementsEqual(goal.utf8),
                speechFlights.append(goal,think:planFirst,turn:turn,
                                     speaking:speakingForTask?(expected) == true) { return true }
             speechFlights?.cancel()

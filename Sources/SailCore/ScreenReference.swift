@@ -127,9 +127,8 @@ public struct SpokenContinuation: Sendable {
         let key = input.normalized.trimmingCharacters(in:.punctuationCharacters)
         guard !key.isEmpty, key.count <= 48 else { return false }
         if transitionOnly(input) || SpeechEnvelope.linking(input) { return true }
-        if key.hasAny(["呃","嗯","噢","哦"]), key.captures(#"(?:呃|嗯|哦|噢|对|那个|就是|你|帮|我|请|先|现在|[，,。]){1,16}"#) != nil {
-            return true
-        }
+        if SpeechLexicon.acknowledgement(key) ||
+            (key.contains(where:SpeechLexicon.filler.contains) && afterLead(key).isEmpty) { return true }
         return key.captures(#"(?:ok|好的?|嗯|那个|那|现在|就|请|你|帮我|帮忙|给我|麻烦|能不能|可以帮我|先|然后|再|接着|接下来|还有|并且|顺便|我想|我需要|我想要|请问|[，,。]){1,12}"#) != nil
     }
 
@@ -170,6 +169,10 @@ public struct SpokenContinuation: Sendable {
         for _ in 0..<16 {
             if key.hasPrefix("对,") || key.hasPrefix("对，") || key.hasPrefix("对。") {
                 key = key.dropFirst(2)
+                continue
+            }
+            if let first = key.first, SpeechLexicon.filler.contains(first) {
+                key = key.dropFirst()
                 continue
             }
             guard let match = lead.match(key) else { break }
@@ -289,6 +292,8 @@ public struct SpokenContinuation: Sendable {
     static func incompleteHead(_ phrase:String) -> Bool {
         let head = afterLead(phrase)
         if dependentLead(phrase) || objectProgress(phrase) == .missing { return true }
+        let motion = head.droppingOne(["继续"]) ?? head
+        if motion == "往" || motion == "向" { return true }
         if head.hasSuffix("最") || head.hasSuffix("更") {
             guard !head.hasAny(["搜索","查询","输入","写入","发送","名字","叫做","名为","「","“"]) else { return false }
             if head.hasAny(["选择","选出","选一","挑一","挑选","比较","找出","找到","圈出","标出","筛选"]) { return true }

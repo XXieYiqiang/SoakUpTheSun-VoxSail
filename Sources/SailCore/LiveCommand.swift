@@ -174,10 +174,17 @@ package struct LiveCommand {
         if let move = SpeechSyntax.ViewportStep(words), !move.hasContext {
             return .doAction(.scroll(move.defaultLines,nil))
         }
-        guard let command = standalone(words), command.hasAny(["滚", "滑", "翻", "scroll"]),
+        guard let lines = parsedScrollLines(words) else { return nil }
+        return .doAction(.scroll(lines,nil))
+    }
+
+    // Use the same complete-command parser for native dispatch, a model
+    // supplied location and confirmation of an explicit distance.
+    static func parsedScrollLines(_ words:String) -> Int? {
+        guard words.count <= 96, let command = standalone(words), command.hasAny(["滚", "滑", "翻", "scroll"]),
               let steps = try? Commands.parse(command), steps.count == 1,
               case .direct(let step) = steps[0], case .scroll(let lines,nil) = step.action,
               (-100 ... 100).contains(lines), lines != 0 else { return nil }
-        return steps[0]
+        return lines
     }
 }

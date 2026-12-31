@@ -204,12 +204,13 @@ struct TimingJournal: View {
         case .socketCreated, .socketJoined, .socketReused, .handshakeWait, .writeToEvent,
              .packetBuild, .socketOpen, .socketRTT, .socketWrite, .httpReused, .requestDNS, .requestConnect, .requestTLS, .requestUpload, .requestWait,
              .reportedServer, .firstEvent, .firstGenerated, .eventToContent, .contentToStep, .noContent,
-             .backupArmed, .backupSkipped, .backupWon, .revisionBatch, .focusReused, .entryRetained, .goalReduced: return filter == .model
+             .waitingForEvent, .waitingForStep, .backupArmed, .backupSkipped, .backupWon, .revisionBatch, .focusReused, .entryRetained, .goalReduced: return filter == .model
         case .requestQueue, .requestBuild, .socketRotation, .requestStart, .firstResponse, .firstStep, .requestEnd,
              .fallback, .retry, .backup: return filter == .model
         case .metricVisualReady, .metricReranked, .metricRetained, .metricStale, .metricReplaced,
              .metricIncomplete, .metricAmbiguous, .metricPrecision, .metricParallel, .metricRecheck, .metricRefresh, .metricRegion, .metricUnit, .metricClipped,
              .scopePrevented, .evidenceRead, .evidenceKept, .targetRebound, .methodExhausted,
+             .scrollReceiver, .scrollOffset, .scrollContent, .scrollRecheck,
              .inputVerified, .resultChecked, .scrollProgress, .annotationMounted,
              .run, .planning, .observation, .preflight, .dispatch, .settling, .replayBlocked: return filter == .desktop
         default: return filter == .speech
@@ -313,6 +314,12 @@ private extension LatencyStage {
         case .inputVerified: "动作效果核对"
         case .resultChecked: "任务交付核对"
         case .scrollProgress: "列表位置核对"
+        case .scrollReceiver: "滚动区域核对"
+        case .scrollOffset: "滚动条位移"
+        case .scrollContent: "内容位移"
+        case .scrollRecheck: "延迟位移复核"
+        case .waitingForEvent: "超时前未收到事件"
+        case .waitingForStep: "已收到事件，未取得可用步骤"
         case .annotationMounted: "标注已挂载"
         case .annotationPlaced: "图形已交给标注层"
         case .textToHandoff: "首段文字到交接"
@@ -463,6 +470,20 @@ private extension LatencyOutcome {
         case .covered: "目标被遮挡"
         case .outside: "目标在窗口外"
         case .unverified: "落点无法核实"
+        case .backupOff: "备用已关闭"
+        case .budgetLimit: "请求额度不足"
+        case .busy: "其他规划仍在运行"
+        case .recovering: "正在重试或更换方案"
+        case .provisional: "预规划或等待确认"
+        case .verifiedControl: "已核对控件"
+        case .inProgress: "主请求正在生成"
+        case .unsent: "主请求尚未发出"
+        case .manualInput: "用户正在操作键鼠"
+        case .inputUnavailable: "输入权限、安全状态或显示器变化"
+        case .paneChanged: "滚动区域变化"
+        case .paneBoundary: "已到滚动边界"
+        case .pageChanged: "接收窗口或页面变化"
+        case .opposite: "位移方向相反"
         }
     }
 }

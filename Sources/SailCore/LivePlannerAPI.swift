@@ -71,16 +71,18 @@ import Foundation
     private var activeVisual = [ObjectIdentifier: PlannerTiming]()
     var slowVisualLink: Bool { visualLatency.constrained || !channel.health.usable() }
     var visualModel: String { prices.model }
-    var hedgeEnabled: Bool {
-        prices.tuning.liveBackup.enabled && meter.today.calls < prices.dailyLimit
+    var hedgeBlock:LatencyOutcome? {
+        if !prices.tuning.liveBackup.enabled { return .backupOff }
+        return meter.today.calls < prices.dailyLimit ? nil : .budgetLimit
     }
+    var hedgeEnabled: Bool { hedgeBlock == nil }
     public var canHedge: Bool {
         guard hedgeEnabled else { return false }
         // Check live competition only at reservation. A queued primary,
         // overlapping visual work or a tool prefix already in flight cannot
         // justify a second bill. The final usage reservation stays authoritative.
         guard let request = activeVisual.values.first else { return true }
-        return activeVisual.count == 1 && request.awaitingOutput
+        return activeVisual.count == 1 && request.canBackUp()
     }
     var automaticBackup: Bool { prices.tuning.liveBackup == .automatic }
     public var hedgeDelay: Duration {

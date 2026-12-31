@@ -41,8 +41,17 @@ struct LiveOpening: Sendable {
     /// transcript. Unknown names and ambiguous tails stay with the planner.
     static func exact(_ words: String, accepts: (String) -> Bool) -> LiveOpening? {
         let raw = words.trimmed
-        guard raw.count <= 160, let body = SpokenContinuation.launchBody(raw),
-              !body.isEmpty, launchRequest(raw) else { return nil }
+        guard raw.count <= 160, launchRequest(raw) else { return nil }
+        // Object-first speech still has to name an exact installed app.
+        // Keep the original spelling for ownership and receipt matching.
+        let clause = SpokenContinuation.commandBody(raw[...])
+        if let verb = SpokenContinuation.objectPredicate(raw), verb == "打开",
+           clause.hasSuffix(verb), clause.first == "把" || clause.first == "将" {
+            let target = String(clause.dropFirst().dropLast(verb.count)).trimmed
+            guard plausible(target), accepts(target), Boundary.permitsAppName(target) else { return nil }
+            return LiveOpening(prefix:raw,name:target)
+        }
+        guard let body = SpokenContinuation.launchBody(raw), !body.isEmpty else { return nil }
         var subject = LiveRevision.rawHead(body)
         let end = String(raw[..<body.startIndex])
         for _ in 0...1 {

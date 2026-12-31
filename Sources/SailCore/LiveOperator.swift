@@ -211,6 +211,10 @@ public struct LiveOperator {
         // A bare ordinal can precede a target class. Use the existing
         // clause review rather than launching a short-lived visual plan
         // on the lexical timer. A named target or terminator releases it.
+        // Refinements can span a longer pause than a single lexical item.
+        // The initial independent action is still admitted immediately.
+        if speech.settlingClause { return SpeechRechecks.first }
+        if speech.revising { return committed.isEmpty ? SpeechRechecks.first : SpeechRechecks.quiet }
         if ScreenReference.bareOrdinal(words) { return SpeechRechecks.first }
         let gap = cadence.argumentInterval
         return followsSearchLead && words.trimmed.count <= 2 ? max(.milliseconds(340),gap) : gap
@@ -633,6 +637,10 @@ public struct LiveOperator {
     // threshold. Never turn an unscored change or an explicit wait into input.
     public mutating func reconsiderSpeech(for number:Int, paused:Bool) -> Effect {
         guard ready, !closed, number == turn, !envelope.awaitingCoverage else { return .none }
+        // A general early look must not overtake the argument timer of
+        // an action already in progress. Explicitly completed clauses do
+        // not reach this state.
+        if paused, !quiet, speech.revising, speech.holdingArgument, !committed.isEmpty { return .none }
         if paused, directed == words, addressedDraft {
             if speech.hasDeferredPlan,
                case .admit(let plan) = speech.receive(.look(paused:true)) {
@@ -994,7 +1002,7 @@ public struct LiveOperator {
             // Even a refusal must retire a still-unspent proposal for it.
             if pending?.anchor?.revision == prior.revision { cancelHandoff() }
             if splitLink?.revision == prior.revision { splitLink = nil }
-            guard let result, !envelope.awaitingCoverage else { return .none }
+            guard let result else { return .none }
             if result.stage == .background, result.vocabulary == .current,
                prefix.count > committed.count, !SpeechEnvelope.linking(String(prefix.dropFirst(committed.count))),
                !Self.hasInterruption(prefix) {
@@ -1003,7 +1011,7 @@ public struct LiveOperator {
                 // words behind a coverage gap with an empty object.
                 if committed.isEmpty, directed.isEmpty,
                    envelope.completesAddress(head: prefix, revision: prior.revision, spelling: words) ||
-                   SpokenContinuation.preamble(prefix) || prefix.trimmed.captures(#"[嗯呃哦噢啊对]+[，,。]?"#) != nil {
+                   SpokenContinuation.preamble(prefix) || SpeechLexicon.acknowledgement(prefix) {
                     return .none
                 }
                 let head = directed.count > committed.count ? directed : committed
@@ -1014,6 +1022,7 @@ public struct LiveOperator {
                 addressedDraft = false
                 return .none
             }
+            guard !envelope.awaitingCoverage else { return .none }
             return preparePrefix(prefix, revision:prior.revision, decision:result, heard:prior.heard)
         }
         if let result { vocabulary = result.vocabulary }
@@ -1024,6 +1033,18 @@ public struct LiveOperator {
         for id in equivalentIDs { versions.removeValue(forKey:id) }
         equivalentIDs.removeAll()
         scores = result?.scores
+        if let result, result.withholdsAction {
+            // Preserve the media cursor for the next packet, but retire
+            // every older spelling and any unkeyed delegation at this one.
+            _ = speech.receive(.verdict(result,words))
+            routingReason = result.revision?.rawValue
+            cancelHandoff()
+            splitLink = nil
+            focusRevision = nil
+            addressedDraft = false
+            versions.removeAll()
+            return .none
+        }
         let head = directed.count > committed.count ? directed : committed
         let declinedObject = vocabulary == .current && !head.isEmpty && words.hasPrefix(head) && words != head &&
             (result == nil || result?.stage == .background) &&
@@ -1401,6 +1422,7 @@ public struct LiveOperator {
                             source:e.event_id,start:e.start_ms)
             end = e.end_ms
             if let end { lastTimedEnd = end }
+            let continuingRevision = !boundary && speech.revising
             let token = e.event_id ?? UUID().uuidString
             prefixDecision = nil
             if !punctuation {
@@ -1447,6 +1469,20 @@ public struct LiveOperator {
             }
             if automaticAfterPause, !punctuation, !boundary, !previous.isEmpty,
                !speech.isAnswer(words) {
+                // Start the first independent action immediately. Later
+                // fragments share one keyed revision until a speech gap.
+                // Corrections and independent turns take the normal route.
+                if vocabulary == .current, envelope.awaitingCoverage ||
+                    (continuingRevision && SpeechRevision.grows(words,after:previous)) ||
+                    (!committed.isEmpty && SpeechRevision.grows(words,after:committed)) {
+                    // A separately requested, complete second action gets
+                    // its own verdict immediately. The planner still batches
+                    // further revisions of its argument.
+                    let independent = !committed.isEmpty &&
+                        LiveRevision.separatedStep(in:words) == committed &&
+                        LiveRevision.linkedClause(String(words.dropFirst(committed.count))) != nil
+                    if !independent { speech.trackRevision() }
+                }
                 if !LiveRevision.hasFollowup(words) {
                     speech.trackArgument(words,after:previous)
                 } else if !committed.isEmpty, !LiveRevision.literal(words),

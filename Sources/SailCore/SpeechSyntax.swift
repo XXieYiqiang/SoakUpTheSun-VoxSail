@@ -69,7 +69,8 @@ struct SpeechSyntax {
     // the beginning of an object name or an answer to a question.
     private static let motion = #"(滚动?|滑动?|翻)(?:一下|一点|一[页屏]|几行)?(?:吧|试试|看看)?"#
     private static func viewportMotion(_ text:String) -> (verb:String, direction:Int)? {
-        let key = SpokenContinuation.afterLead(text)
+        let body = SpokenContinuation.afterLead(text)
+        let key = body.droppingOne(["继续"]) ?? body
         let prefix = #"(?:(?:把|将)?(?:这个|当前|这块|这里)?(?:页面|列表|窗口|区域|内容)?)?(?:往|向)?([上下])"#
         guard let parts = key.captures(prefix + motion) else { return nil }
         return (parts[2], parts[1] == "上" ? 1 : -1)
@@ -138,8 +139,8 @@ struct SpeechSyntax {
     }
 
     static func satisfiedByScroll(_ text:String, lines:Int) -> Bool {
-        guard let step = ViewportStep(text) else { return false }
-        return step.canFinish && step.matches(lines)
+        if let step = ViewportStep(text) { return step.canFinish && step.matches(lines) }
+        return LiveCommand.parsedScrollLines(text) == lines
     }
 
     // Repeated predicates are often split after the direction or even

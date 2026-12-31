@@ -1563,7 +1563,7 @@ extension Studio {
                 if case .added = change { appending = true }
                 else { appending = privatePolicy.continuousLive && LiveRevision.continues(words, after:prior.spoken) }
                 if !correcting, appending, let model = call.sessionPlanner,
-                   nav.addPrivate(prior.goal(for:words),for:prior.trip,replacement:true,planner:model,planFirst:call.needsPlanning,turn:call.speechTurn) {
+                   nav.addPrivate(prior.goal(for:words),for:prior.trip,replacement:true,planner:model,planFirst:call.needsPlanning,turn:call.speechTurn,admission:privatePolicy) {
                     acceptLiveAddition(words,model:model,revision:prior.revised(words))
                     return
                 }
@@ -1651,7 +1651,7 @@ extension Studio {
                let id = continuingTask, let base = nav.pendingGoal(for:id),
                let model = call.sessionPlanner,
                nav.addPrivate(extra.words, for:id, replacement:false, planner:model,
-                              planFirst:request.policy.visualIntent,turn:request.turn,renewed:request.renewed) {
+                              planFirst:request.policy.visualIntent,turn:request.turn,renewed:request.renewed,admission:request.policy) {
                 acceptLiveAddition(extra.words, model:model, revision:LiveRevision(trip:id, spoken:extra.words, extending:base))
                 return
             }
@@ -1735,7 +1735,7 @@ extension Studio {
                     acceptLiveAddition(candidate.words,model:model,revision:continuation,turn:request.turn,immediate:immediate)
                     return
                 }
-                if nav.addPrivate(candidate.words,for:current.id,replacement:false,planner:model,planFirst:request.policy.visualIntent,turn:request.turn,renewed:request.renewed) {
+                if nav.addPrivate(candidate.words,for:current.id,replacement:false,planner:model,planFirst:request.policy.visualIntent,turn:request.turn,renewed:request.renewed,admission:request.policy) {
                     acceptLiveAddition(candidate.words,model:model,revision:continuation,turn:request.turn,immediate:immediate)
                     return
                 }

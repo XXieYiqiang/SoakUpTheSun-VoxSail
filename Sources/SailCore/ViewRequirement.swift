@@ -14,10 +14,23 @@ struct ViewRequirement: Sendable, Equatable {
     }
     var singleScreen: Bool { scope == .visible }
     private static let ranks = ["最多","最少","最高","最低","最贵","最便宜","最大","最小","最短","最长","最早","最晚","最新","最热","最冷","最受欢迎","排名第一","排第一","第二高","第二低","第几名","最高分","比较","对比","哪个更","highest","lowest","largest","cheapest","mostviewed"]
-    private static let navigation = ["点击","进入","打开","点开","跳转","输入","发送","搜索","搜一下","搜一搜","关闭","切换","切到","改成","排序为","滚动","翻页","拖动","拉到","下载","删除","播放一下"]
+    private static let listScopes = ["整页","整个页面","整个列表","所有页内","滚动查找","往下翻","全部结果","翻到底"]
+    private static let scrolling = ["滚动","翻页"]
+    private static let otherNavigation = ["点击","进入","打开","点开","跳转","输入","发送","搜索","搜一下","搜一搜","关闭","切换","切到","改成","排序为","拖动","拉到","下载","删除","播放一下"]
+    private static let navigation = otherNavigation + scrolling
     private static let requests = ["哪","找出","找到","看看","选出","指出","请问","帮我看","告诉我","比较","对比","识别","列出","排序里","这一页","当前页","屏幕上","当前位置","可见","这一屏","列表中","这些","这里","which","showme"]
     // A complete visible comparison can be referenced by a following
     // annotation. Never import a prior navigation step or a quoted value.
+    static func readOnlyComparison(_ text:String) -> Bool {
+        let syntax = SpeechSyntax(text)
+        guard !syntax.negative, !syntax.reported, !syntax.replacement, !syntax.literal,
+              syntax.brake == nil, !syntax.hasFollowup, !syntax.incompleteQuote,
+              !text.hasAny(navigation), !LocalIntent.isAsideOrRefusal(text),
+              let request = Self(text), request.singleScreen, request.comparison, !request.mark
+        else { return false }
+        return true
+    }
+
     static func standaloneComparison(_ text:String) -> Bool {
         guard text.count <= 128, !text.hasAny(navigation + SpeechLexicon.brakes),
               !text.hasAny(["不","别","如果","假如","假设","举例","比如","例如","或者","还是","举个","仅供"]),
@@ -76,7 +89,11 @@ struct ViewRequirement: Sendable, Equatable {
             if !graphical && !ranked && !(linking && !nextInput) {
                 active = ""; draw = false; rank = false; continue
             }
-            if nextInput && !graphical && sort == nil && !follow {
+            // Scrolling can be the means of observing a requested list.
+            // It grants no authority to follow unrelated navigation verbs.
+            let list = key.hasAny(Self.listScopes)
+            let scansList = list && ranked && !key.hasAny(Self.otherNavigation)
+            if nextInput && !scansList && !graphical && sort == nil && !follow {
                 active = ""; draw = false; rank = false; continue
             }
             if !linking { draw = false; rank = false; limit = .visible; active = "" }
@@ -84,7 +101,7 @@ struct ViewRequirement: Sendable, Equatable {
             rank = rank || ranked
             active = active.isEmpty ? part : active + LiveRevision.additionSeparator + part
             if let sort { limit = .sort(sort) }
-            else if key.hasAny(["整页","整个页面","整个列表","所有页内","滚动查找","往下翻","全部结果","翻到底"]) { limit = .list }
+            else if list { limit = .list }
             else if key.hasAny(["当前","可见","这一屏","这一页","排序里","不要动","不滚动","这页"]) { limit = .visible }
             if draw && key.hasAny(["再打开","然后打开","再点开","之后打开","然后点开","再点击"]) {
                 limit = .openMarked
@@ -109,7 +126,7 @@ struct ViewRequirement: Sendable, Equatable {
         var line = "只依据用户指定的范围，保留原始列表和顺序。"
         switch scope {
         case .visible: line += "只检查当前可见项，禁止滚动、导航、点击或切换排序。"
-        case .list: line += "只有核对完整列表时可在原列表滚动，逐项去重，不可改变排序或打开详情。"
+        case .list: line += "只有核对完整列表时可在原列表滚动，逐项去重，不可改变排序或打开详情。已确认的滚动不能重发。核对首尾及中间内容后才能报告整页排名，范围不全时只报告已核对部分，说明缺失范围。"
         case .sort: line += "只允许选择指定排序一次，核实选中状态与列表更新后比较。"
         case .openMarked: line += "先标注，核实仍是原对象后才可打开它。"
         }
