@@ -43,6 +43,10 @@ import Foundation
     private var revoked = Set<UUID>()
     private var latestTurn = 0
     private var owner: UUID?
+    // Only the active revision owns this read-only microphone check.
+    // A model-directed route may deliberately disable native shortcuts.
+    typealias BoundaryCheck = @MainActor @Sendable (String) -> LiveCommand.State
+    private var boundaryCheck:BoundaryCheck?
     private var closedQuestion:(task:UUID,at:ContinuousClock.Instant)?
     private(set) var active: UUID?
     private(set) var epoch = UUID()
@@ -51,6 +55,7 @@ import Foundation
 
     func reset() {
         epoch = UUID()
+        boundaryCheck = nil
         closedQuestion = nil
         owner = nil
         active = nil
@@ -95,6 +100,7 @@ import Foundation
         previousTask = previousTask.filter { $0.key != id && $0.value != id }
         guard owner == id else { return }
         if let active { intents[active]?.state = .cancelled }
+        boundaryCheck = nil
         owner = nil
         active = nil
     }
@@ -214,9 +220,10 @@ import Foundation
         return .blocked(reason)
     }
 
-    func bind(_ request: SpeechRequest, to revision: LiveRevision) {
-        guard intents[request.id]?.request.revision == request.revision else { return }
+    func bind(_ request: SpeechRequest, to revision: LiveRevision, boundary:BoundaryCheck? = nil) {
+        guard intents[request.id]?.request == request else { return }
         closedQuestion = nil
+        boundaryCheck = request.waitsForBoundary ? boundary : nil
         if let active, active != request.id, let prior = intents[active] {
             switch prior.state {
             case .planning,.assigning: intents[active]?.state = .superseded(request.id)
@@ -267,6 +274,12 @@ import Foundation
     func owns(_ request:SpeechRequest, task:UUID) -> Bool {
         active == request.id && owner == task && !revoked.contains(task) &&
             intents[request.id]?.request.revision == request.revision
+    }
+
+    func boundaryState(_ request:SpeechRequest,task:UUID) -> LiveCommand.State {
+        guard request.waitsForBoundary, let source = inputSource(request,task:task),
+              let boundaryCheck else { return .unavailable }
+        return boundaryCheck(source.trimmed)
     }
 
     // Ownership also survives a pause or failed assignment so context can

@@ -1139,10 +1139,11 @@ extension Studio {
         policy.continuousLive = policy.runsDirectly && preferences.realtime.wire == .live
         if policy.continuousLive {
             let turn = call.speechTurn
-            policy.liveCommand = { [weak call] words in
-                call?.commandState(for: words, turn: turn) ?? .unavailable
-            }
             let session = call.sessionID
+            policy.liveCommand = { [weak call] words in
+                guard let call, call.sessionID == session else { return .unavailable }
+                return call.commandState(for: words, turn: turn)
+            }
             policy.disputesSpelling = { [weak call] evidence, words, value in
                 guard let call, call.sessionID == session else { return false }
                 return call.disputesSpelling(evidence,words:words,value:value)

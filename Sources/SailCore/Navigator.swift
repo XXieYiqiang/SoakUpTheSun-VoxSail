@@ -358,6 +358,11 @@ import Foundation
     }
 
     package func beganSpeaking(turn:Int, onset:TimeInterval?) {
+        // A new microphone segment retires earlier replies, not the
+        // receipts of a suspended task. Speech alone cannot resume it.
+        if let hold = speechHold, holdingForSpeech, turn > hold.currentTurn {
+            speechHold?.reviewing = turn
+        }
         // Snapshot the completed action before a new spelling is admitted.
         // A late transcript cannot make a prior utterance follow a newer input.
         followUp = SpeechDispatch.FollowUp(after:privateDispatch,task:trip?.id,worker:run,turn:turn,onset:onset)
@@ -477,6 +482,11 @@ import Foundation
     public func heardMore(for id: UUID, candidate:String? = nil, turn:Int = 0) {
         guard policy.continuousLive, policy.runsDirectly, trip?.id == id,
               checkpoint == nil, held == nil else { return }
+        if let hold = speechHold {
+            let now = ContinuousClock.now
+            guard holdingForSpeech, turn == hold.currentTurn, now < hold.expires else { return }
+            if let candidate, !candidate.isEmpty { speechHold?.lastHeard = now }
+        }
         if let candidate, let goal = pendingGoal(for:id), running || phase == .finished {
             trip?.speechCoverage.hearing(candidate,turn:turn,admitted:goal)
         }
@@ -669,7 +679,15 @@ import Foundation
         let generation: UUID
         let steps: Int
         let turn: Int
-        var interruptedBySpeaker = false
+        var interruptedAt:Int?
+        let began = ContinuousClock.now
+        var lastHeard:ContinuousClock.Instant?
+        var reviewing:Int?
+        var currentTurn:Int { reviewing ?? turn }
+        var expires:ContinuousClock.Instant {
+            min((lastHeard ?? began).advanced(by:LiveOperator.chatterLifetime),
+                began.advanced(by:.seconds(ConversationCoordinator.lifetime)))
+        }
     }
     private var speechHold: SpeechHold?
     // A destination-only correction cannot provide a query, authorize
@@ -691,8 +709,9 @@ import Foundation
     }
 
     package func awaitingReplacement(turn:Int) -> Bool {
-        guard holdingForSpeech, let hold = speechHold, hold.interruptedBySpeaker else { return false }
-        return turn == hold.turn || turn == hold.turn + 1
+        guard holdingForSpeech, let hold = speechHold, let interruption = hold.interruptedAt,
+              turn >= hold.currentTurn, .now < hold.expires else { return false }
+        return turn == interruption || turn == interruption + 1
     }
     package var holdingForSpeech: Bool {
         guard phase == .waiting, let hold = speechHold, let trip else { return false }
@@ -704,8 +723,7 @@ import Foundation
         guard evidence.waitsForBoundary else { return .ready }
         guard policy.evidence == evidence else { return .unavailable }
         if unresolvedSpeech != nil || addition != nil { return .revising }
-        guard let source = session.conversation.inputSource(evidence,task:task) else { return .unavailable }
-        return policy.liveCommand?(source.trimmed) ?? .unavailable
+        return session.conversation.boundaryState(evidence,task:task)
     }
     public func finishSpeaking() {
         resolveSpeech()
@@ -1305,10 +1323,12 @@ import Foundation
 
     /// An expired, unissued draft must not be resumable via “继续”.
     @discardableResult public func expireSpeechRevision(turn:Int? = nil) -> Bool {
-        let waiting = turn != nil && unreviewedTurn == turn && !reviewedOutput &&
+        let waiting = speechHold == nil && turn != nil && unreviewedTurn == turn && !reviewedOutput &&
             trip != nil && unresolvedSpeech == trip?.id && running && checkpoint == nil &&
             ![.approval,.guiding,.question,.paused].contains(phase)
-        let heldRevision = holdingForSpeech && (turn == nil || speechHold?.turn == turn)
+        // Invalidation of a preview carries no turn. Only an explicit
+        // expiry for the current decision can retire a suspended task.
+        let heldRevision = holdingForSpeech && turn != nil && speechHold?.currentTurn == turn
         guard waiting || heldRevision || (awaitingSpeechRevision && phase == .paused) else { return false }
         finish(.stopped, reason:"补充内容未确认，未继续执行。")
         return true
@@ -1331,13 +1351,13 @@ import Foundation
               !surface.inputIsHeld, !readOnlyReturn, typing == nil, draftCompletion == nil,
               spokenForm == nil, returning == nil, verifyAfterReturn == nil else { return false }
         if let hold = speechHold {
-            guard holdingForSpeech, turn >= hold.turn else { return false }
-            speechHold = SpeechHold(task: id, generation: run, steps: trip.steps.count, turn: turn,
-                                    interruptedBySpeaker:interruption || (hold.turn == turn && hold.interruptedBySpeaker))
+            guard holdingForSpeech, turn >= hold.currentTurn, .now < hold.expires else { return false }
+            speechHold?.reviewing = turn
+            if interruption { speechHold?.interruptedAt = turn }
             return true
         }
         interruptWorker("正在听后续要求。", changeAt: turn)
-        if interruption, holdingForSpeech, speechHold?.turn == turn { speechHold?.interruptedBySpeaker = true }
+        if interruption, holdingForSpeech, speechHold?.turn == turn { speechHold?.interruptedAt = turn }
         return holdingForSpeech
     }
 
@@ -1421,7 +1441,24 @@ import Foundation
             remainingLabel = nil
             fromModel = true
             next = .observe
-            speechHold = SpeechHold(task: trip.id, generation: run, steps: trip.steps.count, turn: turn)
+            let hold = SpeechHold(task:trip.id,generation:run,steps:trip.steps.count,turn:turn)
+            speechHold = hold
+            // The previous worker and all its input have been withdrawn.
+            // Keep a single bounded wait. New transcript events can move
+            // the silence deadline without spawning a timer per fragment.
+            worker = Task { [weak self] in
+                var deadline = hold.expires
+                while !Task.isCancelled {
+                    do { try await Task.sleep(until:deadline,tolerance:.milliseconds(10),clock:.continuous) }
+                    catch { return }
+                    guard let self, !Task.isCancelled, self.run == hold.generation,
+                          self.holdingForSpeech, let latest = self.speechHold else { return }
+                    deadline = latest.expires
+                    if ContinuousClock.now < deadline { continue }
+                    self.expireSpeechRevision(turn:latest.currentTurn)
+                    return
+                }
+            }
             LatencyTrace.record(.speechHold, outcome: .started, task: trip.id, step: trip.steps.count)
             transition(.waiting, reason)
             return
@@ -7747,7 +7784,8 @@ extension Navigator {
         }
         let fromHold = holdingForSpeech
         if let hold = speechHold {
-            guard fromHold, let turn, turn >= hold.turn, limits.continuousLive, limits.runsDirectly,
+            guard fromHold, let turn, turn >= hold.currentTurn, .now < hold.expires,
+                  limits.continuousLive, limits.runsDirectly,
                   checkpoint == nil, !surface.inputIsHeld else { throw SailError("任务已变化，请重新说明要求。") }
         } else if phase != .paused { pause("已收到同一句话的新内容。") }
         guard (phase == .paused || fromHold), !readOnlyReturn, interruptedAction == nil, !issuedLastControl,
@@ -7771,6 +7809,7 @@ extension Navigator {
         trip?.adoptGoal(newGoal)
         if replacingRequest { trip?.retireRequest() }
         if fromHold {
+            worker?.cancel()
             resolveSpeech()
             LatencyTrace.record(.speechResumed, outcome: .ok, task: expected, step: current.steps.count)
             policy.liveCommand = limits.liveCommand
@@ -8149,6 +8188,15 @@ extension Navigator {
     /// network, timer or driver callback can run. Worker IDs remain private.
     package func receive(_ request: SpeechRequest, words: String, policy limits: NavigationPolicy,
                          model: ModelPlanner) -> SpeechAcceptance {
+        if let hold = speechHold, holdingForSpeech {
+            // The timer and an incoming decision can become runnable on
+            // the same actor turn. The deadline wins in either order.
+            if ContinuousClock.now >= hold.expires {
+                expireSpeechRevision(turn:hold.currentTurn)
+                return .ignored
+            }
+            guard request.turn >= hold.currentTurn, request.receivedAt >= hold.began else { return .ignored }
+        }
         if let question = session.entryQuestion, phase == .question {
             return acceptSpelling(request,words:words,policy:limits,model:model,question:question)
         }
@@ -8188,7 +8236,7 @@ extension Navigator {
                                           revision:request.revision,words:words,prefix:original?.spoken ?? "",quiet:true)
                 if let resumed = continueRecent(words,for:current.id,revision:original,policy:nextPolicy,
                                                 planner:model,turn:request.turn,open:anchored,accepted:proposed) {
-                    coordinator.bind(request,to:resumed)
+                    coordinator.bind(request,to:resumed,boundary:limits.liveCommand)
                     return .updated(resumed)
                 }
                 // No worker can be resumed. Let the same stage as an
@@ -8213,7 +8261,7 @@ extension Navigator {
                     policy.assessment = .init(request:request,words:words,candidates:prior.candidates,
                                               deadline:prior.deadline)
                 }
-                coordinator.bind(request,to:proposed)
+                coordinator.bind(request,to:proposed,boundary:limits.liveCommand)
                 if let question = session.entryQuestion, question.worker == run,
                    question.coversReply(request,words:words),
                    coordinator.owns(request,task:question.task) {
@@ -8245,7 +8293,7 @@ extension Navigator {
             return blocked(status.isEmpty ? "当前操作无法开始，请核对目标。" : status)
         }
         let revision = LiveRevision(trip:current.id,spoken:words)
-        coordinator.bind(request,to:revision)
+        coordinator.bind(request,to:revision,boundary:limits.liveCommand)
         if selected { model.bindSelectedDraft(to:current.id,policy:nextPolicy) }
         return .started(revision)
     }
