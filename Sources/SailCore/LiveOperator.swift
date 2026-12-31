@@ -795,9 +795,22 @@ public struct LiveOperator {
         return releaseAmendment()
     }
 
-    private mutating func releaseAmendment() -> Effect {
+    /// Advance one scored revision in the foreground queue. This only
+    /// starts planning. The input boundary must still attest this turn.
+    @MainActor package mutating func planAmendment(for task:UUID,model:ModelPlanner) -> Effect {
+        guard ready, !closed, !quiet, modelStream, !openVeto, handback == nil,
+              speech.permitsModelRequest, speech.executing, !speech.answering,
+              speech.progress.task == task, speech.progress.step == 0, model.isPrivateSession,
+              let (next,signal) = timeline.coveredAmendment(turn:turn,span:envelope,now:.now),
+              signal.stage == .ready, signal.revision == nil, next.task == task,
+              let scope = model.plans.foreground, scope.task == task,
+              model.plans.flights?.canRevise(words,evidence:next,scope:scope) == true else { return .none }
+        return releaseAmendment(planningOnly:true)
+    }
+
+    private mutating func releaseAmendment(planningOnly:Bool = false) -> Effect {
         guard ready, !closed, handback == nil, speech.permitsModelRequest, !openVeto,
-              let (request, signal) = timeline.finishAmendment(turn:turn,span:envelope,now:.now)
+              let (request, signal) = timeline.finishAmendment(turn:turn,span:envelope,now:.now,planningOnly:planningOnly)
         else { return .none }
         routingReason = timeline.reason
         return publishRequest(request, signal:signal)
@@ -1223,7 +1236,8 @@ public struct LiveOperator {
         let outcome = timeline.assess(signal,source:source,span:envelope,progress:speech.progress,
                                       floor:speech.planningFloor,at:now,canPlan:allowed,
                                       pendingArgument:pendingArgument,provisional:provisional,paused:quiet,
-                                      executing:speech.executing,repair:repair,correctionStart:correctionStart)
+                                      executing:speech.executing,completed:speech.completed,
+                                      repair:repair,correctionStart:correctionStart)
         routingReason = timeline.reason
         if case .ignore = outcome { return .none }
         scores = signal?.scores

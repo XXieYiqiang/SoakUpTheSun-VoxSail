@@ -82,9 +82,17 @@ public struct DuplexConversation: Sendable {
     // Local audio can precede the very first transcript, or the next
     // turn after a completed task. Preparation never opens a sealed turn.
     package var permitsPreparation: Bool { handback == nil && !pendingPause && localCut == nil }
+    // A new turn has no admission yet, but it can already invalidate an
+    // older pending input. Silence is not a verdict about this new turn.
+    private var reviewingPriorTask = false
+    package mutating func dismissReview(turn number:Int) {
+        guard turn == number, !hasAdmission else { return }
+        reviewingPriorTask = false
+    }
     public var awaitingDecision: Bool {
-        acceptsUpdates && hasAdmission &&
-            (awaitingAudioTail || (!latestSpelling.isEmpty && (latestSpelling != admittedSpelling || replaced)))
+        guard acceptsUpdates else { return false }
+        if !hasAdmission { return reviewingPriorTask }
+        return awaitingAudioTail || (!latestSpelling.isEmpty && (latestSpelling != admittedSpelling || replaced))
     }
     package func commandState(for words: String) -> LiveCommand.State {
         guard judged, acceptsUpdates, hasAdmission, !words.isEmpty,
@@ -223,6 +231,7 @@ public struct DuplexConversation: Sendable {
     package mutating func ingest(_ signal: Signal, answeringQuestion: Bool,
                                  scope:LiveOperator.ScopeCorrection? = nil,
                                  modelStream:Bool = false, evidence:SpeechRequest? = nil,
+                                 activeOperation:Bool = false,
                                  now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Effect {
         switch signal {
         case .speech(let number):
@@ -263,6 +272,10 @@ public struct DuplexConversation: Sendable {
                 // standalone display punctuation can leave the prior spelling.
                 latestSpelling = modelStream ? value : Self.key(value)
                 if !earlier.utf8.elementsEqual(latestSpelling.utf8) {
+                    if modelStream, activeOperation, !hasAdmission, !answeringQuestion,
+                       !SpeechEnvelope.separator(latestSpelling) {
+                        reviewingPriorTask = true
+                    }
                     spellingGeneration += 1
                     // Contiguous audio can resume after the UI quiet tick.
                     // A duplicate must never re-arm an old visual question.

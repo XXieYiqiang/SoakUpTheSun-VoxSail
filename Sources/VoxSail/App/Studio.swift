@@ -1490,7 +1490,7 @@ extension Studio {
         case .reconsider(let heard, let correcting), .amend(let heard,let correcting):
             possibleReminder = nil
             if let intent = call.speechRequest, privatePolicy.continuousLive,
-               nav.phase != .question, nav.checkpoint == nil {
+               nav.phase != .question || nav.awaitingSpelling, nav.checkpoint == nil {
                 receiveSpeech(intent,words:heard)
                 return
             }

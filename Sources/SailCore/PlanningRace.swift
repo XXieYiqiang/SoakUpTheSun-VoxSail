@@ -384,10 +384,7 @@ extension Proposal {
         /// prefix, never its literal arguments, answer or pending submit.
         func follows(_ earlier:Request) -> Bool {
             guard let before = earlier.evidence, let after = evidence,
-                  after.id == before.id, after.turn == before.turn, after.revision > before.revision,
-                  before.revision > after.interruptedThrough,
-                  after.purpose == .extend, after.coverage.lowerBound == before.coverage.lowerBound,
-                  after.prefixBytes >= before.coverage.upperBound, after.coverage.upperBound > after.prefixBytes,
+                  after.extendsCoverage(of:before),
                   goal.utf8.starts(with:earlier.goal.utf8) else { return false }
             return true
         }
@@ -457,6 +454,21 @@ extension Proposal {
         } onCancel: { Task { @MainActor in self.cancel() } }
     }
 
+    func canRevise(_ words:String,evidence:SpeechRequest,scope active:PlanCoordinator.Scope) -> Bool {
+        guard reply != nil, scope === active, active.available, active.attempts.count == 1,
+              active.attempts.first?.lane == .visual, active.step == 1, active.turn == evidence.turn,
+              active.task == evidence.task, batchTask == active.task, evidence.step == 0,
+              evidence.decisionSource != nil, evidence.correctionStart == nil,
+              !evidence.explicitContinuation, !evidence.scansList, !evidence.route.text,
+              let before = latest.evidence, before.amendment, !before.waitsForBoundary,
+              before.task == active.task, before.step == 0, before.route == evidence.route,
+              !latest.think, evidence.extendsCoverage(of:before),
+              words.utf8.starts(with:latest.goal.utf8), words.utf8.count > latest.goal.utf8.count,
+              words.count <= LiveOperator.speechLimit, !Boundary.sensitive(words),
+              !ConversationHistory.privateContent(words) else { return false }
+        return true
+    }
+
     func append(_ goal:String, think:Bool, turn:Int? = nil, speaking:Bool = false, evidence:SpeechRequest? = nil) -> Bool {
         guard reply != nil else { return false }
         let request = Request(goal: goal, think: think, turn: turn, evidence:evidence)
@@ -485,9 +497,13 @@ extension Proposal {
         latest = request
         let now = ContinuousClock.now
         let start = revisions.since ?? now
-        let quiet = sourced ? cadence.merge : SpeechRechecks.first
+        // A growing argument without a continuation verdict cannot win
+        // as a prefix. Coalesce only the unsent revision during speech.
+        // A real end-of-speech signal flushes it immediately.
+        let quiet = sourced ? (evidence?.explicitContinuation == true ? cadence.merge : cadence.maximum)
+                             : SpeechRechecks.first
         let maximum = sourced ? cadence.maximum : SpeechRechecks.quiet
-        if extending && speaking && now < start + maximum {
+        if extending && speaking && evidence?.waitsForBoundary != true && now < start + maximum {
             revisions.collect(request,from:start,now:now,quiet:quiet,
                               maximum:maximum) { [weak self] ready in
                 self?.flush(ready,from:start)
@@ -501,7 +517,10 @@ extension Proposal {
 
     private static func reusable(_ previous:Request, for request:Request) -> Bool {
         if request.follows(previous) {
-            return !Boundary.sensitive(previous.goal) && previous.turn == request.turn
+            // Match independentOpening before joining the producer. An
+            // ineligible result must never consume a locator's deadline.
+            return request.evidence?.explicitContinuation == true && previous.evidence?.waitsForBoundary != true &&
+                !Boundary.sensitive(previous.goal) && previous.turn == request.turn
         }
         guard request.evidence == nil, previous.evidence == nil else { return false }
         guard !Boundary.sensitive(previous.goal), !LiveRevision.literal(previous.goal),

@@ -418,6 +418,7 @@ struct SpeechDecision {
     }
     var progress: Progress { Progress(task:context.task,step:context.step) }
     var executing: Bool { context.task != nil && context.phase.active && context.phase != .paused }
+    var completed: Bool { context.task != nil && context.phase == .finished }
 
     // Collecting retains the microphone key even when Live has no ready
     // verdict. A different owner, review or explicit veto cannot borrow it.

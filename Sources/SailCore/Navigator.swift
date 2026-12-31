@@ -292,6 +292,7 @@ import Foundation
     @MainActor private final class TaskSession {
         let conversation = ConversationCoordinator()
         let actions = ActionLedger()
+        var entryQuestion:EntryQuestion?
         var plans = PlanCoordinator()
         var revision: UInt64 = 0
         var addition: LiveAddition?
@@ -696,6 +697,15 @@ import Foundation
     package var holdingForSpeech: Bool {
         guard phase == .waiting, let hold = speechHold, let trip else { return false }
         return hold.task == trip.id && hold.generation == run && hold.steps == trip.steps.count
+    }
+    // A prepared answer can wait for its own audio boundary or be replaced
+    // by a newer revision. Loss of the binding cannot be repaired by a timer.
+    private func inputReadiness(_ evidence:SpeechRequest,task:UUID) -> LiveCommand.State {
+        guard evidence.waitsForBoundary else { return .ready }
+        guard policy.evidence == evidence else { return .unavailable }
+        if unresolvedSpeech != nil || addition != nil { return .revising }
+        guard let source = session.conversation.inputSource(evidence,task:task) else { return .unavailable }
+        return policy.liveCommand?(source.trimmed) ?? .unavailable
     }
     public func finishSpeaking() {
         resolveSpeech()
@@ -1233,6 +1243,12 @@ import Foundation
 
     public func supplement(_ text: String, turn: Int? = nil) {
         guard phase == .question, let continuation = acknowledgement, !text.trimmed.isEmpty else { return }
+        if let question = session.entryQuestion {
+            guard let reply = question.reply, turn == reply.turn, question.worker == run,
+                  question.task == trip?.id, question.step == trip?.steps.count,
+                  policy.evidence == reply, uptime() < question.until,
+                  session.conversation.inputSource(reply,task:question.task) == text else { return }
+        }
         unanswered = nil
         if let id = trip?.id {
             admitSpeech(turn, for: id)
@@ -1707,6 +1723,10 @@ import Foundation
         }
     }
     private func cancelWorker() {
+        if let question = session.entryQuestion {
+            session.conversation.closeQuestion(for:question.task)
+            session.entryQuestion = nil
+        }
         if unpostedGesture {
             awaitingPartial = false
             privateDispatch = nil
@@ -3636,6 +3656,35 @@ extension Navigator {
                 continue
             }
             var earlyTarget:RetainedTarget?
+            if let evidence = policy.evidence, evidence.waitsForBoundary {
+                let readiness = inputReadiness(evidence,task:current.id)
+                guard readiness != .unavailable else {
+                    throw SailError("这轮语音已失效，未执行预备步骤。")
+                }
+                if readiness != .ready {
+                    let allowance = readiness == .listening ? SpeechRechecks().followUp : LiveOperator.chatterLifetime
+                    let deadline = evidence.receivedAt.advanced(by:allowance)
+                    guard ContinuousClock.now < deadline else {
+                        throw SailError("未确认这轮语音已说完，没有执行预备步骤。")
+                    }
+                    _ = try await awaitSpeech(token,message:"已准备好方案，正在核对最新语音。",until:deadline)
+                    continue
+                }
+            }
+            if let question = session.entryQuestion {
+                guard case .text = item.action, question.worker == token, question.task == current.id,
+                      question.step == current.steps.count, question.reply == policy.evidence,
+                      question.reply != nil, question.matches(scene), fromModel, !item.needsPermission,
+                      question.isCurrent(on:surface,now:uptime()) else {
+                    throw SailError("更正只适用于刚才的空输入框，未执行其他操作。")
+                }
+                // A reply supplies one value. A trailing submit, whether
+                // batched or streamed, has no authority from this answer.
+                releaseStream()
+                pending = Array(pending.prefix(1))
+                sequence = nil
+                next = .complete
+            }
             if let evidence = policy.evidence, item.action.changesDesktop, held == nil,
                typing == nil, draftCompletion == nil, !surface.inputIsHeld {
                 guard let spoken = session.conversation.inputSource(evidence,task:current.id) else {
@@ -3828,13 +3877,17 @@ extension Navigator {
                     guard let spoken = session.conversation.inputSource(evidence,task:current.id) else {
                         throw SailError("本次输入的语音依据已过期，未继续操作。")
                     }
-                    if let input = SpokenValue(action,spoken:spoken), !input.literal {
+                    if let input = SpokenValue(action,spoken:spoken,answering:session.entryQuestion != nil),
+                       input.answering || !input.literal {
                         let stamp = session.revision
                         let origin = try await checkSpokenValue(input,trip:current,scene:scene,token:token)
                         try check(token)
                         guard policy.evidence == evidence, unresolvedSpeech == nil, addition == nil,
                               session.revision == stamp else { continue }
                         guard let origin else {
+                            if input.answering {
+                                throw SailError("未从新回答中核实完整文字，未写入或提交。")
+                            }
                             // The end marker may precede a delayed word.
                             // A timer can make the uncertainty visible, but
                             // never supplies an input value or accepts a guess.
@@ -3847,6 +3900,7 @@ extension Navigator {
                         copiedValue = origin == .screen
                     }
                 }
+                let answering = session.entryQuestion != nil
                 let result = try await doInput(item, scene:scene, token:token, checkPrint:checkPrint,
                                                fieldVersion:fieldVersion,copiedValue:copiedValue,earlyTarget:earlyTarget)
                 try check(token)
@@ -3855,6 +3909,11 @@ extension Navigator {
                     continue
                 }
                 finalMessage = (action == .manageWorkspace || trip?.rangeVerified == true) ? feedback : ""
+                if answering {
+                    session.entryQuestion = nil
+                    next = .complete
+                    finalMessage = "已发出更正输入，未提交。"
+                }
                 stalled = 0
             } else {
                 let detail: String?
@@ -4085,6 +4144,81 @@ extension Navigator {
         }
     }
 
+    package var awaitingSpelling:Bool {
+        phase == .question && session.entryQuestion != nil && session.entryQuestion?.reply == nil
+    }
+
+    private func makeEntryQuestion(_ request:SpeechRequest,scene:Snapshot,token:UUID) -> EntryQuestion? {
+        guard let trip, run == token, fromModel, policy.modelDirected, session.entryQuestion == nil,
+              !hintsOnly, !readOnlyReturn, !localReturn, !trip.inspectionOnly, !trip.checkingPosition,
+              checkpoint == nil, acknowledgement == nil, addition == nil, unresolvedSpeech == nil,
+              !holdingForSpeech, !awaitingSpeechRevision, !awaitingPartial, !awaitingScreenAfterInput,
+              !session.actions.pending(trip.id), trip.requests + 2 <= policy.requests,
+              session.conversation.inputSource(request,task:trip.id) != nil else { return nil }
+        return EntryQuestion(request:request,trip:trip,worker:token,scene:scene,surface:surface,now:uptime())
+    }
+
+    private func askSpelling(_ question:EntryQuestion) async throws {
+        let message = "两次听写不一致，未写入。请单独说出需要填写的完整文字，可以逐字说明。"
+        session.conversation.block(question.original,message)
+        session.entryQuestion = question
+        releaseStream()
+        trip?.execution?.close()
+        session.plans.retireWorker()
+        pending = []
+        sequence = nil
+        basis = nil
+        pointer = nil
+        writingNow = nil
+        next = .observe
+        let remaining = max(0,question.until - uptime())
+        let timeout = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for:.seconds(remaining)) } catch { return }
+            guard let self, self.run == question.worker, self.awaitingSpelling,
+                  self.session.entryQuestion?.original == question.original else { return }
+            self.finish(.failed,reason:"等待更正已超时，未写入或提交。请重新说明要求。")
+        }
+        defer { timeout.cancel() }
+        try await waitForAnswer(message,token:question.worker)
+        guard let reply = session.entryQuestion?.reply, reply == policy.evidence,
+              trip?.id == question.task, trip?.steps.count == question.step,
+              question.isCurrent(on:surface,now:uptime()) else {
+            throw SailError("输入框或任务已变化，未写入更正内容。")
+        }
+        feedback = "之前的听写存在分歧，未输入。只按用户刚刚回答的完整文字填写同一个空输入框，不沿用旧拼写，不切换目标。本次只给输入这一步。"
+    }
+
+    private func acceptSpelling(_ request:SpeechRequest,words:String,policy limits:NavigationPolicy,
+                                model:ModelPlanner,question:EntryQuestion) -> SpeechAcceptance {
+        guard awaitingSpelling, let trip, question.worker == run, question.task == trip.id,
+              question.step == trip.steps.count, question.original == policy.evidence,
+              request.turn == limits.speechTurn, question.coversReply(request,words:words),
+              trip.goal.count + words.count + 8 <= 8000,
+              uptime() < question.until, checkpoint == nil, acknowledgement != nil,
+              model === planner, model.isPrivateSession, limits.continuousLive, limits.runsDirectly,
+              limits.displayID == policy.displayID, limits.displayID == question.monitor.id,
+              session.conversation.owns(question.original,task:trip.id),
+              !session.actions.pending(trip.id) else { return .ignored }
+        let result = session.conversation.assign(request,words:words,trip:trip,display:limits.displayID,
+                                                 phase:phase,now:uptime())
+        switch result {
+        case .append,.evaluate: break
+        case .blocked(let message): return .blocked(message)
+        case .ignored,.start: return .ignored
+        }
+        let revision = LiveRevision(trip:trip.id,spoken:words,extending:trip.goal)
+        session.conversation.bind(request,to:revision)
+        session.entryQuestion?.reply = request
+        policy.evidence = request
+        policy.speechTurn = request.turn
+        policy.liveCommand = limits.liveCommand
+        policy.planningRoute = request.route
+        policy.modelReady = true
+        resolveSpeech()
+        supplement(words,turn:request.turn)
+        return .updated(revision)
+    }
+
     private func checkSpokenValue(_ value:SpokenValue, trip current:Trip, scene:Snapshot,
                                   token:UUID) async throws -> SpokenValue.Source? {
         guard current.requests < policy.requests, !scene.focus.secure, !Boundary.restricted(scene.focus.bundle),
@@ -4110,6 +4244,18 @@ extension Navigator {
             try check(token)
             return nil
         }
+    }
+
+    private func waitForAnswer(_ question:String, token:UUID) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            acknowledgement = continuation
+            if let id = trip?.id { (planner as? ModelPlanner)?.presented(question,for:id,question:true) }
+            if policy.continuousLive { trip?.notePlanning("等待用户回答") }
+            transition(.question, question)
+        }
+        try check(token)
+        try await surface.prepare()
+        try check(token)
     }
 
     private func doInput(_ item: PlanItem, scene: Snapshot, token: UUID, checkPrint: Bool,
@@ -4555,11 +4701,25 @@ extension Navigator {
         if policy.continuousLive, applyAddition(token) { timing?.end(.superseded); return false }
         if let evidence = policy.evidence, let id = trip?.id, action.changesDesktop,
            held == nil, typing == nil, draftCompletion == nil, !surface.inputIsHeld {
-            guard let spoken = session.conversation.inputSource(evidence,task:id) else {
+            guard inputReadiness(evidence,task:id) == .ready,
+                  let spoken = session.conversation.inputSource(evidence,task:id) else {
                 throw SailError("语音要求已变化，未发出旧操作。")
+            }
+            if let question = session.entryQuestion {
+                guard case .text = action, question.task == id, question.worker == token,
+                      question.reply == evidence, question.matches(updated),
+                      question.isCurrent(on:surface,now:uptime()) else {
+                    throw SailError("原输入框已经变化，未写入更正内容。")
+                }
             }
             if !copiedValue, let spelling = policy.disputesSpelling,
                let input = SpokenValue(action,spoken:spoken), spelling(evidence,spoken,input.value) {
+                if case .text = action, decision == .allow,
+                   let question = makeEntryQuestion(evidence,scene:updated,token:token) {
+                    timing?.end(.superseded)
+                    try await askSpelling(question)
+                    return false
+                }
                 throw SailError("两次听写的字词不一致，未输入或提交。请说明这个词具体是哪几个字。")
             }
         }
@@ -4666,6 +4826,7 @@ extension Navigator {
                 self?.onReceipt?(taskID, owner, at, false)
             }
             let stamp = session.revision, dispatchID = sent.id, dependency = InputDependency(action)
+            let answering = session.entryQuestion
             // Revalidate after cursor travel, OCR, tab lookup and AX waits.
             // A retained prefix must have its own explicit step allowance.
             moment?.permitsFirstInput = { [weak self] in
@@ -4676,10 +4837,15 @@ extension Navigator {
                       self.stepStream?.hasIssue != true else { return false }
                 if let dispatchEvidence {
                     guard let bound = self.policy.evidence,
+                          self.inputReadiness(dispatchEvidence,task:taskID) == .ready,
                           self.session.conversation.inputSource(bound,task:taskID) != nil,
                           bound == dispatchEvidence ||
                             (dependency.allowsRetainedHead && self.addition?.retainedTarget != nil)
                     else { return false }
+                }
+                if let answering {
+                    guard let latest = self.session.entryQuestion, latest.reply == answering.reply,
+                          latest.matches(updated), latest.isCurrent(on:self.surface,now:self.uptime()) else { return false }
                 }
                 if let proof = self.addition?.retainedTarget ?? earlyTarget,
                    !proof.matches(deliveryItem,in:updated) { return false }
@@ -4769,6 +4935,10 @@ extension Navigator {
                 let resumed = try await awaitSpeech(token,message:"已撤回未发出的动作，正在核对最新语音。")
                 guard resumed else { throw SailError("未确认补充内容，旧动作没有发出。") }
                 _ = applyAddition(token)
+            }
+            if let evidence = dispatchEvidence, evidence.waitsForBoundary, evidence == policy.evidence,
+               let id = trip?.id, inputReadiness(evidence,task:id) != .ready {
+                throw SailError("输入前语音授权已失效，未发送预备操作。")
             }
             return false
         } catch let edge as ScrollBoundary {
@@ -6154,15 +6324,7 @@ extension Navigator {
             detail = "用户同意继续讨论，不代表授权其他操作。"
             feedback = reason + " · " + detail
         case .ask(let question):
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                acknowledgement = continuation
-                if let id = trip?.id { (planner as? ModelPlanner)?.presented(question,for:id,question:true) }
-                if policy.continuousLive { trip?.notePlanning("等待用户回答") }
-                transition(.question, question)
-            }
-            try check(token)
-            try await surface.prepare()
-            try check(token)
+            try await waitForAnswer(question,token:token)
             next = .observe
             detail = "已收到补充"
         case .answer(let response):
@@ -7049,7 +7211,7 @@ extension Navigator {
     /// A direct answer to a question resumes the exact waiting continuation.
     /// It is never a confirmation and cannot dismiss an operation checkpoint.
     public func answerPrivate(_ offer:SpokenOffer, askedIn original:SpokenContext, planner service:ModelPlanner, turn:Int? = nil) -> Bool {
-        guard service.isPrivateSession, planner === service, offer.intent == .extend, offer.slot == 0,
+        guard session.entryQuestion == nil, service.isPrivateSession, planner === service, offer.intent == .extend, offer.slot == 0,
               phase == .question, acknowledgement != nil, original == spokenContext, offer.context == original,
               let current = trip, current.id == original.current, !offer.words.trimmed.isEmpty,
               current.goal.count + offer.words.count + 8 <= 8000, ConversationCue.recognize(offer.words) == nil
@@ -7987,6 +8149,9 @@ extension Navigator {
     /// network, timer or driver callback can run. Worker IDs remain private.
     package func receive(_ request: SpeechRequest, words: String, policy limits: NavigationPolicy,
                          model: ModelPlanner) -> SpeechAcceptance {
+        if let question = session.entryQuestion, phase == .question {
+            return acceptSpelling(request,words:words,policy:limits,model:model,question:question)
+        }
         let coordinator = session.conversation
         if let current = trip, phase.active, !outsideConversation.contains(current.id),
            policy.continuousLive, planner === model, policy.displayID == limits.displayID,
@@ -8049,6 +8214,11 @@ extension Navigator {
                                               deadline:prior.deadline)
                 }
                 coordinator.bind(request,to:proposed)
+                if let question = session.entryQuestion, question.worker == run,
+                   question.coversReply(request,words:words),
+                   coordinator.owns(request,task:question.task) {
+                    session.entryQuestion?.reply = request
+                }
                 return .updated(proposed)
             }
         case .evaluate(let assessment):

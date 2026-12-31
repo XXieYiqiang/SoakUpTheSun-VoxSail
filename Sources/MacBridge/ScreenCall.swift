@@ -84,9 +84,14 @@ public enum DuplexStatus: Sendable {
         guard state == .sharing, operating, linkedTasks, quietOperation?() == true,
               !failedPeer, localReview == nil, routeWait == nil, speechRequest == nil,
               stream?.pendingAmendment == true, conversation?.acceptsUpdates == true,
-              let (task, _, phase) = lastTask, phase.active,
-              waitingForContinuation?(task,speechTurn) == true else { return }
+              let (task, _, phase) = lastTask, phase.active else { return }
         syncSpeechContext()
+        if phase == .planning, mayRefreshLocation, let model = sessionPlanner,
+           let effect = stream?.planAmendment(for:task,model:model), effect != .none {
+            handle(effect,run:generation)
+            return
+        }
+        guard waitingForContinuation?(task,speechTurn) == true else { return }
         if let next = stream?.takeContinuation(for:task,turn:speechTurn), next != .none {
             handle(next,run:generation)
         }
@@ -895,7 +900,7 @@ public enum DuplexStatus: Sendable {
                     do { try await Task.sleep(until:start + SpeechRechecks.continuation,clock:.continuous) }
                     catch { return }
                     guard let self, !Task.isCancelled, generation == run, speechTurn == turn, state == .sharing else { return }
-                    if pendingFirst != nil { offerContinuation() }
+                    if stream?.pendingAmendment == true { offerContinuation() }
                 }
                 if let valueInterval {
                     do { try await Task.sleep(until:start.advanced(by:valueInterval),clock:.continuous) }
@@ -1138,10 +1143,13 @@ public enum DuplexStatus: Sendable {
                 case .interrupted:
                     if lastTask?.2.active == true { localEffect?(.hold) }
                 case .repeated:
+                    conversation?.dismissReview(turn:n)
                     if let task = lastTask?.0 { repeatedRequest?(task,n) }
                 case .unverified:
                     if lastTask?.2.active == true { localInputStatus?(.collecting,n) }
-                case .background,nil: localDeclined?()
+                case .background,nil:
+                    conversation?.dismissReview(turn:n)
+                    localDeclined?()
                 }
                 clearVisualDraft()
             }
@@ -1466,9 +1474,13 @@ public enum DuplexStatus: Sendable {
         _ signal: DuplexConversation.Signal, plan: Bool? = nil,
         timing: Double? = nil, queued: Double? = nil, notify: Bool = true, openingHandled: Bool = false
     ) {
+        let activeOperation = lastTask.map { _,_,phase in
+            phase.active && ![.paused,.approval,.guiding,.question].contains(phase)
+        } == true && linkedTasks && quietOperation?() == true
         guard operating, active,
               let effect = conversation?.ingest(signal, answeringQuestion: lastTask?.2 == .question, scope:admittedScope,
-                                                modelStream:stream?.usesModelStream == true,evidence:speechRequest) else { return }
+                                                modelStream:stream?.usesModelStream == true,evidence:speechRequest,
+                                                activeOperation:activeOperation) else { return }
         let fromHandoff = stream?.activeDecisionAt != nil
         if let plan, case .reconsider = effect { needsPlanning = plan }
         localTurn?(signal)

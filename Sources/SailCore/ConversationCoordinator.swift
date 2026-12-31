@@ -43,6 +43,7 @@ import Foundation
     private var revoked = Set<UUID>()
     private var latestTurn = 0
     private var owner: UUID?
+    private var closedQuestion:(task:UUID,at:ContinuousClock.Instant)?
     private(set) var active: UUID?
     private(set) var epoch = UUID()
     static let lifetime: TimeInterval = 30
@@ -50,6 +51,7 @@ import Foundation
 
     func reset() {
         epoch = UUID()
+        closedQuestion = nil
         owner = nil
         active = nil
         recent.removeAll()
@@ -87,6 +89,7 @@ import Foundation
     }
 
     func revoke(_ id: UUID) {
+        if closedQuestion?.task == id { closedQuestion = nil }
         revoked.insert(id)
         recent.removeAll { $0.id == id }
         previousTask = previousTask.filter { $0.key != id && $0.value != id }
@@ -94,6 +97,14 @@ import Foundation
         if let active { intents[active]?.state = .cancelled }
         owner = nil
         active = nil
+    }
+
+    // Keep the execution history of a cancelled question. A late answer
+    // must not become an unbound assignment after the UI stops waiting.
+    func closeQuestion(for task:UUID) {
+        guard owner == task, let active else { return }
+        closedQuestion = (task,.now)
+        intents[active]?.state = .needsUser("原问题已关闭，请重新说明完整操作。")
     }
 
     func candidates(display:UInt32?, now:TimeInterval) -> [Fact] {
@@ -157,6 +168,13 @@ import Foundation
               !words.trimmed.isEmpty, words.count <= LiveOperator.speechLimit else {
             return block(request,"操作已暂停或目标已变化，请先确认当前任务。")
         }
+        if let closed = closedQuestion, closed.task == owner,
+           request.task == nil || request.task == closed.task {
+            guard request.issuedAt >= closed.at, !request.amendment,
+                  request.purpose == .plan || request.purpose == .observe else {
+                return block(request,"原问题已关闭，未沿用回答。请重新说明完整操作。")
+            }
+        }
         let same = trip.map { $0.id == owner && !revoked.contains($0.id) } ?? false
         if request.correctionStart == 0 && !request.amendment {
             let standalone = request.purpose == .resolve && request.task == nil && !phase.active
@@ -198,6 +216,7 @@ import Foundation
 
     func bind(_ request: SpeechRequest, to revision: LiveRevision) {
         guard intents[request.id]?.request.revision == request.revision else { return }
+        closedQuestion = nil
         if let active, active != request.id, let prior = intents[active] {
             switch prior.state {
             case .planning,.assigning: intents[active]?.state = .superseded(request.id)

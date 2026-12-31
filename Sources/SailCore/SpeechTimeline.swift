@@ -17,6 +17,7 @@ package struct SpeechRequest: Sendable, Equatable {
     package let receivedAt: ContinuousClock.Instant
     package var amendment: Bool { prefixBytes > 0 }
     package var explicitContinuation = false
+    var waitsForBoundary = false
     var preservesFirst = false
     var anchoredFirst = false
     var scansList = false
@@ -35,7 +36,13 @@ package struct SpeechRequest: Sendable, Equatable {
     var interruptedThrough = 0
 
     func continues(_ previous:SpeechRequest) -> Bool {
-        explicitContinuation && purpose == .extend && id == previous.id && turn == previous.turn &&
+        !previous.waitsForBoundary && explicitContinuation && extendsCoverage(of:previous)
+    }
+
+    // Growing coverage warrants a fresh check. Only a distinct explicit
+    // continuation verdict can retain an already planned operation.
+    func extendsCoverage(of previous:SpeechRequest) -> Bool {
+        purpose == .extend && id == previous.id && turn == previous.turn &&
             previous.revision > interruptedThrough &&
             revision > previous.revision && coverage.lowerBound == previous.coverage.lowerBound &&
             prefixBytes >= previous.coverage.upperBound && coverage.upperBound > prefixBytes
@@ -194,7 +201,8 @@ struct SpeechTimeline {
     mutating func assess(_ signal: LiveDecision.Speech?, source: String, span: SpeechEnvelope,
                          progress: SpeechDecision.Progress, floor: Double, at now: ContinuousClock.Instant,
                          canPlan: Bool, pendingArgument: Bool, provisional: Bool = false, paused: Bool = false,
-                         executing:Bool = false, repair:Bool = false, correctionStart:Int? = nil) -> Verdict {
+                         executing:Bool = false, completed:Bool = false,
+                         repair:Bool = false, correctionStart:Int? = nil) -> Verdict {
         guard !invalid, turn == span.turn, let item = span.fragment(source),
               item.revision > closedThrough, item.revision > lastDecision, item.revision > lastClaim,
               let began else { reason = "superseded"; return .ignore }
@@ -332,8 +340,15 @@ struct SpeechTimeline {
         // A posted step increments progress. It does not, by itself,
         // request a new plan for every subsequent word. The worker pulls
         // the latest covered addition when its current step settles.
+        // A terminal reply can finish while the microphone is still
+        // extending this clause. The reply increments the step count but
+        // does not split this single source into a series of new tasks.
+        let afterReply = completed && claim.task != nil && prior.map {
+            $0.purpose == .extend && $0.id == identity && claim.step > $0.step &&
+            $0.revision > interruptedThrough && $0.receivedAt.duration(to:now) < SpeechRechecks.quiet
+        } == true
         let sameTask = claim.explicitContinuation && prior?.explicitContinuation == true &&
-            claim.task == prior?.task && (executing || claim.step == prior?.step)
+            claim.task == prior?.task && (executing || afterReply || claim.step == prior?.step)
         let incremental = claim.amendment && !repair && !restart && (cumulative || sameTask || claim.preservesFirst)
         // A correction of another turn must recheck the live owner at
         // the pause boundary, including when the verdict arrives late.
@@ -355,8 +370,8 @@ struct SpeechTimeline {
         rolling = nil
     }
 
-    mutating func finishAmendment(turn:Int, span:SpeechEnvelope,
-                                  now:ContinuousClock.Instant) -> (SpeechRequest,LiveDecision.Speech)? {
+    func coveredAmendment(turn:Int, span:SpeechEnvelope,
+                          now:ContinuousClock.Instant) -> (SpeechRequest,LiveDecision.Speech)? {
         guard let (next,signal) = rolling, !invalid, !veto, turn == self.turn,
               next.turn == turn, next.id == identity, next.revision > lastClaim,
               next.revision > closedThrough, span.intact,
@@ -364,6 +379,14 @@ struct SpeechTimeline {
               next.receivedAt.duration(to:now) < LiveOperator.chatterLifetime else { return nil }
         var current = next
         current.revision = span.revision
+        return (current,signal)
+    }
+
+    mutating func finishAmendment(turn:Int, span:SpeechEnvelope,
+                                  now:ContinuousClock.Instant, planningOnly:Bool = false) -> (SpeechRequest,LiveDecision.Speech)? {
+        guard let (covered,signal) = coveredAmendment(turn:turn,span:span,now:now) else { return nil }
+        var current = covered
+        current.waitsForBoundary = planningOnly
         publish(current)
         reason = "amendmentReady"
         return (current,signal)
