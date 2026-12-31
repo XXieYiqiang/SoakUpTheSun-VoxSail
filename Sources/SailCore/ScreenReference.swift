@@ -50,8 +50,14 @@ public enum ScreenReference {
     }
     static func isPosition(_ value: String) -> Bool {
         let noun = value.normalized.trimmingCharacters(in: .punctuationCharacters)
-        return noun.captures(#"(?:列表中|列表里|上面|下面|页面上|搜索到|搜到|结果里|结果中|这里|里面|其中|最上面|最下面|左边|右边|当前页|刚才|刚才那个|的|在|显示|搜索结果|一下){0,6}(?:(?:倒数)?第[零〇一二两三四五六七八九十百千\d]{1,6}|最前|最后|首|头|上|下|这|那|最上面|最下面|左边|右边)(?:一)?(?:个|条|项|行|篇|张|列|页|款|位|部|幅|段|支|名|排)(?:的)?(?:结果|搜索结果|视频|链接|网页|页面|网站|选项|文件|文件夹|按钮|应用|图片|标签|标签页|商品|窗口|文档|帖子|新闻|文章|卡片|项目|图标|网址|软件|匹配项|内容|记录)?(?:吧|呀|啊|试试|看看)?"#) != nil
+        return noun.captures(#"(?:列表中|列表里|上面|下面|页面上|搜索到|搜到|结果里|结果中|这里|里面|其中|最上面|最下面|左边|右边|当前页|刚才|刚才那个|的|在|显示|搜索结果|一下){0,6}(?:(?:倒数)?第[零〇一二两三四五六七八九十百千\d]{1,6}|最前|最后|首|头|上|下|这|那|最上面|最下面|左边|右边)(?:一)?(?:个|条|项|行|篇|张|列|页|款|位|部|幅|段|支|名|排)(?:的)?(?:结果|搜索结果|搜(?:索)?(?:到|出|出来)的结果|视频|链接|网页|页面|网站|选项|文件|文件夹|按钮|应用|图片|标签|标签页|商品|窗口|文档|帖子|新闻|文章|卡片|项目|图标|网址|软件|匹配项|内容|记录)?(?:吧|呀|啊|试试|看看)?"#) != nil
             || noun.captures(#"(?:搜索结果|链接|网页|结果|标签页|应用|选项|视频|文件|文件夹)?(?:倒数)?第[一二两三四五六七八九十百\d]{1,5}(?:个|项|条|行|页|名)?(?:吧|呀|啊)?"#) != nil
+    }
+    /// A numbered item with no head noun can stand alone, or acquire a
+    /// different scope in the next delta. Do not equate tabs with results.
+    static func bareOrdinal(_ words: String) -> Bool {
+        guard words.contains("第"), let noun = position(in:words) else { return false }
+        return noun.captures(#"(?:倒数)?第[零〇一二两三四五六七八九十百千\d]{1,6}(?:个|条|项|行|篇|张|部|名|排)"#) != nil
     }
     public static func needsScreen(_ command: String) -> Bool {
         position(in:command) != nil
@@ -59,7 +65,7 @@ public enum ScreenReference {
     static func position(in command: String) -> String? {
         let text = command.normalized.trimmingCharacters(in: .punctuationCharacters)
         guard text.count <= 180,
-              let m = text.captures(#"(?:ok|好|那|然后|现在|你|我想|请|麻烦|再|就|直接|给我|帮我|帮忙|能不能|先|[,，。]){0,10}(?:打开|点开|点击|点按|双击|选择|进入|切换到|切到|进去|点|选|访问)(?:一下)?(.+)"#)
+              let m = text.captures(#"(?:ok|嗯|哦|好|好的|那|然后|现在|你|我想|请|麻烦|再|就|直接|给我|帮我|帮忙|能不能|先|[,，。]){0,10}(?:打开|点开|点击|点按|双击|选择|进入|切换到|切到|进去|点|选|访问)(?:一下)?(.+)"#)
         else { return nil }
         return isPosition(m[1]) ? m[1] : nil
     }
@@ -93,6 +99,19 @@ public struct SpokenContinuation: Sendable {
         return key.captures(#"(?:好|好的|嗯|那|现在|接着|然后|接下来|下一步|下一件事|还有|再|[，,。]){1,9}(?:呢|就是|是)?"#) != nil &&
             key.hasAny(["然后","接着","接下来","下一步","下一件事","还有"])
     }
+    /// The first half of an address is never an executable instruction.
+    static func requestPrefix(_ input: String) -> String? {
+        guard input.count <= 24,
+              let pair = input.trimmed.trimmingCharacters(in:CharacterSet(charactersIn:",，")).captures(#"(.*?)(帮|给)"#),
+              pair[1].isEmpty || preamble(pair[1]) else { return nil }
+        return pair[2]
+    }
+
+    static func completesRequestPrefix(_ tail: String, gap: Int?) -> Bool {
+        guard let gap, (0...250).contains(gap) else { return false }
+        return tail.trimmed.hasPrefix("我")
+    }
+
     /// A lead-in changes the displayed transcript, but by itself offers
     /// nothing to plan. An explicit answer to a pending question is different.
     public static func preamble(_ input:String) -> Bool {
@@ -403,6 +422,12 @@ public struct SpokenContinuation: Sendable {
     // A pause ends the short utterance, not the unfinished request. Keep
     // its exact spelling, including a destination or qualifier before a verb.
     static func needsObject(_ words: String) -> Bool {
+        // An ordinal followed by an unfinished relative clause has no
+        // stable target. Do not plan the verb embedded in the modifier.
+        if words.count <= 96, words.contains("第"),
+           afterLead(words).captures(#"(?:打开|点开|点击|点按|选中|选择|进入|切到|切换到|双击|访问|点|选)(?:一下)?(?:倒数)?第(?:[零〇一二两三四五六七八九十百千\d]{1,6}(?:个|条|项|行|篇|张|列|款|部|名|排)(?:搜(?:索)?(?:出(?:来)?|到)?|找(?:到)?|筛(?:选)?(?:出(?:来)?)?|列(?:出(?:来)?)?)(?:的(?:结)?)?)?"#) != nil {
+            return true
+        }
         let key = words.normalized.trimmingCharacters(in:.punctuationCharacters)
         guard !key.isEmpty, key.count < 240, !Boundary.sensitive(words),
               !LiveRevision.literal(words), !LocalIntent.isAsideOrRefusal(words),

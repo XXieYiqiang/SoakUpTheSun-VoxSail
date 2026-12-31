@@ -48,6 +48,21 @@ struct SpeechEnvelope {
         latestAt = now
     }
 
+    /// A background verdict on an incomplete address may arrive after
+    /// the complement. Only the next, timestamped delta can complete it.
+    /// The resulting words still require their own current verdict.
+    func completesAddress(head: String, revision: Int, spelling: String) -> Bool {
+        guard SpokenContinuation.requestPrefix(head) != nil,
+              let index = fragments.lastIndex(where: { $0.revision == revision }),
+              index + 1 < fragments.count, let end = fragments[index].endMS,
+              let start = fragments[index + 1].startMS, end >= 0, start >= end,
+              fragments[index + 1].source != nil, fragments[index + 1].previous == revision,
+              spelling.hasPrefix(head) else { return false }
+        let next = spelling.utf8.dropFirst(head.utf8.count).prefix(fragments[index + 1].bytes.count)
+        guard let delta = String(bytes: next, encoding: .utf8) else { return false }
+        return SpokenContinuation.completesRequestPrefix(delta, gap: start - end)
+    }
+
     mutating func assessed(_ source:String, signal:LiveDecision.Speech?) {
         guard let i = fragments.lastIndex(where:{ $0.source == source }),
               fragments[i].assessedThrough == nil else { return }

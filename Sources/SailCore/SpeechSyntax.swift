@@ -214,6 +214,19 @@ struct SpeechSyntax {
             && !SpeechLexicon.corrections.begins(name)
     }
 
+    // A contrast inside a noun phrase must not revoke an operation. In a
+    // separate clause after a command it can instead be a spoken restart.
+    // A restart may hold the old operation, but grants no new operation.
+    private static func restartsClause(_ before: Substring, _ after: Substring) -> Bool {
+        guard after.first.map({ edges.contains($0) }) ?? true,
+              let split = before.lastIndex(where: { edges.contains($0) }),
+              SpokenContinuation.afterLead(String(before[before.index(after:split)...])).isEmpty else { return false }
+        let previous = SpokenContinuation.afterLead(String(before[..<split]))
+        guard SpeechLexicon.command.begins(previous) || previous.hasPrefix("把"),
+              !previous.hasAny(["假如","假设","如果","比如","举例","为什么","是不是","是否","？","?"]) else { return false }
+        return true
+    }
+
     init(_ raw: String, collectClauses: Bool = false) {
         var start = raw.startIndex
         var index = start
@@ -224,6 +237,7 @@ struct SpeechSyntax {
         var revisionEnd: String.Index?
         var waitingForClause = false
         var contrast = false
+        var restartEnd: String.Index?
         var atBoundary = true
 
         func add(_ end: String.Index) {
@@ -354,7 +368,9 @@ struct SpeechSyntax {
                     (!clauseStart && (token.kind == .revise || token.kind == .brake) &&
                         Self.describesState(before, raw[end...]))
                 let change = token.kind == .change
-                let qualifies = clauseStart || token.kind == .revise || token.kind == .brake ||
+                let restart = token.kind == .contrast && !literal && !reported && !query &&
+                    Self.restartsClause(raw[..<index],raw[end...])
+                let qualifies = clauseStart || restart || token.kind == .revise || token.kind == .brake ||
                     (change && (contrast || revisionEnd != nil))
                 // A query beginning with 不对 names that search term. A later
                 // self-correction can explicitly retract a completed query.
@@ -363,7 +379,18 @@ struct SpeechSyntax {
                     ["按钮", "控件", "链接", "选项", "菜单", "图标", "标签"].contains(where: following.hasPrefix)
                 let timedWait = token.word == "暂停" && following.first?.isNumber == true
                 if qualifies, !question, !isObject, !label, !timedWait, !query || revisingQuery {
-                    if token.kind == .contrast {
+                    if restart {
+                        brake = index..<end
+                        restartEnd = end
+                        revisionEnd = end
+                        negative = false
+                        waitingForClause = false
+                        clauses.removeAll(keepingCapacity:true)
+                        pendingLink = false
+                        hasFollowup = false
+                        start = end
+                        object = nil
+                    } else if token.kind == .contrast {
                         contrast = true
                     } else if !change || !before.isEmpty || revisionEnd != nil {
                         let isBreak = !change || revisionEnd == nil
@@ -402,6 +429,23 @@ struct SpeechSyntax {
         }
         add(raw.endIndex)
         if let revisionEnd, !waitingForClause {
+            if revisionEnd == restartEnd {
+                // A filler, a bare verb and an unfinished ordinal all leave
+                // the previous action suspended. Only a complete new directive
+                // can replace it, with its own Live decision for this spelling.
+                let text = String(Self.content(raw[revisionEnd...])).trimmed
+                let body = SpokenContinuation.afterLead(text)
+                guard !literal, !reported, !negative, !body.isEmpty,
+                      !text.hasAny(["不是","不许","别","不要","禁止","不能","不想","如果","假如","假设","比如","举例","是否","吗","？","?"]),
+                      !text.hasAny(SpeechLexicon.brakes),
+                      SpeechLexicon.command.begins(body) || SpokenContinuation.objectPredicate(text) != nil,
+                      Self.completeReplacement(body[...]) || SpokenContinuation.objectPredicate(text) != nil,
+                      !SpokenContinuation.needsObject(body), !SpokenContinuation.objectInProgress(body)
+                else { return }
+                replacement = true
+                revisedRequest = text
+                return
+            }
             replacement = Self.completeReplacement(raw[revisionEnd...])
             // Only an explicit self-correction can retire an earlier goal.
             // Keep the original payload. Removing conversational lead-ins is

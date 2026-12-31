@@ -209,6 +209,10 @@ public struct LiveOperator {
         guard speech.holdingArgument else { return nil }
         // With no leading verb there is no packet history for the new
         // breath yet. Don't submit a lone initial syllable as a full term.
+        // A bare ordinal can precede a target class. Use the existing
+        // clause review rather than launching a short-lived visual plan
+        // on the lexical timer. A named target or terminator releases it.
+        if ScreenReference.bareOrdinal(words) { return SpeechRechecks.first }
         let gap = cadence.argumentInterval
         return followsSearchLead && words.trimmed.count <= 2 ? max(.milliseconds(340),gap) : gap
     }
@@ -521,6 +525,7 @@ public struct LiveOperator {
         let task: UUID?
         let isBrake: Bool
         var possibleSubject:String?
+        var requestPrefix:String?
         var repair:RepairCue?
     }
     private var resumeSpelling: SpellingRemainder?
@@ -756,6 +761,11 @@ public struct LiveOperator {
         }
         let previousEnvelope = envelope
         let previousMotion = motionOwner
+        // A classifier may reject a packet ending midway through a
+        // function word. Keep only the incomplete prefix, never an action
+        // or object. Its complement must come from adjacent audio.
+        let prefix = kept.isEmpty && checkpoint.isEmpty && fragment == nil && vocabulary == .current
+            ? SpokenContinuation.requestPrefix(words) : nil
         let priorSelection = preservingHead && fragment == nil && kept.isEmpty && SpokenContinuation.preamble(words)
             ? ViewRequirement.annotationSubject(leadingContext) : nil
         let previousTopic = topic
@@ -774,7 +784,8 @@ public struct LiveOperator {
         committed = kept
         resumeSpelling = SpellingRemainder(text: fragment ?? checkpoint, task: speech.progress.task,
                                          isBrake: fragment != nil,
-                                         possibleSubject:fragment == nil && kept.isEmpty ? possibleSubject : nil)
+                                         possibleSubject:fragment == nil && kept.isEmpty ? possibleSubject : nil,
+                                         requestPrefix:prefix)
     }
     public mutating func invalidate() {
         motionOwner = nil
@@ -987,6 +998,7 @@ public struct LiveOperator {
                 // has no command span to revoke. Never put the first real
                 // words behind a coverage gap with an empty object.
                 if committed.isEmpty, directed.isEmpty,
+                   envelope.completesAddress(head: prefix, revision: prior.revision, spelling: words) ||
                    SpokenContinuation.preamble(prefix) || prefix.trimmed.captures(#"[嗯呃哦噢啊对]+[，,。]?"#) != nil {
                     return .none
                 }
@@ -1369,7 +1381,10 @@ public struct LiveOperator {
                    age < .seconds(1), automaticAfterPause, !delta.trimmed.isEmpty {
                     repairLink = (owner,cue)
                 }
-                if let subject = resumeSpelling.possibleSubject, let mediaGap, mediaGap <= 400,
+                if let prefix = resumeSpelling.requestPrefix, !quiet, age < .seconds(1),
+                   SpokenContinuation.completesRequestPrefix(delta, gap: mediaGap) {
+                    words = prefix
+                } else if let subject = resumeSpelling.possibleSubject, let mediaGap, mediaGap <= 400,
                    SpokenContinuation.beginsAdjustment(delta) {
                     words = subject
                 } else {

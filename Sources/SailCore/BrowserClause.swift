@@ -86,7 +86,10 @@ struct BrowserClause {
     let query: String
     private static let preface = #"(?:ok|好的?|请|麻烦|你|帮我|帮忙|给我|先|现在|直接|赶紧|快点|去|[,，]|\s){0,14}"#
     private static let link = #"(?:然后再?|并且|接着|接下来|顺便|再|并|之后)"#
-    private static let name = #"\s*(?:一下|一个)?\s*(默认浏览器|浏览器|Safari(?:浏览器)?|苹果浏览器|Google\s*Chrome|Chrome|谷歌浏览器|Edge|微软浏览器|Firefox|火狐(?:浏览器)?)"#
+    // Share the qualifiers of a spoken launch and a browser-scoped
+    // search. Keep them outside the app capture so they never enter a URL.
+    static let appQualifier = #"\s*(?:一下|一个)?\s*(?:我的|我(?=浏览器))?\s*"#
+    private static let name = appQualifier + #"(默认浏览器|浏览器|Safari(?:浏览器)?|苹果浏览器|Google\s*Chrome|Chrome|谷歌浏览器|Edge|微软浏览器|Firefox|火狐(?:浏览器)?)"#
     private static let launch = #"(?:打开|启动|切换到|切到)"#
     private static let scope = #"(?:打开|启动|切换到|切到|用|使用|在)?"# + name + #"\s*(?:里|中|上|吧|后)?\s*[,，。]?\s*"#
     private static let search = #"(?:搜索|搜一搜|搜)(?:一下)?\s*([^\n]{1,100})"#

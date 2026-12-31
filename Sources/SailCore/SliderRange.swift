@@ -161,7 +161,7 @@ package enum SliderRangeOperation: Equatable, Sendable {
                   track: SliderRangeTrack?, visual: Bool) {
         guard let desired = scale.desired(request) else { return nil }
         if scale.verifies(desired) { self = .already }
-        else if writable && !visual { self = .set(desired) }
+        else if writable && !visual && (request.kind != .playback || track == nil) { self = .set(desired) }
         else if let track, !visual || abs(scale.fraction-0.5) > 0.01 {
             let end = track.point(at:(desired-scale.low)/(scale.high-scale.low))
             guard end != track.thumb else { return nil }

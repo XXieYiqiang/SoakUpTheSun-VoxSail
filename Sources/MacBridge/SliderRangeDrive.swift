@@ -7,7 +7,7 @@ import SailCore
 @MainActor struct SliderRangeDrive {
     let request: SliderRangeRequest
     let scene: Snapshot
-    let hint: CGPoint
+    private(set) var hint: CGPoint
     let hover: Bool
     let origin: CGPoint
     let driver: InputDriver
@@ -79,8 +79,9 @@ import SailCore
 
     func run() async throws -> SliderRangeResult {
         try check([hint],pointer:origin)
+        var drive = self
         var mouse = origin
-        var reading = try await read(scene)
+        var reading = try await drive.acquire(scene, pointer: mouse)
         if reading == nil {
             // Hover once and reacquire. It is never a delivery receipt.
             try check([hint],pointer:origin)
@@ -89,14 +90,36 @@ import SailCore
             mouse = hint
             try await Task.sleep(for:.milliseconds(110))
             try check([hint],pointer:mouse)
-            reading = try await read(capture())
+            let frame = try await capture()
+            reading = try await drive.acquire(frame, pointer: mouse)
         }
-        guard let initial = reading, let desired = initial.scale.desired(request) else {
+        guard let initial = reading else {
+            throw SailError("未找到唯一可调的滑杆，未按下鼠标。")
+        }
+        return try await drive.apply(initial, from: mouse)
+    }
+
+    private mutating func acquire(_ frame: Snapshot, pointer: CGPoint) async throws -> Reading? {
+        guard frame.sameRangeWindow(as: scene) else { throw SailError("播放器窗口已变化，未操作滑杆。") }
+        switch SliderRangeControl.playbackTarget(near: hint, request: request, in: frame) {
+        case .original: break
+        case .reveal:
+            // Keep the existing pixel-based path for visible custom controls.
+            if try SliderRangeClock.read(in: frame, around: hint) == nil { return nil }
+        case .rail(let point):
+            try check([hint, point], pointer: pointer)
+            hint = point
+        }
+        return try await read(frame)
+    }
+
+    private func apply(_ initial: Reading, from pointer: CGPoint) async throws -> SliderRangeResult {
+        var mouse = pointer
+        guard let desired = initial.scale.desired(request) else {
             throw SailError("未找到唯一可调的滑杆，或无法核实播放时长。未按下鼠标。")
         }
         let control = initial.control
-        let isWrite = control.writable
-        guard let operation = SliderRangeOperation(request:request,scale:initial.scale,writable:isWrite,
+        guard let operation = SliderRangeOperation(request:request,scale:initial.scale,writable:control.writable,
                                                   track:initial.track,visual:initial.visual) else {
             throw SailError("无法确认滑杆的实际滑块、方向或可达端点，未拖动。")
         }
@@ -155,7 +178,8 @@ import SailCore
                 let elapsed = Double(LatencyTrace.ms(since:began))/1000
                 guard actual.scale.duration == initial.scale.duration else { return .unknown }
                 if actual.scale.verifies(desired,elapsed:elapsed,advancing:request.kind == .playback) {
-                    return isWrite ? .set : .dragged
+                    if case .set = operation { return .set }
+                    return .dragged
                 }
                 result = actual.scale.value == initial.scale.value ? .unchanged : .unknown
             }

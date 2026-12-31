@@ -40,7 +40,7 @@ package struct SliderRangeTrack: Equatable, Sendable {
         hypot(end.x-previous.end.x,end.y-previous.end.y) <= 2
     }
 
-    /// Non-writable AX sliders need a real value indicator and an independently
+    /// A native drag needs a real value indicator and an independently
     /// readable value. Reject ambiguous direction and a mismatched travel range.
     package static func indicator(_ knob: CGRect, in rail: CGRect, vertical: Bool, fraction: Double) -> Self? {
         guard rail.contains(knob), knob.width >= 4, knob.height >= 4,

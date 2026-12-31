@@ -26,6 +26,70 @@ struct SliderRangeControl {
         return result
     }
 
+    private static func label(of node: AXUIElement) -> String {
+        [kAXTitleAttribute, kAXDescriptionAttribute, kAXIdentifierAttribute].compactMap {
+            AccessibilityProbe.attribute(node, $0) as? String
+        }.joined(separator: " ")
+    }
+
+    /// In native players the transport panel can be hidden until the pointer
+    /// enters the movie. Keep the model point as a surface hint only. A rail
+    /// discovered here still has to pass hit testing before every operation.
+    enum Target {
+        case original, reveal
+        case rail(CGPoint)
+    }
+
+    static func playbackTarget(near point: CGPoint, request: SliderRangeRequest, in frame: Snapshot) -> Target {
+        guard request.kind == .playback, !BrowserNavigation.supports(frame.focus.bundle),
+              let bounds = frame.windowBounds, bounds.contains(point) else { return .original }
+        let app = AXUIElementCreateApplication(frame.focus.process)
+        AXUIElementSetMessagingTimeout(app, 0.04)
+        var raw: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &raw) == .success,
+              let hit = raw, let window = element(app, kAXFocusedWindowAttribute),
+              case .bounds(let rect) = AccessibilityProbe.frame(of: window), AccessibilityProbe.sameFrame(rect, bounds),
+              let view = AccessibilityProbe.profile(hit, measureEditor: true), !view.secure,
+              [kAXScrollAreaRole, kAXGroupRole, kAXWindowRole, "AXVideo", "AXCanvas", kAXImageRole].contains(view.role),
+              case .bounds(let area) = view.area, area.contains(point),
+              CFEqual(hit, window) || element(hit, kAXWindowAttribute).map({ CFEqual($0, window) }) == true,
+              !SliderRangeRequest.obstruction(label(of: hit).normalized) else { return .original }
+
+        // Only search the media surface, never the document tree of a web
+        // view. An incomplete traversal cannot establish uniqueness.
+        let limit = ContinuousClock.now.advanced(by: .milliseconds(100))
+        // Some transports are siblings of the movie, overlaid inside
+        // its rectangle. Include siblings only for a window-filling surface.
+        let coversWindow = area.width >= rect.width * 0.85 && area.height >= rect.height * 0.75
+        var pending = [coversWindow ? window : hit]
+        var budget = 72
+        var candidate: CGPoint?
+        while let node = pending.popLast() {
+            guard !Task.isCancelled, ContinuousClock.now < limit, budget > 0 else { return .original }
+            budget -= 1
+            AXUIElementSetMessagingTimeout(node, 0.025)
+            guard let role = AccessibilityProbe.attribute(node, kAXRoleAttribute) as? String,
+                  role != "AXWebArea" else { return .original }
+            if role == kAXSliderRole {
+                guard request.matches(label(of: node)) else { continue }
+                guard candidate == nil, case .bounds(let box) = AccessibilityProbe.frame(of: node),
+                      area.contains(box), bounds.contains(box), box.width > box.height else { return .original }
+                candidate = CGPoint(x: box.midX, y: box.midY)
+            } else if [kAXWindowRole, kAXGroupRole, kAXScrollAreaRole, "AXVideo", "AXCanvas", kAXImageRole].contains(role) {
+                var count: CFIndex = 0
+                let status = AXUIElementGetAttributeValueCount(node, kAXChildrenAttribute as CFString, &count)
+                if status == .attributeUnsupported || status == .noValue { continue }
+                guard status == .success, count <= budget - pending.count else { return .original }
+                if count == 0 { continue }
+                guard let children = AccessibilityProbe.attribute(node, kAXChildrenAttribute) as? [AXUIElement],
+                      children.count == count else { return .original }
+                pending.append(contentsOf: children)
+            }
+        }
+        if let candidate { return .rail(candidate) }
+        return .reveal
+    }
+
     static func hit(_ point: CGPoint, request: SliderRangeRequest, in frame: Snapshot,
                     clock: SliderRangeClock?) throws -> Self {
         let focus = frame.focus
@@ -55,9 +119,7 @@ struct SliderRangeControl {
               case .bounds(let rect) = AccessibilityProbe.frame(of:window), AccessibilityProbe.sameFrame(rect,bounds)
         else { throw unavailable }
         let role = view.role
-        let label = [kAXTitleAttribute,kAXDescriptionAttribute,kAXIdentifierAttribute].compactMap {
-            AccessibilityProbe.attribute(node,$0) as? String
-        }.joined(separator:" ")
+        let label = Self.label(of: node)
         guard !SliderRangeRequest.obstruction(label.normalized) else { throw unavailable }
         if role != kAXSliderRole {
             // A known read-only progress indicator or interactive overlay
@@ -89,7 +151,10 @@ struct SliderRangeControl {
             throw SailError("播放时间与滑杆读数不一致，未能确认当前播放器。")
         }
         var track: SliderRangeTrack?
-        if !settable.boolValue,
+        // A writable AX attribute can acknowledge a seek yet leave the
+        // playback clock untouched. Measure a real thumb before choosing
+        // the input method, never retry a write with a second gesture.
+        if (!settable.boolValue || request.kind == .playback),
            let children = AccessibilityProbe.attribute(node,kAXChildrenAttribute) as? [AXUIElement],
            children.count == 1, let child = children.first,
            let indicator = try? profile(child), [kAXValueIndicatorRole,"AXThumb"].contains(indicator.role),
