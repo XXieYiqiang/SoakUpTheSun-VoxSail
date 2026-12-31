@@ -189,8 +189,7 @@ import Foundation
               previous.steps.count == (previous.liveOpening == nil ? 1 : 2),
               previous.steps.allSatisfy({ $0.delivery == .desktop }), previous.requests == 0,
               let model = model as? ModelPlanner, planner === model, model.isPrivateSession,
-              limits.continuousLive, limits.runsDirectly, limits.liveCommand != nil,
-              limits.localIntents, !limits.preferPlanner, limits.visualOpening == nil,
+              limits.allowsLiveShortcut, limits.liveCommand != nil,
               limits.displayID == policy.displayID, limits.searchProvider == policy.searchProvider,
               !surface.inputIsHeld, let tabs = surface as? any BrowserTabRouting,
               tabs.browserIsFrontmost(browser),
@@ -212,8 +211,8 @@ import Foundation
     /// Previewing is read-only. Do not reserve an operation or consume a
     /// launch receipt until the actual utterance has passed admission.
     package func canSkipLivePreview(_ words: String, policy: NavigationPolicy, model: ModelPlanner) -> Bool {
-        guard !running, !rehearsal, policy.continuousLive, policy.runsDirectly,
-              policy.liveCommand != nil, policy.localIntents, !policy.preferPlanner, model.isPrivateSession,
+        guard !running, !rehearsal, policy.allowsLiveShortcut,
+              policy.liveCommand != nil, model.isPrivateSession,
               let window = surface as? BrowserChecking else { return false }
         if preparedSearch(words,policy:policy,model:model) != nil { return true }
         let prior = launchedBrowser.flatMap {
@@ -843,7 +842,7 @@ import Foundation
         trip?.planFirst = policy.visualIntent && (planner as? ModelPlanner)?.isPrivateSession == true
         do {
             let early: LiveOpening?
-            if policy.runsDirectly, !policy.preferPlanner, policy.localIntents,
+            if policy.allowsNativeOpening,
                (planner as? ModelPlanner)?.isPrivateSession == true, voiceEntry == nil {
                 early = LiveOpening.match(words, names: policy.liveApplicationNames)
             } else { early = nil }
@@ -1835,13 +1834,11 @@ extension Navigator {
         let browserTool = browserClause?.browser != nil && trip.recheckIntent
         let guidedByScreen = policy.visualIntent && !browserTool && (planner as? ModelPlanner)?.isPrivateSession == true
         var concurrentIntent: ModelPlanner?
-        var quickDestination: (name: String, more: Bool)?
         let needsIntent = trip.missingApplication == nil && (trip.requests == 0 || trip.recheckIntent)
         // Revised speech can complete an application name after the initial
         // turn. A safe local launch is independent of foreground-window state.
-        if policy.continuousLive, policy.runsDirectly, policy.localIntents, !policy.preferPlanner,
-           trip.steps.isEmpty, trip.missingApplication == nil, !trip.inspectionOnly, !rehearsal, !hintsOnly,
-           policy.visualOpening == nil, returning == nil, verifyAfterReturn == nil,
+        if policy.allowsLiveShortcut, trip.steps.isEmpty, trip.missingApplication == nil,
+           !trip.inspectionOnly, !rehearsal, !hintsOnly, returning == nil, verifyAfterReturn == nil,
            interruptedAction == nil, !awaitingPartial, !awaitingScreenAfterInput,
            let local = planner as? ModelPlanner, local.isPrivateSession,
            let (app, more) = LiveOpening.leadingApp(trip.goal,names:policy.liveApplicationNames) {
@@ -1856,7 +1853,9 @@ extension Navigator {
         guard trip.requests < policy.requests else { throw SailError("已达到本次任务的模型请求上限。") }
         let afterLaunch = trip.steps.count == 1 && trip.liveOpening?.followsWithSearch(trip.goal) == true
         self.trip?.recheckIntent = false
-        if !trip.inspectionOnly, policy.visualOpening == nil, !relativeTarget, !asksAboutScreen, !guidedByScreen, policy.localIntents, needsIntent, trip.steps.isEmpty || afterLaunch, !rehearsal, !hintsOnly,
+        // Live already classified the utterance. Let the screen planner see
+        // the complete request, including an unfamiliar destination and its tail.
+        if !policy.continuousLive, !trip.inspectionOnly, policy.visualOpening == nil, !relativeTarget, !asksAboutScreen, !guidedByScreen, policy.localIntents, needsIntent, trip.steps.isEmpty || afterLaunch, !rehearsal, !hintsOnly,
             returning == nil, verifyAfterReturn == nil, let local = planner as? ModelPlanner, local.settings.controlledTransport {
             // An early launch was already delivered. Never ask a visual plan
             // to re-open that browser when the remaining clause is a literal
@@ -1882,7 +1881,7 @@ extension Navigator {
                BrowserClause.opening(trip.goal) == nil, !Boundary.sensitive(trip.goal),
                !LocalIntent.isAsideOrRefusal(trip.goal), !policy.preferPlanner {
                 concurrentIntent = local
-            } else if !policy.continuousLive {
+            } else {
                 transition(.planning, local.isPrivateSession ? "正在判断任务" : "本机千问正在理解任务，不读取屏幕")
                 self.trip?.requests += 1
                 let intent = try await local.interpret(trip.goal, preferred: policy.searchProvider, current: trip)
@@ -1902,8 +1901,8 @@ extension Navigator {
         }
         // Fast paths can avoid a frame, but the shared desktop itself is
         // a valid visual target when the goal doesn't name a destination.
-        if !trip.inspectionOnly, policy.continuousLive, policy.runsDirectly, policy.localIntents, !policy.preferPlanner,
-           !rehearsal, !hintsOnly, policy.visualOpening == nil, returning == nil, verifyAfterReturn == nil,
+        if !trip.inspectionOnly, policy.allowsLiveShortcut, !rehearsal, !hintsOnly,
+           returning == nil, verifyAfterReturn == nil,
            trip.steps.isEmpty, interruptedAction == nil, !awaitingPartial, !awaitingScreenAfterInput,
            let local = planner as? ModelPlanner, local.isPrivateSession,
            trip.missingApplication == nil, let names = (surface as? BrowserChecking)?.desktopLaunchNames {
@@ -1917,13 +1916,6 @@ extension Navigator {
                 fromModel = needsScreen
                 next = needsScreen ? .observe : .complete
                 return
-            }
-            if policy.cadence.pipeline, trip.requests + 2 <= policy.requests,
-               !relativeTarget, let requested = LiveOpening.namedDestination(trip.goal) {
-                // Opening an unfamiliar application must not serialize or
-                // replace visual planning, even on the first desktop frame.
-                quickDestination = requested
-                concurrentIntent = local
             }
         }
         transition(.reading, "查看当前屏幕")
@@ -2239,11 +2231,10 @@ extension Navigator {
         }
         let request = context
         let offered:VoiceMarks? = {
-            guard !shareableMarks.isEmpty, policy.continuousLive, policy.runsDirectly,
-                  policy.cadence.pipeline, policy.localIntents, !policy.preferPlanner, !rehearsal,
+            guard !shareableMarks.isEmpty, policy.allowsLiveShortcut, policy.cadence.pipeline, !rehearsal,
                   needsIntent, trip.steps.isEmpty, trip.requests + 2 <= policy.requests,
                   !trip.inspectionOnly, !trip.checkingPosition, !hintsOnly, !relativeTarget,
-                  policy.visualOpening == nil, quickDestination == nil, held == nil,
+                  held == nil,
                   returning == nil, verifyAfterReturn == nil, !readOnlyReturn,
                   !Boundary.sensitive(trip.goal), !LocalIntent.isAsideOrRefusal(trip.goal),
                   let model = planner as? ModelPlanner, model.canOfferMarkTools,
@@ -2253,11 +2244,6 @@ extension Navigator {
         let menu = offered?.menu()
         if menu?.entries.isEmpty == false {
             concurrentIntent = planner as? ModelPlanner
-        } else if policy.continuousLive, quickDestination == nil,
-                  LiveOpening.namedDestination(trip.goal)?.more != false {
-            // Without mark tools the live shortcut can only launch an app.
-            // Don't start a paid race whose result cannot win below.
-            concurrentIntent = nil
         }
         // An admitted opening is already being checked against this exact
         // observation. Do not spend another quick slot on the same question.
@@ -2266,16 +2252,15 @@ extension Navigator {
         let overlap = planRecovery.isRecovering || covered ? nil : concurrentIntent
         let provider = policy.searchProvider
         let live = policy.continuousLive
-        let destination = quickDestination
         if overlap != nil { try check(token); self.trip?.requests += 1 }
         // OCR is already running for the planner on this very snapshot.
         // A named button may win the race only after an independent,
         // read-only accessibility check. Neither producer owns the mouse.
         let controlFrame: ClickAlignment.PressFrame? = {
-            guard live, policy.runsDirectly, policy.localIntents, policy.cadence.pipeline,
-                  !policy.preferPlanner, !rehearsal, !hintsOnly, !retrying, !planRecovery.isRecovering,
+            guard policy.allowsLiveShortcut, policy.cadence.pipeline,
+                  !rehearsal, !hintsOnly, !retrying, !planRecovery.isRecovering,
                   (planner as? ModelPlanner)?.isPrivateSession == true,
-                  overlap == nil, destination == nil, let reading, needsIntent,
+                  overlap == nil, let reading, needsIntent,
                   !relativeTarget, !trip.inspectionOnly, !trip.checkingPosition,
                   !source.focus.isDesktop, source.windowBounds != nil, source.alternateReading == nil,
                   !readOnlyReturn, !localReturn, policy.visualOpening == nil,
@@ -2308,21 +2293,9 @@ extension Navigator {
                     try await model.shortcut(trip,menu:menu,preferred:provider)
                 },visual:visual)
             }
-            return try await FirstAction.choose(stream:live ? lane : nil,quick: {
-                if let destination {
-                    // Do not cut a refusal or reference off the end of the
-                    // original goal before asking the quick tool.
-                    let intent = try await model.interpret(trip.goal, preferred:provider, launchOnly:true,current:trip)
-                    guard case .launch(let name) = intent, name.normalized == destination.name.normalized else { return .screen }
-                    return intent
-                }
-                let intent = try await model.interpret(trip.goal, preferred:provider, launchOnly:live,current:trip)
-                if live, case .launch = intent, LiveOpening.namedDestination(trip.goal)?.more != false {
-                    // This race has no continuation receipt. Let the visual
-                    // worker own the compound request rather than lose its tail.
-                    return .screen
-                }
-                return intent
+            // Only non-continuous input uses a parallel text classifier.
+            return try await FirstAction.choose(stream:nil,quick: {
+                try await model.interpret(trip.goal, preferred:provider, current:trip)
             },visual:visual)
         }
         let choice: FirstAction.Choice
@@ -2447,15 +2420,6 @@ extension Navigator {
                 response = Proposal([.direct(button)],after:.observe)
             case .tool(let item):
                 releaseStream()
-                if let destination {
-                    try policy.boundary.validate(.launch(destination.name))
-                    self.trip?.liveOpening = LiveOpening(prefix:"打开" + destination.name, name:destination.name)
-                    pending = [.doAction(.launch(destination.name))]
-                    fromModel = destination.more
-                    next = destination.more ? .observe : .complete
-                    basis = nil
-                    return
-                }
                 pointer = nil
                 nextCue = nil
                 pending = [item]
@@ -2820,8 +2784,7 @@ extension Navigator {
     /// Only a matching Live verdict can activate a shortcut. A preview, a
     /// saved task or an earlier conversation never authorizes a new send.
     private func prepareLiveOperation(_ current: Trip, token: UUID) async throws -> Bool {
-        guard policy.continuousLive, policy.runsDirectly, policy.localIntents, !policy.preferPlanner,
-              let status = policy.liveCommand, policy.visualOpening == nil, current.requests == 0,
+        guard policy.allowsLiveShortcut, let status = policy.liveCommand, current.requests == 0,
               current.missingApplication == nil, !current.inspectionOnly, !current.checkingPosition,
               !rehearsal, !hintsOnly, !readOnlyReturn, returning == nil, verifyAfterReturn == nil,
               interruptedAction == nil, !awaitingPartial, !awaitingScreenAfterInput,
@@ -6525,7 +6488,7 @@ extension Navigator {
         if phase == .planning, pending.isEmpty, held == nil {
             // Completing an application name unlocks the normal launch path.
             // Re-enter plan immediately instead of waiting for either model.
-            let canLaunch = policy.localIntents && !policy.preferPlanner && current.steps.isEmpty
+            let canLaunch = !planFirst && policy.localIntents && !policy.preferPlanner && current.steps.isEmpty
                 && current.missingApplication == nil && (
                     LiveOpening.leadingApp(goal,names:policy.liveApplicationNames) != nil ||
                     (surface as? BrowserChecking)?.desktopLaunchNames.map { LiveOpening.desktop(goal,names:$0) != nil } == true)

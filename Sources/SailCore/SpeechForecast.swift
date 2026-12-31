@@ -1,8 +1,15 @@
 import Foundation
 
-/// Word and screen previews can overlap. Neither can issue input itself.
+/// An observation request never owns the input driver.
 public enum SpeechPreparation: Sendable {
     case automatic, words, screen
+
+    /// Live already supplies intent. All its preview producers share one
+    /// visual slot. A text notification alone cannot trigger a model request.
+    func resolved(for policy: NavigationPolicy) -> Self? {
+        guard policy.continuousLive else { return self }
+        return self == .words ? nil : .screen
+    }
 }
 
 /// Work scheduled while the user is speaking never has access to a surface.
@@ -18,7 +25,7 @@ public enum SpeechPreparation: Sendable {
         var visualStarted: ContinuousClock.Instant?
         var feedback = ""
         var view:ViewRequirement?
-        var plannedInspection = false
+        var fullPlan = false
     }
     struct Candidate {
         let generation = Generation()
@@ -77,7 +84,6 @@ public enum SpeechPreparation: Sendable {
         let policy: NavigationPolicy
         let first: ContinuousClock.Instant
         var words: String
-        let canLaunch: Bool
         var route: SpeechPreparation
         var scene: Snapshot?
         var onFirst: (@MainActor (VisualOpening) -> Void)?
@@ -144,6 +150,7 @@ public enum SpeechPreparation: Sendable {
             guard turn > prior else { return }
             clearPreviews()
         }
+        guard let route = route.resolved(for:policy) else { return }
         // A reminder or a reference has no self-contained visual task.
         // Leave the owner's in-flight request and preview untouched.
         if policy.continuousLive, PlanningFocus.urgency(words) || RequestContinuity.selectionModifier(words) {
@@ -153,12 +160,8 @@ public enum SpeechPreparation: Sendable {
               !ScreenReference.isIncomplete(words), !LocalIntent.isAsideOrRefusal(words),
               !Boundary.sensitive(words), ConversationCue.recognize(words) == nil,
               TaskReference.parse(words) == nil else { clearPending(); return }
-        // This preflight has no scoped mark menu. Its only usable live
-        // result is an application launch. Leave visual forecasts independent.
-        let destination = policy.continuousLive ? LiveOpening.namedDestination(words) : nil
         if policy.continuousLive {
-            // Screen and words preflights can arrive in either order. Filter
-            // both before they reserve work, never delay the real admission.
+            let destination = LiveOpening.namedDestination(words)
             guard LiveOperator.canPreview(words),
                   !SpokenContinuation.previewMissingQualifier(words),
                   !SpokenContinuation.objectInProgress(words),
@@ -167,7 +170,6 @@ public enum SpeechPreparation: Sendable {
                 return
             }
         }
-        let canLaunch = !policy.continuousLive || (destination != nil && ViewRequirement(words) == nil)
         let revision = planner.memory.revision
         let key = ForecastGoal.key(words)
         let now = ContinuousClock.now
@@ -176,10 +178,18 @@ public enum SpeechPreparation: Sendable {
         // spelling. Do not discard a newer preview or its visual opening.
         if let previous, previous.key != key, previous.key.hasPrefix(key) { return }
         if let latest = candidates.last, latest.compatible(revision:revision,policy:policy),
-           latest.current(for:latest.key), latest.key != key, latest.key.hasPrefix(key) { return }
-        if route == .words && !canLaunch {
-            if previous?.key != key { clearPending() }
-            return
+           latest.current(for:latest.key), latest.key != key {
+            if latest.key.hasPrefix(key) { return }
+            // More syllables in the same burst must not continually revoke
+            // a paid preview. Its result stays scoped to the old spelling.
+            // Admission of the longer request never waits for this slot.
+            if policy.continuousLive, policy.speechTurn != nil,
+               latest.visual?.isCancelled == false, latest.generation.state == .running,
+               key.hasPrefix(latest.key), !ConversationCue.cutsLiveInput(words),
+               !ConversationCue.hasReplacement(words) {
+                clearPending()
+                return
+            }
         }
         if route == .automatic, let previous, previous.route != .automatic, previous.key == key { return }
         if let previous, previous.key == key, previous.route != .automatic, route != .automatic {
@@ -203,7 +213,7 @@ public enum SpeechPreparation: Sendable {
         // single recoverable refresh, without another settling interval.
         if route != .automatic, candidates.last?.fits(key:key,revision:revision,policy:policy) == true {
             schedule(words,planner:planner,scene:scene,policy:policy,route:route,onFirst:onFirst,
-                     revision:revision,canLaunch:canLaunch)
+                     revision:revision)
             return
         }
         // A short trailing interval catches adjacent ASR packets. Cap the
@@ -220,7 +230,7 @@ public enum SpeechPreparation: Sendable {
         let limit = first.advanced(by:.milliseconds(150))
         let due = grounded ? now : route == .automatic ? limit : min(limit,now.advanced(by:.milliseconds(65)))
         pending = Pending(key:key,revision:revision,policy:policy,first:first,words:words,
-                          canLaunch:canLaunch,route:route,scene:route == .words ? nil : scene,
+                          route:route,scene:route == .words ? nil : scene,
                           onFirst:onFirst,text:route == .words)
         delayed = Task { [weak self, weak planner] in
             do { try await Task.sleep(until:due,clock:.continuous) } catch { return }
@@ -229,16 +239,17 @@ public enum SpeechPreparation: Sendable {
             delayed = nil
             guard let planner, planner.memory.revision == draft.revision else { return }
             schedule(draft.words,planner:planner,scene:draft.scene,policy:draft.policy,route:draft.route,
-                     onFirst:draft.onFirst,revision:draft.revision,canLaunch:draft.canLaunch,includeText:draft.text)
+                     onFirst:draft.onFirst,revision:draft.revision,includeText:draft.text)
         }
     }
 
-    // Leave capacity for the admitted request. A ready opening can still be
-    // selected, and the text peer owns a separate request and accounting.
-    private func makeVisualRoom() -> Bool {
+    // A retained, compatible Live prefix can finish. An actual replacement
+    // was removed before this check. Admission never queues behind this limit.
+    private func makeVisualRoom(live: Bool) -> Bool {
         let running = candidates.indices.filter {
             candidates[$0].visual != nil && candidates[$0].generation.state == .running
         }
+        if live { return running.isEmpty }
         guard running.count >= 2 else { return true }
         guard let index = running.first(where: { !candidates[$0].generation.offered }) else { return false }
         candidates[index].progress?.cancel()
@@ -250,14 +261,15 @@ public enum SpeechPreparation: Sendable {
 
     private func schedule(_ words:String,planner:ModelPlanner,scene:Snapshot?,policy:NavigationPolicy,
                           route:SpeechPreparation,onFirst:(@MainActor (VisualOpening) -> Void)?,
-                          revision:UInt64,canLaunch:Bool,includeText:Bool = false) {
+                          revision:UInt64,includeText:Bool = false) {
         let key = ForecastGoal.key(words)
         // Do not occupy a visual request slot for a likely native
         // browser tool. A preview itself never selects a destination.
-        if policy.localIntents, !policy.preferPlanner,
-           (!policy.continuousLive && (BrowserClause(words) != nil || BrowserClause.opening(words) != nil)) ||
-           LiveOpening.match(words,names:policy.liveApplicationNames) != nil ||
-           (policy.continuousLive && LiveOpening.leadingApp(words,names:policy.liveApplicationNames) != nil) { return }
+        if policy.continuousLive {
+            if policy.allowsLiveShortcut, LiveOpening.leadingApp(words,names:policy.liveApplicationNames) != nil { return }
+        } else if policy.localIntents, !policy.preferPlanner,
+                  BrowserClause(words) != nil || BrowserClause.opening(words) != nil ||
+                  LiveOpening.match(words,names:policy.liveApplicationNames) != nil { return }
         let relative = ScreenReference.needsScreen(words)
         let screen = (route == .words ? nil : scene).flatMap { frame -> Snapshot? in
             guard frame.monitor.id == policy.displayID, frame.taken.timeIntervalSinceNow > -1.1,
@@ -267,9 +279,7 @@ public enum SpeechPreparation: Sendable {
         }
         let wantsVisual = screen != nil && (route == .screen || policy.visualIntent || relative ||
             words.hasAny(["点","这","那","刚才","屏","页面","列表","选择","图标","切到","第","在哪","改成","看","文件","再","然后"]))
-        let pair = route == .screen && screen != nil && policy.continuousLive && policy.runsDirectly
-            && policy.cadence.pipeline && !policy.preferPlanner
-        let wantsText = (route != .screen || pair || includeText) && canLaunch && !relative && policy.localIntents
+        let wantsText = !policy.continuousLive && (route != .screen || includeText) && !relative && policy.localIntents
             && !policy.visualIntent && !policy.preferPlanner
         guard wantsText || wantsVisual else { return }
 
@@ -306,7 +316,7 @@ public enum SpeechPreparation: Sendable {
             item.cancel()
             return true
         }
-        let startVisual = (addVisual || replaceVisual) && makeVisualRoom()
+        let startVisual = (addVisual || replaceVisual) && makeVisualRoom(live:policy.continuousLive)
         var row: Candidate
         if let prior, !startVisual {
             row = prior
@@ -323,14 +333,16 @@ public enum SpeechPreparation: Sendable {
         if addText {
             row.quick = Task { [weak planner] in
                 guard !Task.isCancelled else { return nil }
-                return try? await planner?.inferIntent(words, preferred: policy.searchProvider, launchOnly: policy.continuousLive)
+                return try? await planner?.inferIntent(words, preferred: policy.searchProvider, launchOnly:false)
             }
         }
         if let screen, startVisual {
             var draft = Trip(goal:words, mode:policy.mode, rehearsal:false)
             row.generation.view = draft.viewRule
-            row.generation.plannedInspection = draft.inspectionOnly && (policy.visualIntent || draft.viewRule?.comparison == true)
-            draft.planFirst = (route != .screen && policy.visualIntent) || row.generation.plannedInspection
+            // A preview started after a planning handoff must carry that
+            // contract into admission, including non-inspection tasks.
+            draft.planFirst = policy.visualIntent || (draft.inspectionOnly && draft.viewRule?.comparison == true)
+            row.generation.fullPlan = draft.planFirst
             let hint = relative ? (policy.previewPositionHint ?? ForecastGoal.positionHint) : ""
             row.generation.feedback = hint
             var context = PlanningContext(trip:draft, scene:screen, feedback:hint)
@@ -339,7 +351,7 @@ public enum SpeechPreparation: Sendable {
                DeviceDialogue().interpret(words) != .look, GeneralEntry(context) == nil {
                 row.progress = PreparedSteps(words)
                 context.preparedSteps = row.progress
-                if route == .screen, let onFirst {
+                if route == .screen, !draft.planFirst, let onFirst {
                     context.duringSpeech = true
                     row.whileSpeaking = true
                     row.progress?.onFirst = { [weak self, weak planner] opening in
@@ -581,7 +593,7 @@ public enum SpeechPreparation: Sendable {
             }
         }
         let needsFullPlan = candidate.route == .screen && current.trip.planFirst &&
-            !candidate.generation.plannedInspection && PositionRequest(current) == nil
+            !candidate.generation.fullPlan && PositionRequest(current) == nil
         // A finished quick look can be reused, but the real request must
         // never queue behind an unfinished draft with a different contract.
         if needsFullPlan && candidate.generation.state == .running {

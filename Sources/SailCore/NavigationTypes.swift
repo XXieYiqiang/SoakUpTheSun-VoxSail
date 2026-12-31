@@ -556,6 +556,16 @@ public struct NavigationPolicy: Sendable {
     public var visualIntent = false
     /// Continuous conversation alone never authorizes a local submission.
     public var continuousLive = false
+
+    /// An explicit screen handoff owns the next decision. Preview filtering,
+    /// initial dispatch and a revised utterance must agree on this boundary.
+    var allowsNativeOpening: Bool {
+        runsDirectly && localIntents && !preferPlanner &&
+            (!continuousLive || (!visualIntent && visualOpening == nil))
+    }
+
+    var allowsLiveShortcut: Bool { continuousLive && allowsNativeOpening }
+
     /// Local speech identity, never included in provider prompts.
     package var speechTurn: Int?
     // Set on the short-lived preview copy only, never on an execution policy.

@@ -99,17 +99,26 @@ public struct SpokenContinuation: Sendable {
         return key.captures(#"(?:好|好的|嗯|那|现在|接着|然后|接下来|下一步|下一件事|还有|再|[，,。]){1,9}(?:呢|就是|是)?"#) != nil &&
             key.hasAny(["然后","接着","接下来","下一步","下一件事","还有"])
     }
-    /// The first half of an address is never an executable instruction.
+    // Derive both halves from the same address vocabulary. Only neutral
+    // forms may span a rejected fragment; never join a verb or an object.
+    private static let addressCuts = SpeechLexicon.addresses.flatMap { word in
+        word.indices.dropFirst().map { (String(word[..<$0]), String(word[$0...])) }
+    }.sorted { $0.0.count > $1.0.count }
+
     static func requestPrefix(_ input: String) -> String? {
-        guard input.count <= 24,
-              let pair = input.trimmed.trimmingCharacters(in:CharacterSet(charactersIn:",，")).captures(#"(.*?)(帮|给)"#),
-              pair[1].isEmpty || preamble(pair[1]) else { return nil }
-        return pair[2]
+        guard input.count <= 24 else { return nil }
+        let head = input.trimmed.trimmingCharacters(in:SpeechLexicon.edge)
+        for (part, _) in addressCuts where head.hasSuffix(part) {
+            let before = String(head.dropLast(part.count))
+            if before.isEmpty || preamble(before) { return part }
+        }
+        return nil
     }
 
-    static func completesRequestPrefix(_ tail: String, gap: Int?) -> Bool {
+    static func completesRequestPrefix(_ part: String, with tail: String, gap: Int?) -> Bool {
         guard let gap, (0...250).contains(gap) else { return false }
-        return tail.trimmed.hasPrefix("我")
+        let next = tail.trimmed
+        return addressCuts.contains { $0.0 == part && next.hasPrefix($0.1) }
     }
 
     /// A lead-in changes the displayed transcript, but by itself offers
@@ -168,10 +177,35 @@ public struct SpokenContinuation: Sendable {
         }
         return String(key)
     }
-    private static let lead = SpeechIndex([(true,[
-        "ok","好的","好","请","那","你","现在","然后","接着","接下来","再","帮我","给我","麻烦",
-        "先","去","就是","就","我说","我让你","请你","能不能","帮忙","呃","嗯","哦","噢","这样的话","那就",",","，","。"
-    ])])
+    private static let leadWords = SpeechLexicon.addresses + [
+        "ok","好的","好","那","你","现在","然后","接着","接下来","再",
+        "先","去","就是","就","我说","我让你","能不能","呃","嗯","哦","噢","这样的话","那就",",","，","。"
+    ]
+    private static let lead = SpeechIndex([(true,leadWords)])
+    private static let taskLead = SpeechIndex([(true, leadWords + ["声帆","现在的话","直接","顺便","赶紧","快点"])])
+    private static let launchVerbs = SpeechIndex([(true, ["打开","启动","切换到","切到"])])
+
+    // Return a slice of the original speech. Folding the whole sentence
+    // here would change application names, search terms and receipt offsets.
+    static func commandBody(_ text: Substring) -> Substring {
+        var rest = text
+        for _ in 0..<16 {
+            rest = rest.drop { $0.isWhitespace || "，,。；;、".contains($0) }
+            if let token = taskLead.match(rest) { rest = rest[token.word.endIndex...] }
+            else if rest.prefix(2).lowercased() == "ok" { rest = rest.dropFirst(2) }
+            else { break }
+        }
+        return rest
+    }
+
+    static func launchBody(_ raw: String) -> Substring? {
+        let rest = commandBody(raw[...])
+        if let verb = launchVerbs.match(rest) {
+            return rest[verb.word.endIndex...].drop(while: \.isWhitespace)
+        }
+        guard rest.prefix(4).lowercased() == "open", rest.dropFirst(4).first?.isWhitespace == true else { return nil }
+        return rest.dropFirst(4).drop(while: \.isWhitespace)
+    }
 
     // In 把/将 constructions a final predicate completes the object.
     // Keep matching independent of SpeechSyntax (it calls this parser).

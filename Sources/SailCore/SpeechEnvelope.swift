@@ -52,7 +52,7 @@ struct SpeechEnvelope {
     /// the complement. Only the next, timestamped delta can complete it.
     /// The resulting words still require their own current verdict.
     func completesAddress(head: String, revision: Int, spelling: String) -> Bool {
-        guard SpokenContinuation.requestPrefix(head) != nil,
+        guard let prefix = SpokenContinuation.requestPrefix(head),
               let index = fragments.lastIndex(where: { $0.revision == revision }),
               index + 1 < fragments.count, let end = fragments[index].endMS,
               let start = fragments[index + 1].startMS, end >= 0, start >= end,
@@ -60,7 +60,7 @@ struct SpeechEnvelope {
               spelling.hasPrefix(head) else { return false }
         let next = spelling.utf8.dropFirst(head.utf8.count).prefix(fragments[index + 1].bytes.count)
         guard let delta = String(bytes: next, encoding: .utf8) else { return false }
-        return SpokenContinuation.completesRequestPrefix(delta, gap: start - end)
+        return SpokenContinuation.completesRequestPrefix(prefix, with:delta, gap:start - end)
     }
 
     mutating func assessed(_ source:String, signal:LiveDecision.Speech?) {

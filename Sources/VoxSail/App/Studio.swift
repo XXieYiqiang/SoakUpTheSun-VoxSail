@@ -1218,16 +1218,17 @@ extension Studio {
         }
         guard !nav.running, !nav.awaitingSpeechRevision, nav.checkpoint == nil,
               route == .words || !call.hearing || call.watching else { return }
-        if nav.canSkipLivePreview(words,policy:privatePolicy,model:planner) {
+        var preview = privatePolicy
+        if preview.continuousLive { preview.visualIntent = call.draftNeedsPlanning }
+        if nav.canSkipLivePreview(words,policy:preview,model:planner) {
             planner.discardPreviews()
             return
         }
-        var preview = privatePolicy
         if preview.continuousLive, ScreenReference.needsScreen(words) {
             preview.previewPositionHint = nav.positionHint(for:planner,display:preview.displayID)
         }
         if route == .screen, let question = call.screenQuestion, !context.hasTargets,
-           nav.ink.visible.isEmpty, !call.needsPlanning {
+           nav.ink.visible.isEmpty, !preview.visualIntent {
             planner.prepareDraft(words,scene:call.latestFrame,policy:preview,route:route) { [weak self] opening in
                 guard let self, context == nav.spokenContext, nav.ink.visible.isEmpty,
                       context.immediateRequest(opening.words)?.intent == .begin else { return }
@@ -1426,7 +1427,8 @@ extension Studio {
             if !understanding && !nav.running { progressHint("没有接到新的操作请求。") }
             call.settle(.withdrawn)
         case .preflight(let heard,let visual):
-            guard interpretation == nil, !understanding, call.hearing else { return }
+            guard interpretation == nil, !understanding, call.hearing,
+                  visual || !privatePolicy.continuousLive else { return }
             let words = pendingWords(heard)
             prepareSpeech(words,route:visual ? .screen : .words)
             if !nav.running { progressHint(visual ? "正在听，同时查看画面。" : "正在听，准备下一步。") }

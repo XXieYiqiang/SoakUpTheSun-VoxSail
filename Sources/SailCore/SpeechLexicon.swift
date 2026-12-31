@@ -115,8 +115,11 @@ enum SpeechLexicon {
     /// Whole-utterance controls. Task cancellation must leave the call open.
     /// A withdrawal only cancels an unissued request. Neither means undo.
     enum Ending { case emergency, task, call, withdraw }
-    private static let courtesy = SpeechIndex([(true, ["请你", "请", "麻烦你", "麻烦", "拜托你", "拜托"])])
-    private static let helper = SpeechIndex([(true, ["帮我", "替我", "给我", "帮忙"])])
+    private static let courtesyWords = ["请你", "请", "麻烦你", "麻烦", "拜托你", "拜托"]
+    private static let helperWords = ["帮我", "替我", "给我", "帮忙"]
+    static let addresses = courtesyWords + helperWords
+    private static let courtesy = SpeechIndex([(true, courtesyWords)])
+    private static let helper = SpeechIndex([(true, helperWords)])
     private static let urgency = SpeechIndex([(true, ["现在就", "现在", "马上", "立即", "立刻", "紧急", "赶紧"])])
     private static let qualifier = SpeechIndex([(true, [
         "当前", "这次", "本次", "这个", "这项", "这一项", "这一个", "刚才", "手头", "正在执行", "正在进行"

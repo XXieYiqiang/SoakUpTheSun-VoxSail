@@ -84,43 +84,53 @@ struct BrowserClause {
     let browser: BrowserSearch.Browser?
     let genericBrowser: Bool
     let query: String
-    private static let preface = #"(?:ok|好的?|请|麻烦|你|帮我|帮忙|给我|先|现在|直接|赶紧|快点|去|[,，]|\s){0,14}"#
-    private static let link = #"(?:然后再?|并且|接着|接下来|顺便|再|并|之后)"#
-    // Share the qualifiers of a spoken launch and a browser-scoped
-    // search. Keep them outside the app capture so they never enter a URL.
-    static let appQualifier = #"\s*(?:一下|一个)?\s*(?:我的|我(?=浏览器))?\s*"#
-    private static let name = appQualifier + #"(默认浏览器|浏览器|Safari(?:浏览器)?|苹果浏览器|Google\s*Chrome|Chrome|谷歌浏览器|Edge|微软浏览器|Firefox|火狐(?:浏览器)?)"#
-    private static let launch = #"(?:打开|启动|切换到|切到)"#
-    private static let scope = #"(?:打开|启动|切换到|切到|用|使用|在)?"# + name + #"\s*(?:里|中|上|吧|后)?\s*[,，。]?\s*"#
-    private static let search = #"(?:搜索|搜一搜|搜)(?:一下)?\s*([^\n]{1,100})"#
+    private static let lookup = SpeechIndex([(true, ["搜索","搜一搜","搜"])])
+
+    // Only a complete browser scope and a literal query are eligible.
+    // A site, field, or additional instruction needs the whole screen.
+    private static func search(_ raw: String) -> (scope: String?, value: String)? {
+        let body = SpokenContinuation.commandBody(raw[...])
+        guard let start = body.firstIndex(of:"搜"),
+              let verb = lookup.match(body[start...]) else { return nil }
+        var term = body[verb.word.endIndex...]
+        if term.hasPrefix("一下") { term = term.dropFirst(2) }
+        let value = String(term).trimmed
+        if start == body.startIndex { return (nil,value) }
+        let prefix = String(body[..<start])
+        let boundary = SpeechSyntax(prefix).firstLink ?? prefix.endIndex
+        let suffix = prefix[boundary...]
+        if !suffix.isEmpty {
+            guard let link = SpeechLexicon.link.match(suffix),
+                  SpokenContinuation.commandBody(suffix[link.word.endIndex...]).isEmpty else { return nil }
+        }
+        let head = LiveRevision.rawHead(prefix[..<boundary])
+        if let browser = opening(head) { return (browser,value) }
+        var name = head
+        if let lead = ["使用","用","在"].first(where:name.hasPrefix) {
+            name = String(name.dropFirst(lead.count)).trimmed
+        }
+        if let tail = name.last, "里中上吧后".contains(tail) {
+            name = String(name.dropLast()).trimmed
+        }
+        if let browser = opening(name) { return (browser,value) }
+        guard BrowserSearch.Browser.exactName(name) != nil else { return nil }
+        return (name,value)
+    }
 
     /// A terminal app-only request has no visual target, even if the live
     /// model also supplied screen context. No query can be inferred here.
     static func opening(_ raw: String) -> String? {
-        guard (3...100).contains(raw.count), !raw.contains(where:\.isNewline),
-              !LocalIntent.isAsideOrRefusal(raw),
-              let match = raw.captures(preface + launch + name + #"\s*(?:吧|呀|啊)?[。！! \t]*"#),
-              BrowserSearch.Browser.exactName(match[1]) != nil else { return nil }
-        return match[1].trimmed
+        LiveOpening.exact(raw) { BrowserSearch.Browser.exactName($0) != nil }?.name
     }
 
     init?(_ raw: String) {
         guard (3...180).contains(raw.count), SpokenSubject(raw)?.location == nil, !raw.contains(where:\.isNewline),
               !Boundary.sensitive(raw), !LocalIntent.isAsideOrRefusal(raw) else { return nil }
         let text = raw.trimmingCharacters(in:CharacterSet(charactersIn:"。！! \t"))
-        let tail = Self.link + "?" + Self.preface + Self.search
-        let value: String
-        if let m = text.captures(Self.preface + Self.scope + tail),
-           let browser = BrowserSearch.Browser.exactName(m[1]) {
-            self.browser = browser
-            genericBrowser = m[1].normalized == "浏览器"
-            value = m[2]
-        } else if let m = text.captures(tail) ?? text.captures(Self.preface + Self.link + Self.preface + Self.search) {
-            browser = nil
-            genericBrowser = true
-            value = m[1]
-        } else { return nil }
-        let term = value.trimmed.unquoted
+        guard let match = Self.search(text) else { return nil }
+        browser = match.scope.flatMap(BrowserSearch.Browser.exactName)
+        genericBrowser = match.scope == nil || match.scope?.normalized == "浏览器"
+        let term = match.value.unquoted
         let key = term.normalized
         guard !key.isEmpty, term.count <= 96, !ScreenReference.isPosition(term),
               !["一下","一","一搜","索","按钮","框","栏","它","他","她","这个","那个","结果","内容","页面","关键词"].contains(key),
@@ -129,7 +139,8 @@ struct BrowserClause {
                            "刚才","之前","上次","屏幕","这里","那里","当前","剪贴板","第一个","最后一个","我的",
                            "按钮","搜索框","密码","口令","密钥","验证码","链接","说的","顺带","并打开","再开","再去","再进","再选","再按","并点","并选","再访问","再播放","上面","下面","这个","那个","一下子","快一点","快点","可以吗","好吗"]),
               !["吗","呢","吧","呀","一下","的时候","再","然后"].contains(where:key.hasSuffix),
-              term.captures(#"[\p{L}\p{N}][\p{L}\p{N} +#._-]{0,95}"#) != nil else { return nil }
+              term.first.map({ $0.isLetter || $0.isNumber }) == true,
+              term.allSatisfy({ $0.isLetter || $0.isNumber || " +#._-".contains($0) }) else { return nil }
         query = term
     }
 
@@ -166,9 +177,8 @@ struct BrowserClause {
         guard !value.isEmpty, value.count <= 150, !value.contains(where:\.isNewline),
               !value.hasAny(["再搜","再查","重新","再来","另外","重搜","换成","不要","别搜","不是"]),
               !LiveRevision.literal(value), !ConversationCue.hasReplacement(value),
-              let m = value.captures(#"(?:请|你|帮我|给我|麻烦|现在|快点|\s){0,8}(?:搜索|搜一搜|搜)(?:一下)?\s*(.*)"#)
-        else { return .unrelated }
-        let word = m[1].trimmed
+              let request = Self.search(value), request.scope == nil else { return .unrelated }
+        let word = request.value
         if word == query { return .same }
         if word.count == query.count + 1, word.hasPrefix(query),
            let end = word.last, "啊呀吧嘛".contains(end) { return .same }

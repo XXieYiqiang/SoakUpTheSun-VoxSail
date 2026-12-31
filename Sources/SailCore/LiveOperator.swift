@@ -192,13 +192,12 @@ public struct LiveOperator {
     }
     package func canPrepareScreen(_ text:String, for number:Int) -> Bool {
         guard draftForLook(number) == words, committed.isEmpty, speech.waiting != nil,
-              LiveOpening.namedDestination(text) == nil, !SpeechSyntax(text).negative,
+              !SpeechSyntax(text).negative,
               !SpokenContinuation.previewMissingQualifier(text) else { return false }
         let reading = SpeechDecision.Reading(text,context:.init())
-        guard reading.canRevisit else { return false }
-        return reading.scope == .reversible || ScreenReference.needsScreen(text)
-            || ScreenReference.requestsAnnotation(text) || ClickAlignment.exactControl(text) != nil
-            || SpokenContinuation.suppliesSelection(text)
+        // An addressed utterance can fund a read-only draft. A local
+        // recognizer is needed only to take a shortcut, never to ask Terra.
+        return reading.plannerCandidate || (reading.canRevisit && reading.scope == .reversible)
     }
     private var lastInput: ContinuousClock.Instant?
     private var heardAt: SpeechDecision.Progress?
@@ -234,9 +233,8 @@ public struct LiveOperator {
     /// clause. Unjudged text and corrections keep the normal safety window.
     package var canReviewEarly: Bool {
         guard ready, !closed, !quiet, speech.canReviewEarly, !LiveRevision.hasFollowup(words) else { return false }
-        let request = words.normalized
-        guard !request.hasAny(["点击", "点按", "打开", "切换", "关闭", "执行", "发送", "取消", "提交", "删除"]) else { return false }
-        return request.captures(#"(?:请你?|麻烦你?|帮我|先|再|现在|[,，]){0,5}(?:比较|查看|读屏|圈出|指出|标出|查找)[^，,；;。！!]*[。！!]+"#) != nil
+        return words.trimmed.last.map { "。！!".contains($0) } == true &&
+            ViewRequirement(words)?.singleScreen == true
     }
     private let decisions: Bool
     // A negotiated connection starts with its own vocabulary. A compatible
@@ -274,6 +272,11 @@ public struct LiveOperator {
     public var awaitingVerdict: Bool { speech.id != nil }
     package var collectingFragment: Bool { speech.collecting || envelope.awaitingCoverage }
     package var hasAssessment: Bool { speech.assessed || prefixDecision != nil || focusRevision != nil }
+    package var draftPlanFirst: Bool? {
+        guard ready, !closed, !envelope.awaitingCoverage, speech.id?.turn == turn,
+              speech.id?.revision == revision, directed == words else { return nil }
+        return speech.assessedPlan
+    }
     public static let speechLimit = 8000
     public static let chatterLifetime = Duration.seconds(8)
 
@@ -901,7 +904,8 @@ public struct LiveOperator {
         guard latest != nil || (!same && speech.collecting && revision > anchor.revision) else { return .none }
         let first: String
         if same {
-            guard let usable = speech.spokenStart(words), usable == anchor.span else { return .none }
+            guard anchor.revision == revision, anchor.words.utf8.elementsEqual(words.utf8),
+                  let usable = speech.spokenStart(words), usable == anchor.span else { return .none }
             switch usable {
             case .whole:
                 return admitted(think:plan, proactive:anchor.heard)
@@ -1382,7 +1386,7 @@ public struct LiveOperator {
                     repairLink = (owner,cue)
                 }
                 if let prefix = resumeSpelling.requestPrefix, !quiet, age < .seconds(1),
-                   SpokenContinuation.completesRequestPrefix(delta, gap: mediaGap) {
+                   SpokenContinuation.completesRequestPrefix(prefix, with:delta, gap:mediaGap) {
                     words = prefix
                 } else if let subject = resumeSpelling.possibleSubject, let mediaGap, mediaGap <= 400,
                    SpokenContinuation.beginsAdjustment(delta) {

@@ -48,6 +48,9 @@ public enum DuplexStatus: Sendable {
     public var localObservation: ((UUID, Int, TravelPhase, Snapshot, Bool) -> Void)?
     public var localInsight: ((UUID, Int, TravelPhase, String) -> Void)?
     public private(set) var needsPlanning = false
+    // The provisional route belongs to one transcript revision. Keep it
+    // separate from the effort already committed to the active task.
+    package var draftNeedsPlanning: Bool { stream?.draftPlanFirst ?? needsPlanning }
     public var speechTurn: Int { conversation?.turn ?? 0 }
     package func resolvingSelection(_ text:String) -> String {
         stream?.resolvingSelection(text) ?? text

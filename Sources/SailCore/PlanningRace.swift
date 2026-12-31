@@ -352,22 +352,20 @@ extension Proposal {
             turn == other.turn && think == other.think && goal.utf8.elementsEqual(other.goal.utf8)
         }
 
-        // Only changes scheduling. A spelling never inherits permission,
-        // a target or a response from the shorter observation.
+        // Coalesce refinements of an existing observation. Never infer
+        // whether a request is read-only from individual words in its title.
         func extendsObservation(_ previous:Request) -> Bool {
             guard let turn, previous.turn == turn, previous.think == think,
                   previous.goal.count <= 180, goal.utf8.starts(with:previous.goal.utf8),
-                  !LiveRevision.literal(goal), !goal.contains(where:\.isNewline),
-                  previous.goal.hasAny(["查看","看看","看一下","找一下","查找","对比","比较","找出","标出","圈出","检查","定位"]),
-                  !goal.hasAny(["关闭","打开","点击","按下","选择","删除","修改","切换","输入","搜索","保存","发送","提交","移动","滚动","拖动"])
-            else { return false }
+                  !goal.contains(where:\.isNewline), !LiveRevision.literal(goal),
+                  !Boundary.sensitive(goal), !ConversationCue.cutsLiveInput(goal),
+                  !ConversationCue.hasReplacement(goal) else { return false }
             let growth = String(goal.dropFirst(previous.goal.count)).trimmed
-            if ExecutionFeatures.prepareFields, let view = ViewRequirement(goal), view.mark || view.comparison,
-               growth.count <= 20, growth.allSatisfy({ $0.isLetter || $0.isNumber }),
-               !growth.hasAny(SpeechLexicon.brakes + SpeechLexicon.links + SpeechLexicon.commands),
-               !ConversationCue.cutsLiveInput(goal), !ConversationCue.hasReplacement(goal) { return true }
-            return (1...2).contains(growth.count) && growth.allSatisfy(\.isLetter) &&
-                !SpeechLexicon.command.begins(growth) && !SpeechLexicon.link.begins(growth)
+            guard (1...20).contains(growth.count), growth.allSatisfy({ $0.isLetter || $0.isNumber }),
+                  !SpeechLexicon.link.begins(growth), !SpeechLexicon.command.begins(growth),
+                  let view = ViewRequirement(goal), view.singleScreen,
+                  let prior = ViewRequirement(previous.goal), prior.scope == view.scope else { return false }
+            return growth.count <= 2 || (ExecutionFeatures.prepareFields && (view.mark || view.comparison))
         }
 
         // Admission can represent an additional spoken turn either as an
@@ -464,7 +462,8 @@ extension Proposal {
         // per syllable. An independent clause or correction never waits here.
         let subjectGrowing = sameTurn && SpokenSubject.changing(goal,after:earlier.goal)
         let query = subjectGrowing || (extending && PlanningFocus.Search(tail) != nil)
-        joiningArgument = (extending || subjectGrowing) && (query || (speaking && !wasJoining && !request.extendsObservation(earlier)
+        let observing = speaking && !jobs.isEmpty && request.extendsObservation(earlier)
+        joiningArgument = (extending || subjectGrowing) && (query || (speaking && !wasJoining && !observing
             && growth.count <= 5 && growth.allSatisfy { $0.isLetter || $0.isNumber }
             && !SpeechLexicon.command.begins(growth) && !SpeechLexicon.link.begins(growth)))
         if let kept = retained, speaking, sameTurn,
@@ -513,7 +512,7 @@ extension Proposal {
             let now = ContinuousClock.now
             let first = deferredSince ?? now
             deferredSince = first
-            joiningObservation = speaking && !jobs.isEmpty && request.extendsObservation(earlier)
+            joiningObservation = observing
             let maximum = first.advanced(by:.milliseconds(480))
             let due = joiningObservation ? maximum : min(maximum,now.advanced(by:.milliseconds(150)))
             scheduleFlush(at:due)

@@ -70,7 +70,6 @@ struct SpeechDecision {
         let closedClause: Bool
         let viewport: Bool
         let refining: Bool
-        private let hasRequest: Bool
         private let short: Bool
 
         init(_ text: String, context: Context) {
@@ -99,10 +98,6 @@ struct SpeechDecision {
             // A named document or a location can be useful context for the
             // next burst. A clock tick cannot supply its missing predicate.
             viewport = !sensitive && SpeechSyntax.viewportTail(request)
-            hasRequest = viewport || answer || refining || SpeechLexicon.command.begins(key) ||
-                key.hasAny(["帮我", "请你", "找出", "找到", "对比", "比较", "查看", "检查", "读屏",
-                            "圈出", "标出", "指出", "滚动", "打开", "搜索", "查找", "筛选", "点击", "定位",
-                            "多少", "哪一个", "在哪", "是什么", "检索", "搜查", "搜一下", "查一下", "搜一搜"])
             if viewport && !LiveRevision.hasFollowup(request) && !LiveRevision.literal(text) {
                 scope = .reversible
             } else if meaning == .control(.dismiss) || meaning == .control(.recall) {
@@ -117,9 +112,10 @@ struct SpeechDecision {
             } else if sensitive || !meaning.previewable || LiveRevision.literal(text) ||
                         key.hasAny(["撤销", "重做", "回车", "按下", "剪切", "关闭窗口", "保存", "拖动", "下载"]) {
                 scope = .explicit
-            } else if SpokenContinuation.opensSearchField(text) || LiveCommand.navigation(text) != nil ||
-                        key.hasAny(["查看", "查找", "比较", "看看", "读屏", "圈出", "标出", "滚动", "指出"]) ||
-                        destination != nil {
+            } else if (destination != nil && LiveOpening.match(request,names:context.applicationNames) != nil) ||
+                        SpokenContinuation.opensSearchField(text) ||
+                        LiveCommand.navigation(text) != nil || ViewRequirement(text) != nil ||
+                        SpokenSubject(text)?.isLookup == true {
                 scope = .reversible
             } else {
                 scope = .ordinary
@@ -150,8 +146,23 @@ struct SpeechDecision {
             }
         }
 
+        // An exact local shortcut needs independent evidence. A model's
+        // assessment of a whole utterance cannot authorize a shorter prefix.
         var canRevisit: Bool {
-            !forbidden && !preamble && !needsObject && scope != .explicit && (scope == .reversible || hasRequest)
+            !forbidden && !preamble && !needsObject && (answer || scope == .reversible)
+        }
+
+        // A normal request has no required verb or language. Model intent
+        // must still be correlated with this exact spelling before admission.
+        var plannerCandidate: Bool {
+            meaning == .request && scope == .ordinary && !short && !preamble &&
+                !needsObject && !refining && !sensitive
+        }
+
+        func canReview(_ signal: LiveDecision.Speech) -> Bool {
+            if canRevisit { return true }
+            return plannerCandidate && signal.vocabulary == .current &&
+                (signal.stage == .ready || signal.stage == .needsPlan)
         }
     }
 
@@ -224,8 +235,8 @@ struct SpeechDecision {
             // low stand-alone actionability because its noun came earlier.
             return liveHandoff || signal.scores.actionable >= Self.openingFloor
         }
-        return liveHandoff && reading.scope == .reversible && reading.canRevisit &&
-            !unstable && signal.scores.actionable >= Self.openingFloor
+        return liveHandoff && reading.canReview(signal) && !unstable &&
+            signal.scores.actionable >= Self.openingFloor
     }
 
     func canFinishArgument(_ text:String, after head:String) -> Bool {
@@ -255,7 +266,7 @@ struct SpeechDecision {
         let score = signal.scores.actionable
         guard score >= Self.openingFloor else { return false }
         if score >= Self.audienceFloor || reading.answer { return true }
-        guard reading.canRevisit, source.context.task == context.task, source.context.step == context.step else {
+        guard reading.canReview(signal), source.context.task == context.task, source.context.step == context.step else {
             return false
         }
         // A self-contained reversible opening may proceed immediately.
@@ -282,21 +293,7 @@ struct SpeechDecision {
         if source.extending, let owner = source.context.task,
            context.task != owner || context.step < source.context.step { return .decline }
         if reading.needsObject || reading.preamble || (reading.refining && !source.sentenceEnd) { return .prepare }
-        if source.varyingObject, !source.sentenceEnd, reading.canRevisit { return .prepare }
-        // A complete application name has independent local corroboration.
-        // Do not extend this to arbitrary desktop coordinates or guess the
-        // rest of an app name. A new clause is adjudicated on its own.
-        if signal.vocabulary == .current, signal.stage == .ready, !signal.planFirst,
-           signal.scores.addressed >= 0.8, signal.scores.actionable > 0,
-           signal.scores.actionable < Self.openingFloor, !source.extending, !unstable,
-           !reading.continuation, reading.scope == .reversible, reading.canRevisit,
-           context.stillOwns(source.context), context.step == source.context.step,
-           let match = LiveOpening.match(text, names:context.applicationNames),
-           match.prefix == text.trimmed,
-           source.context.applicationNames.contains(match.name.normalized),
-           !context.applicationNames.contains(where:{ $0 != match.name.normalized && $0.hasPrefix(match.name.normalized) }) {
-            return .admit(plan:false)
-        }
+        if source.varyingObject, !source.sentenceEnd, reading.canReview(signal) { return .prepare }
         // A later receipt can change what a pronoun refers to. A weak
         // continuation may not move a target from one step to another.
         if reading.continuation || source.extending, source.context.task != nil,
@@ -315,7 +312,7 @@ struct SpeechDecision {
         case .ordinary:
             let settled = source.punctuated || !unstable
             let sameGoal = source.context.task == context.task && source.context.step <= context.step
-            let clear = settled && sameGoal && reading.canRevisit
+            let clear = settled && sameGoal && reading.canReview(signal)
             sufficient = signal.scores.actionable >= (clear ? Self.openingFloor : Self.audienceFloor)
         }
         guard sufficient, corroborated(signal,reading,source) else { return .prepare }
@@ -395,13 +392,13 @@ struct SpeechDecision {
         guard let source, source.context.task == context.task else { return nil }
         let reading: Reading
         if case .directed(_, let signal, let known) = state {
-            guard corroborated(signal,known,source) else { return nil }
+            guard known.canReview(signal), corroborated(signal,known,source) else { return nil }
             reading = known
         } else { reading = Reading(words,context:context) }
         guard reading.belongs(to:context,since:source.context), !reading.forbidden,
               !reading.preamble else { return nil }
         if reading.answer { return .answer }
-        guard reading.canRevisit || spokenStart(words) != nil else { return nil }
+        if !assessed, !reading.canRevisit, spokenStart(words) == nil { return nil }
         if extending || source.extending || reading.continuation {
             guard source.context.step == context.step else { return nil }
             return .continuation
@@ -424,7 +421,9 @@ struct SpeechDecision {
             guard canClaimPrefix(first,reversibleOnly:true) else { return nil }
             return .opening(first)
         }
-        guard reading.canRevisit else { return nil }
+        // This only records the candidate span. A matching Live speech
+        // handoff (never a page event or timeout) must still claim it.
+        guard reading.canRevisit || reading.plannerCandidate else { return nil }
         return .whole
     }
     var waiting: String? {
@@ -461,7 +460,7 @@ struct SpeechDecision {
               signal.vocabulary == .legacy || !signal.planFirst, corroborated(signal,reading,source),
               stable(source, reading, paused: false), !reading.forbidden, !reading.preamble,
               reading.scope != .explicit else { return false }
-        return reading.canRevisit || reading.scope == .reversible
+        return reading.scope == .reversible
     }
 
     /// The query can still be missing when both directed speech and the
@@ -624,7 +623,7 @@ struct SpeechDecision {
             // A route choice has no replacement probability for a known
             // weak, explicit action. Keep that spelling inert.
             if case .directed(_, let signal, let known) = state {
-                guard known.canRevisit, corroborated(signal,known,source),
+                guard known.canReview(signal), corroborated(signal,known,source),
                       signal.vocabulary == .legacy || !signal.planFirst || plan else { return .none }
             }
             let reading = Reading(text, context: context)
@@ -638,7 +637,7 @@ struct SpeechDecision {
                       reading.belongs(to:context,since:held.context) else { return .none }
                 return .admit(plan:plan)
             }
-            guard case .directed(let source, let signal, let reading) = state, reading.canRevisit,
+            guard case .directed(let source, let signal, let reading) = state, reading.canReview(signal),
                   stable(source, reading, paused: paused),
                   corroborated(signal,reading,source,paused:paused) else { return .none }
             return .admit(plan: signal.planFirst && (paused || signal.vocabulary == .current))
