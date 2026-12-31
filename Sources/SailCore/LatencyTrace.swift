@@ -22,6 +22,7 @@ public enum LatencyStage: String, Codable, Sendable, CaseIterable {
     case backupArmed, backupSkipped, backupWon, revisionBatch, focusReused, entryRetained, goalReduced
     case scopePrevented, evidenceRead, evidenceKept, targetRebound, methodExhausted
     case inputVerified, resultChecked, scrollProgress, annotationMounted
+    case firstVisibleEffect, dispatchReceipt, scrollRetarget, scrollAdjusted, planJoined, tailProtected
     case run, planning, observation, preflight, dispatch, settling, replayBlocked
 
     public var belongsToCall: Bool {
@@ -130,7 +131,7 @@ public struct LatencySummary: Identifiable, Sendable {
 
     public static func recent(_ samples: [LatencySample]) -> [Self] {
         let stages: [LatencyStage] = [
-            .callLink, .onsetToText, .textToHandoff, .decision, .handoffToAction, .onsetToAction,
+            .callLink, .onsetToText, .textToHandoff, .decision, .handoffToAction, .onsetToAction, .firstVisibleEffect,
             .packetBuild, .requestQueue, .requestBuild, .socketOpen, .handshakeWait, .writeToEvent, .socketRTT, .socketWrite, .requestWait,
             .firstEvent, .eventToContent, .contentToStep, .firstStep,
             .preflight, .dispatch, .settling

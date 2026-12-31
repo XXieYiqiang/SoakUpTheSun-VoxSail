@@ -325,6 +325,9 @@ package enum CursorFeedback {
             try move(p)
             try await delay(36)
             try ensurePosition(p)
+            try beforeFirstPress?(p)
+            try check()
+            try ensurePosition(p)
             guard
                 let wheel = CGEvent(
                     scrollWheelEvent2Source: source, units: .line, wheelCount: 1,

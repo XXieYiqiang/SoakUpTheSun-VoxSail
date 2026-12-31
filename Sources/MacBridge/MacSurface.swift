@@ -482,9 +482,8 @@ import SailCore
             else { throw SailError("浏览器已切换，未发送窗口或标签页快捷键。") }
         }
         if case .scroll(let amount, nil) = effective {
-            let current = SystemView.mouse
-            let spot = monitor.bounds.contains(current) ? monitor.normalized(current) : Spot(0.5, 0.5)
-            effective = .scroll(amount, spot)
+            guard let anchor = verified.scrollAnchor else { throw SailError("未找到可滚动的窗口区域。") }
+            effective = .scroll(amount, anchor)
         }
         // A desktop frame has no keyboard recipient. Resolve visible pointer
         // targets on the shared monitor; observe again after activation.
@@ -645,6 +644,27 @@ import SailCore
             let latest = SystemView.mouse
             guard hardwareIsIdle, hypot(latest.x-q.x,latest.y-q.y) < 2 else {
                 throw SailError("核对控件时你已接管鼠标，未发送点击。")
+            }
+        }
+        if case .scroll(let lines,let spot?) = effective, !desktop, desktopTarget == nil {
+            let point = monitor.position(spot)
+            let original = ScrollContainer.probe(point,in:expected)
+            onArrival = { position in
+                // Hover can create a preview or switch the hit-tested pane.
+                let actual = ScrollContainer.probe(position,in:expected)
+                if let original {
+                    guard let actual, CFEqual(actual.element,original.element),
+                          AccessibilityProbe.sameFrame(actual.bounds,original.bounds) else {
+                        throw SailError("鼠标到达后滚动区域已变化，未发送滚轮。")
+                    }
+                }
+                try actual?.bind(InputMoment.current,monitor:monitor,lines:lines)
+                let rows = SystemView.windows(browser:expected.process)
+                let (front,box) = SystemView.current(visibleWindows:rows)
+                guard front.sameWindow(as:expected), !front.secure, box == verified.windowBounds,
+                      SystemView.eventWindow(at:position) == expected.window,
+                      verified.browserTitleID.map({ SystemView.browserTitleID(of:front,in:rows) == $0 }) ?? true
+                else { throw SailError("接收滚动的窗口或页面已切换，未发送滚轮。") }
             }
         }
         var lastCheck = -Double.infinity

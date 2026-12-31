@@ -558,6 +558,22 @@ extension Proposal {
             LatencyTrace.record(.revisionBatch,LatencyTrace.ms(since:start),task:batchTask,kind:.visual)
         }
         joiningArgument = false
+        // Quiet closes the argument batch, but a valid locator can already
+        // be in flight. Its original deadline never moves with new audio.
+        if let live = order.last(where: {
+            jobs[$0.id] != nil && streams[$0.id]?.superseded != true &&
+            PlanningFocus.fieldExtension(request.goal,after:$0.request.goal) &&
+            Self.reusable($0.request,for:request)
+        }), live.request.turn == request.turn, request.turn != nil {
+            let limit = live.started + Self.prefixLifetime
+            if limit > .now {
+                for entry in order where entry.id != live.id { retire(entry.id) }
+                joiningObservation = true
+                LatencyTrace.record(.planJoined,task:batchTask,kind:.visual)
+                scheduleFlush(at:limit)
+                return
+            }
+        }
         // Only one older producer can contribute the independent first
         // action. Prefer a claimed action, otherwise the most recent useful
         // producer. Its original start bounds how long it can compete with

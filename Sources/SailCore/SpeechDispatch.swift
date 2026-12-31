@@ -15,9 +15,14 @@ import Foundation
         }
     }
 
+    package var scrollPane: Patch?
+    package var readDisplacement: (@MainActor () -> Double?)?
+    var onFirst: ((TimeInterval) -> Void)?
     package func note(_ kind: Kind, at time: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         guard first == nil, time.isFinite, time >= 0 else { return }
         first = (time,kind)
+        onFirst?(time)
+        onFirst = nil
     }
 }
 

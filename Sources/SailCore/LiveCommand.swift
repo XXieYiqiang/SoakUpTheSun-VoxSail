@@ -171,6 +171,9 @@ package struct LiveCommand {
     }
 
     private static func scrolling(_ words: String) -> Instruction? {
+        if let move = SpeechSyntax.ViewportStep(words), !move.hasContext {
+            return .doAction(.scroll(move.defaultLines,nil))
+        }
         guard let command = standalone(words), command.hasAny(["滚", "滑", "翻", "scroll"]),
               let steps = try? Commands.parse(command), steps.count == 1,
               case .direct(let step) = steps[0], case .scroll(let lines,nil) = step.action,

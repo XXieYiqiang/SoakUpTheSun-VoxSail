@@ -16,6 +16,38 @@ struct ViewRequirement: Sendable, Equatable {
     private static let ranks = ["最多","最少","最高","最低","最贵","最便宜","最大","最小","最短","最长","最早","最晚","最新","最热","最冷","最受欢迎","排名第一","排第一","第二高","第二低","第几名","最高分","比较","对比","哪个更","highest","lowest","largest","cheapest","mostviewed"]
     private static let navigation = ["点击","进入","打开","点开","跳转","输入","发送","搜索","搜一下","搜一搜","关闭","切换","切到","改成","排序为","滚动","翻页","拖动","拉到","下载","删除","播放一下"]
     private static let requests = ["哪","找出","找到","看看","选出","指出","请问","帮我看","告诉我","比较","对比","识别","列出","排序里","这一页","当前页","屏幕上","当前位置","可见","这一屏","列表中","这些","这里","which","showme"]
+    // A complete visible comparison can be referenced by a following
+    // annotation. Never import a prior navigation step or a quoted value.
+    static func standaloneComparison(_ text:String) -> Bool {
+        guard text.count <= 128, !text.hasAny(navigation + SpeechLexicon.brakes),
+              !text.hasAny(["不","别","如果","假如","假设","举例","比如","例如","或者","还是","举个","仅供"]),
+              !LiveRevision.literal(text), !LocalIntent.isAsideOrRefusal(text),
+              let view = ViewRequirement(text), view.singleScreen, view.comparison, !view.mark else { return false }
+        let question = SpokenContinuation.afterLead(text)
+        return question.captures(#"(?:看看|看一下|找出|选出|找一下|比较|对比|告诉我|查看)?(?:哪一?[个项条家款部行种]|谁|什么)[\p{Han}a-z0-9]{0,18}(?:最|更)(?:高|低|大|小|多|少|长|短|早|晚|贵|便宜)(?:的|呢|啊)?(?:[,，]?在?(?:这|这一|当前|本)?(?:页|屏|页面|屏幕|列表)(?:里面|上|中|内|里)?)?"#) != nil
+    }
+
+    // The question opener may have been classified as an incomplete
+    // utterance. A metric and its ordering are data, not authorization.
+    // Only carry a single, fully parsed field, never a free-form prefix.
+    static func annotationSubject(_ text:String) -> String? {
+        if standaloneComparison(text) { return text }
+        guard text.count <= 96, !LiveRevision.literal(text), !Boundary.sensitive(text),
+              let order = MetricOrder(text), order.rank == 1 else { return nil }
+        let key = SpokenContinuation.afterLead(text)
+        let fields = order.field.labels.filter { $0.count > 1 }
+            .map { NSRegularExpression.escapedPattern(for:$0) }.joined(separator:"|")
+        // A cut can fall anywhere inside the question opener. Keep
+        // only a metric, order and scope. Do not infer a missing metric.
+        guard !key.hasAny(navigation + SpeechLexicon.brakes),
+              !key.hasAny(["不","别","如果","假如","假设","例如","比如","举例","或者","还是","除了","他说","她说","叫他"]) else { return nil }
+        let prefix = #"(?:看一下|看看|一下|看|下|找出|选出|找一下|查看|告诉我|指出|出)?[,]?(?:哪?一?[个项条款家种部行]|谁)?(?:视频|产品|商品|选项|条目)?的?[,]?"#
+        let ranking = #"(?:是|为)?最(?:高|低|多|少|大|小|早|新|长|短|便宜|贵)的?(?:呢|啊|呀)?"#
+        let scope = #"(?:[,]?在?(?:这一?个?|当前|本)?(?:页|屏|页面|屏幕|列表)(?:里面|里边|上面|上|中|内|里)?)?"#
+        let pattern = prefix + "((?:" + fields + ")" + ranking + scope + ")"
+        return key.captures(pattern)?[1]
+    }
+
     private static func requestedSort(_ text: String) -> String? {
         guard !text.hasAny(["不要","不许","别","没让","不准","不用","禁止","不切"]) else { return nil }
         return text.captures(#".*?(?:切换到|切到|改成|点击|点一下|按)(.{1,18}?)(?:排序|排列|然后|再圈|之后|再找|,|，).*"#)?[1]

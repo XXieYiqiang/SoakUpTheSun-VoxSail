@@ -14,11 +14,14 @@ struct WorkspaceTools: OptionSet, Hashable, Sendable {
         let frame = context.scene
         let focus = frame.focus
         guard context.trip.mode == .automatic, !context.trip.inspectionOnly, !context.trip.planFirst,
-              !context.duringSpeech, !context.verifyReceiptOnly, context.markReview == nil,
+              !context.verifyReceiptOnly, context.markReview == nil,
               context.crop == nil, context.recalled == nil, context.comparison.isEmpty,
               frame.image != nil, focus.process > 0, focus.window != 0, !focus.isDesktop,
               !focus.secure, !Boundary.restricted(focus.bundle),
               let bounds = frame.windowBounds, frame.monitor.bounds.intersects(bounds) else { return [] }
+        // A locator can be prepared before the utterance is closed. Tab
+        // and workspace mutations still require the final request.
+        if context.duringSpeech { return [.control] }
         var tools: Self = [.control]
         if context.trip.steps.isEmpty, let command = WorkspaceCommand(context.trip.goal) {
             // The request builder does not have the machine's app list. Named

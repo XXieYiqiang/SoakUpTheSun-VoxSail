@@ -49,6 +49,9 @@ public enum DuplexStatus: Sendable {
     public var localInsight: ((UUID, Int, TravelPhase, String) -> Void)?
     public private(set) var needsPlanning = false
     public var speechTurn: Int { conversation?.turn ?? 0 }
+    package func resolvingSelection(_ text:String) -> String {
+        stream?.resolvingSelection(text) ?? text
+    }
     package var collectingArgument:Bool { stream?.argumentInterval != nil }
     public var awaitingDecision: Bool { conversation?.awaitingDecision == true }
     package var speechTraceID: ((Int) -> UUID?)?
@@ -851,21 +854,23 @@ public enum DuplexStatus: Sendable {
                         lastInspection = words
                         localInspection?(words)
                     }
-                    // Release only the presentation/completion wait. Keep
-                    // the actual verdict alive for the same utterance.
-                    localSpeechReviewed?(turn)
+                    if stream?.unreviewedTail == true {
+                        LatencyTrace.record(.tailProtected,task:id)
+                    } else {
+                        localSpeechReviewed?(turn)
+                    }
                 }
                 let expiry: Duration = stream == nil ? .milliseconds(3900) : LiveOperator.chatterLifetime
                 do { try await Task.sleep(until:start.advanced(by:expiry),clock:.continuous) }
                 catch { return }
-                guard generation == run, speechTurn == turn else { return }
-                if awaitingDecision {
-                    // Keep a late verdict alive while a previously directed
-                    // clause is still making progress on this task.
-                    if let (_,_,phase) = lastTask, phase.active, stream?.awaitingVerdict == true { return }
+                guard generation == run, speechTurn == turn, state == .sharing, !voiceContinues else { return }
+                if awaitingDecision || stream?.waitingForRepair == true {
+                    // Expiry may withdraw pending work, never authorize input.
+                    let admitted = awaitingDecision
                     stream?.invalidate()
                     omni?.invalidate()
-                    forward(.expireRevision(turn))
+                    if admitted { forward(.expireRevision(turn)) }
+                    else { localEffect?(.revisionExpired) }
                     return
                 }
                 guard conversation?.hasAdmission != true else { return }

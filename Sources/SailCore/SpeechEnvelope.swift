@@ -93,13 +93,22 @@ struct SpeechEnvelope {
               let current = fragments.last, current.source == source, current.assessedThrough == totalBytes,
               let start = fragments.firstIndex(where:{ $0.revision == gap.first }),
               fragments[start...].allSatisfy({ $0.source != nil && $0.revision == $0.previous + 1 }),
-              raw.utf8.elementsEqual(spelling.utf8), !gap.head.isEmpty,
+              raw.utf8.elementsEqual(spelling.utf8),
               spelling.utf8.starts(with:gap.head.utf8), !SpokenSubject.restrictedSpelling(spelling),
               !LiveRevision.literal(spelling), SpeechAct(spelling) == .request,
               !SpokenContinuation.needsObject(spelling),
               !LocalIntent.isAsideOrRefusal(spelling) else { return false }
         for (a,b) in zip(fragments[start...],fragments[(start+1)...]) {
             if let end = a.endMS, let next = b.startMS, next - end > SpeechRechecks.quietMS { return false }
+        }
+        // A delayed background result may arrive before any prefix was
+        // admitted. The *new* verdict must independently cover a complete
+        // single request. Keep other multi-clause gaps closed.
+        if gap.head.isEmpty || SpeechSyntax.viewportClause(spelling) {
+            guard accepted.isEmpty, signal.scores.addressed >= 0.90,
+                  SpeechSyntax.viewportClause(spelling) || ViewRequirement.standaloneComparison(spelling) else { return false }
+            self.gap = nil
+            return true
         }
         let tail = String(spelling.dropFirst(gap.head.count)).normalized.trimmingCharacters(in:.punctuationCharacters.subtracting(CharacterSet(charactersIn:"%％")))
         let addition = String(decoding:raw.utf8.suffix(current.bytes.count),as:UTF8.self)
@@ -122,6 +131,36 @@ struct SpeechEnvelope {
         guard comparison || quantity || lookup else { return false }
         self.gap = nil
         return true
+    }
+
+    // Repair a rolled-back draft only inside one contiguous media span.
+    // This supplies spelling, not a verdict. A later decision must still
+    // own the complete new revision, including its final syllable.
+    mutating func repeatedMotion(endingWith draft:String, progress:SpeechDecision.Progress) -> String? {
+        guard !missingSource, accepted.isEmpty, let last = fragments.last,
+              last.revision == revision, last.source != nil,
+              let clause = SpeechSyntax.reiteratedMotion(raw) else { return nil }
+        let start = totalBytes - clause.utf8.count
+        let span = fragments.drop(while: { $0.bytes.upperBound <= start })
+        guard let first = span.first, first.bytes.lowerBound <= start,
+              span.allSatisfy({ $0.source != nil && $0.stage != .background }),
+              zip(span,span.dropFirst()).allSatisfy({ a,b in
+                  guard let end = a.endMS, let begin = b.startMS else { return false }
+                  return b.revision == a.revision+1 && begin-end <= SpeechRechecks.quietMS
+              }) else { return nil }
+        if let gap {
+            // A refusal in an explanation cannot be repaired by joining
+            // text across it. A new, independent imperative may start
+            // strictly *after* the refused span. Drop the entire head.
+            guard gap.owner == progress, first.revision > gap.through,
+                  last.revision > gap.through, first.startMS != nil, last.endMS != nil else { return nil }
+            self.gap = nil
+        } else {
+            let rolledBack = clause.count > draft.trimmed.count && clause.hasSuffix(draft.trimmed)
+            guard rolledBack || (draft.trimmed == raw.trimmed &&
+                SpeechSyntax.repeatsOpeningMotion(raw,suffix:clause)) else { return nil }
+        }
+        return clause.trimmed
     }
 
     mutating func admit(_ spelling:String, owner:UUID?) {

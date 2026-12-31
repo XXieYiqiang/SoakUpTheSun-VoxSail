@@ -65,6 +65,135 @@ struct SpeechSyntax {
         return text
     }
 
+    // Full, bounded navigation clauses only. A bare direction can be
+    // the beginning of an object name or an answer to a question.
+    private static let motion = #"(滚动?|滑动?|翻)(?:一下|一点|一[页屏]|几行)?(?:吧|试试|看看)?"#
+    private static func viewportMotion(_ text:String) -> (verb:String, direction:Int)? {
+        let key = SpokenContinuation.afterLead(text)
+        let prefix = #"(?:(?:把|将)?(?:这个|当前|这块|这里)?(?:页面|列表|窗口|区域|内容)?)?(?:往|向)?([上下])"#
+        guard let parts = key.captures(prefix + motion) else { return nil }
+        return (parts[2], parts[1] == "上" ? 1 : -1)
+    }
+
+    static func viewportClause(_ text:String) -> Bool { viewportMotion(text) != nil }
+
+    // A complete, unquantified request owns its direction. An observation
+    // may locate a pane, but it cannot reverse the user's requested move.
+    // Reuse the same contract at dispatch and at receipt verification.
+    struct ViewportStep {
+        private let direction: Int
+        let hasContext: Bool
+        let canFinish: Bool
+        let repeated: Bool
+
+        init?(_ text:String) {
+            guard (2..<64).contains(text.count), !text.contains(where:\.isNewline),
+                  !text.hasAny(["一页","一屏","几行","一直","连续","多次","如果","是否","能不能","？","?","我说"]),
+                  !LiveRevision.literal(text), !Boundary.sensitive(text), !LocalIntent.isAsideOrRefusal(text)
+            else { return nil }
+            if let request = viewportMotion(text) {
+                direction = request.direction
+                hasContext = false
+                canFinish = true
+                repeated = false
+                return
+            }
+            // A transcript boundary can leave a descriptive clause in
+            // front of the gesture. Read direction from the final command
+            // only. Never use the prefix as permission to start an action.
+            let echo = reiteratedMotion(text)
+            let tail: String
+            if let echo {
+                tail = echo
+                direction = echo.contains("上") ? 1 : -1
+            } else {
+                guard let last = text.split(whereSeparator:{ edges.contains($0) }).last,
+                      last.startIndex > text.startIndex, let move = viewportMotion(String(last)),
+                      String(last).normalized.captures(#"(?:你|请你?|帮我|麻烦你)(?:再|先)?(?:向|往)[上下]"# + motion) != nil
+                else { return nil }
+                tail = String(text[last.startIndex...])
+                direction = move.direction
+            }
+            repeated = echo != nil
+            let prefix = String(text.dropLast(tail.count)).normalized.trimmingCharacters(in:SpeechLexicon.edge)
+            hasContext = !prefix.isEmpty
+            guard hasContext else { canFinish = true; return }
+            guard SpeechAct(text) == .request, !prefix.hasAny(SpeechLexicon.commands),
+                  !prefix.hasAny(SpeechLexicon.links + SpeechLexicon.brakes),
+                  !prefix.hasAny(["不","别","滑","翻","往","向","假设","比如","例如","说","让","或","改","换","找","选","删","支付","提交","发给","发送"])
+            else { return nil }
+            // Direction may be known even when there is more work left.
+            // Only an inert fragment can be closed by a movement receipt.
+            canFinish = prefix.captures(#"[\p{Han}]{0,16}(?:呢|啊|呀|吧|嘛|了|的)"#) != nil &&
+                !prefix.hasAny(["谁","哪","怎么","多少","什么","看","要","请","帮","把","到","能否","吗"]) &&
+                ViewRequirement(prefix) == nil && MetricOrder(prefix) == nil
+        }
+        var defaultLines: Int { direction * 6 }
+        func bounded(_ lines:Int) -> Int {
+            // A small relative move should retain enough overlapping content
+            // to verify displacement. Explicit distances use the normal parser.
+            lines == 0 ? defaultLines : direction * Int(min(lines.magnitude,8))
+        }
+        func matches(_ lines:Int) -> Bool { direction == lines.signum() }
+    }
+
+    static func satisfiedByScroll(_ text:String, lines:Int) -> Bool {
+        guard let step = ViewportStep(text) else { return false }
+        return step.canFinish && step.matches(lines)
+    }
+
+    // Repeated predicates are often split after the direction or even
+    // within the final particle. Require an explicit addressee, direction
+    // and a matching verb. Never guess the missing half of a command.
+    static func reiteratedMotion(_ input:String) -> String? {
+        guard (5...96).contains(input.count),
+              !input.hasAny(SpeechLexicon.brakes + ["别","不许","不想","不必","如果","假如","假设","比如","例如","举例","示范","这句话","这句","开玩笑","是否","能不能","？","?","说你","他说","她说","让你","输入","写入","复制","搜索","删除","打开","发给","提交","发送","点击","或者","还是","改成","换成","引号"]),
+              !LiveRevision.literal(input), !Boundary.sensitive(input),
+              !LocalIntent.isAsideOrRefusal(input) else { return nil }
+        let parts = input.split(whereSeparator:{ edges.contains($0) })
+        guard let last = parts.last else { return nil }
+        let start = last.startIndex
+        let prior = parts.dropLast().last?.startIndex ?? start
+        for index in [start,prior] {
+            // Return the original suffix. Media offsets are byte positions
+            // and must never refer to the normalized command.
+            let tail = String(input[index...])
+            let key = SpeechLexicon.controlSpelling(tail).normalized.trimmingCharacters(in:SpeechLexicon.edge)
+            guard let pair = key.captures(#"((?:你|请你?|帮我|麻烦你)(?:再|先)?(?:向|往)[上下]"# + motion + #")[,，]?"# + motion),
+                  pair[2].first == pair[3].first else { continue }
+            return tail
+        }
+        return nil
+    }
+
+    // When all deltas were directed, fold a repeated move only if the
+    // earlier request is the same single move. Explanations in the middle
+    // may not contain another direction, a sequence or an additional task.
+    static func repeatsOpeningMotion(_ input:String, suffix:String) -> Bool {
+        guard input.hasSuffix(suffix), input.count > suffix.count,
+              !input.hasAny(["一页","一屏","几行","一直","连续","多次","两次","两遍"]) else { return false }
+        let head = input.dropLast(suffix.count).split(whereSeparator:{ edges.contains($0) })
+            .map { SpokenContinuation.afterLead(String($0)) }.filter { !$0.isEmpty }
+        guard let first = head.first, let move = viewportMotion(first),
+              move.direction == (suffix.contains("上") ? 1 : -1), head.count <= 2 else { return false }
+        guard head.count == 2 else { return true }
+        let explanation = head[1]
+        return explanation.captures(#"(?:因为|可能|也许|估计|说不定|好像|感觉|我觉得)[\p{Han}a-z0-9]{1,24}"#) != nil &&
+            !explanation.hasAny(SpeechLexicon.links + ["往","向","帮","请","滑","滚","翻","找","选","圈","再","然后","改","换","打开","关","按","点"])
+    }
+
+    static func viewportTail(_ text:String) -> Bool {
+        guard !text.hasAny(SpeechLexicon.brakes + ["别","不许","如果","假如","举例","比如","例如","是否","能不能","？","?"]),
+              !LiveRevision.literal(text), let part = text.split(whereSeparator:{ edges.contains($0) }).last else { return false }
+        if viewportClause(String(part)) { return true }
+        // An echoed verb can finish a directional clause. It cannot supply
+        // a direction by itself or reach back across another object.
+        guard let echo = SpokenContinuation.afterLead(String(part)).captures(motion)?[1],
+              let prior = text[..<part.startIndex].split(whereSeparator:{ edges.contains($0) }).last,
+              let priorMotion = viewportMotion(String(prior)) else { return false }
+        return echo.first == priorMotion.verb.first
+    }
+
     private static func completeReplacement(_ rest: Substring) -> Bool {
         var tail = content(rest)
         while let first = tail.first, "嗯哦诶哎".contains(first) {
@@ -281,7 +410,17 @@ struct SpeechSyntax {
                SpeechLexicon.revisions.contains(String(raw[brake])) {
                 let tail = String(Self.content(raw[revisionEnd...])).trimmed
                 let head = SpokenContinuation.afterLead(tail)
-                if !tail.isEmpty, !LiveRevision.literal(tail),
+                let clause = String(tail.prefix { !Self.edges.contains($0) })
+                let action = SpokenContinuation.afterLead(clause)
+                // Treat an isolated hesitation separately from the object.
+                // Keep subsequent explanation/constraints for the planner.
+                if brake.lowerBound == raw.startIndex,
+                   !tail.hasAny(SpeechLexicon.brakes + ["别","不想","不能","如果","假设","假如","比如","例如","举例","吗","？","?","是否","能不能"]),
+                   !LiveRevision.literal(tail), !action.hasAny(["不是","不许"]),
+                   Self.viewportClause(clause) || (!tail.contains("不是") && Self.completeReplacement(action[...])) {
+                    revisedRequest = tail
+                    replacement = true
+                } else if !tail.isEmpty, !LiveRevision.literal(tail),
                    !tail.hasAny(["如果","假如","假设","举例","比如","例如","不是","不要","别","不想","不用","不能","取消","停止","暂停","吗","？","?","是否","能不能"]),
                    !SpeechLexicon.corrections.begins(head), head != "再",
                    SpokenContinuation.objectPredicate(tail) != nil ||

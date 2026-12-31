@@ -204,6 +204,9 @@ import SailCore
                 .appending(path: "VoxSail/Diagnostics", directoryHint: .isDirectory),
             retention: preview ? .session : initial.diagnosticRetention)
         if !preview { LatencyTrace.connect(diagnostics) }
+        nav.onReceipt = { [weak self] task, turn, time, effect in
+            self?.voiceLog.receipt(task:task, turn:turn, at:time, effect:effect)
+        }
         nav.onCompletion = { [weak self] trip in self?.reports.append(trip) }
         training.onCompletion = { [weak self] trip in self?.reports.append(trip) }
         nav.onReviewRequest = { [weak self] id, ended, count in
@@ -1362,8 +1365,9 @@ extension Studio {
         case .finishOpening:
             nav.finishSpeaking()
         case .revisionExpired:
+            let expired = nav.expireSpeechRevision(turn:call.speechTurn)
             nav.finishSpeaking()
-            if nav.expireSpeechRevision() {
+            if expired {
                 liveRevision = nil
                 voiceContext = nav.spokenContext
                 voiceHint = preferences.mode == .automatic ? "未收到完整的更正，已保留进度。" : "没确认完整指令，请再说一次。"
@@ -1464,7 +1468,9 @@ extension Studio {
             // replacement, never its withdrawn prefix, becomes planner input.
             let replacement = correcting && privatePolicy.continuousLive && nav.phase != .question
                 ? ConversationCue.revisedRequest(heard) : nil
-            let raw = pendingWords(replacement ?? heard,commit:true,correcting:correcting)
+            let instruction = !correcting && privatePolicy.continuousLive && nav.phase != .question
+                ? call.resolvingSelection(heard) : (replacement ?? heard)
+            let raw = pendingWords(instruction,commit:true,correcting:correcting)
             if privatePolicy.continuousLive, nav.phase != .question, !correcting, SpokenContinuation.preamble(raw) {
                 return
             }

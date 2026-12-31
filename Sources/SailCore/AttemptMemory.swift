@@ -1,7 +1,30 @@
 import Foundation
 
-/// Keep local, transient evidence of unsuccessful *methods*, including those
-/// rejected before dispatch. A new plan ID cannot by itself clear that record.
+extension Snapshot {
+    // Anchor in the visible part of the foreground window. Pointer position
+    // is not a selection — it may still be over the previous text field.
+    var visibleWindowPatch: Patch? {
+        let box = (windowBounds ?? monitor.bounds).intersection(monitor.bounds)
+        guard !box.isEmpty, !box.isNull else { return nil }
+        let corner = monitor.normalized(box.origin)
+        let area = Patch(corner.x,corner.y,box.width/monitor.bounds.width,box.height/monitor.bounds.height)
+        return area.valid ? area : nil
+    }
+
+    package var scrollAnchor: Spot? {
+        let box = (windowBounds ?? monitor.bounds).intersection(monitor.bounds)
+        guard !box.isNull, box.width >= 36, box.height >= 48 else { return nil }
+        for fraction in [(0.50,0.58),(0.64,0.70),(0.37,0.43)] {
+            let point = CGPoint(x:box.minX + box.width * fraction.0,y:box.minY + box.height * fraction.1)
+            if case .bounds(let field) = focus.editorArea, field.height < box.height/4,
+               field.insetBy(dx:-4,dy:-4).contains(point) { continue }
+            return monitor.normalized(point)
+        }
+        return nil
+    }
+}
+
+/// Keep local, transient evidence of unsuccessful methods across replanning.
 struct AttemptMemory: Sendable {
     struct Place: Equatable, Sendable {
         let display, window: UInt32
@@ -73,19 +96,26 @@ struct AttemptMemory: Sendable {
     func stalls(_ action:SailAction, in scene:Snapshot, goal:String) -> Bool {
         guard case .scroll(let lines,let p) = action, let exhausted, scrollPlace == Place(scene),
               !Self.explicitScroll(goal), lines.signum() == exhausted.direction else { return false }
-        let point = p ?? scene.mouse ?? Spot(0.5,0.5)
+        let point = p ?? scene.scrollAnchor ?? Spot(0.5,0.5)
         return point.distance(to:exhausted.at) < 0.28 && Self.same(exhausted.image,Self.cells(scene))
     }
     /// Confirm vertical displacement in independent bands of the same pane.
     /// An animated card, focus flash or changing spinner is insufficient.
-    static func moved(_ a:Luma, _ b:Luma, at point:Spot) -> Bool {
+    static func moved(_ a:Luma, _ b:Luma, at point:Spot, lines:Int, pane:Patch = .full) -> Bool {
         let w = a.width, h = a.height
         guard w == b.width, h == b.height, w>=24, h>=32 else { return false }
-        let x0 = max(0,min(w-w/2, Int(point.x*Double(w))-w/4))
+        guard lines != 0, pane.valid else { return false }
+        let left = max(0,Int(pane.x*Double(w)))
+        let span = min(w-left,Int(pane.w*Double(w)))
+        let top = max(0,Int(pane.y*Double(h)))
+        let height = min(h-top,Int(pane.h*Double(h)))
+        guard span >= 12, height >= 22 else { return false }
+        let band = min(span,w/2)
+        let x0 = max(left,min(left+span-band,Int(point.x*Double(w))-band/2))
         var best = [Int:Int]()
         for col in 0..<6 {
-            let x = x0 + (col*2+1)*w/24
-            let y0 = h/8, y1 = h-h/12
+            let x = x0 + (col*2+1)*band/12
+            let y0 = top+height/8, y1 = top+height-height/12
             func score(_ shift:Int) -> Double {
                 var error = 0, n = 0
                 for y in stride(from:max(y0,y0-shift),to:min(y1,y1-shift),by:max(1,h/80)) {
@@ -97,11 +127,11 @@ struct AttemptMemory: Sendable {
             let stationary = score(0)
             guard stationary > 5 else { continue }
             var winner = 0, loss = stationary * 0.58
-            for dy in -(h/2)...(h/2) where abs(dy)>1 {
+            for dy in -(height/2)...(height/2) where abs(dy)>1 {
                 let d = score(dy)
                 if d < loss { winner = dy; loss = d }
             }
-            guard winner != 0 else { continue }
+            guard winner.signum() == lines.signum() else { continue }
             for v in (winner-1)...(winner+1) {
                 best[v,default:0] += 1
                 if best[v,default:0] >= 3 { return true }
@@ -109,24 +139,37 @@ struct AttemptMemory: Sendable {
         }
         return false
     }
-    mutating func scroll(_ lines:Int, at spot:Spot?, from before:Snapshot, to after:Snapshot) -> Bool {
-        let point = spot ?? before.mouse ?? Spot(0.5,0.5)
+    mutating func scroll(_ lines:Int, at spot:Spot?, from before:Snapshot, to after:Snapshot, pane:Patch = .full, offset:Double? = nil) -> Bool {
+        let point = spot ?? before.scrollAnchor ?? Spot(0.5,0.5)
         let old = Self.cells(before), new = Self.cells(after)
         if scrollPlace != Place(before) || (trail.last.map { !Self.same($0,old) } ?? true) {
             scrollPlace = Place(before); trail = [old]
         }
         let repeated = trail.contains { !$0.isEmpty && Self.same($0,new) }
-        let moved = before.sample.flatMap { a in after.sample.map { Self.moved(a,$0,at:point) } } ?? false
+        let moved = before.sample.flatMap { a in after.sample.map { Self.moved(a,$0,at:point,lines:lines,pane:pane) } } ?? false
         var displacements = [Int:Int]()
         let labels = Dictionary(grouping:after.words.filter { !$0.requiresReview },by:\.text)
-        for box in before.words where !box.requiresReview && box.text.count >= 3 {
-            guard let matches=labels[box.text], matches.count==1,
+        let original = Dictionary(grouping:before.words.filter { !$0.requiresReview },by:\.text)
+        let body = CGRect(x:pane.x,y:pane.y+pane.h*0.12,width:pane.w,height:pane.h*0.84)
+        func inside(_ box:WordBox) -> Bool {
+            let p = box.area.center
+            return body.contains(CGPoint(x:p.x,y:p.y))
+        }
+        for group in original.values where group.count == 1 {
+            guard let box = group.first, box.text.count >= 3, inside(box),
+                  let matches=labels[box.text], matches.count==1, inside(matches[0]),
                   abs(matches[0].area.x-box.area.x)<0.02 else { continue }
             let delta = Int(((matches[0].area.y-box.area.y)*50).rounded())
             if delta != 0 { displacements[delta,default:0] += 1 }
         }
-        let anchors = displacements.values.contains { $0 >= 2 }
-        let advanced = Place(after)==Place(before) && (anchors || moved) && (!repeated || (trail.count == 1 && anchors))
+        let anchors = displacements.contains { $0.key.signum() == lines.signum() && $0.value >= 2 }
+        let contrary = displacements.contains { $0.key.signum() == -lines.signum() && $0.value >= 2 }
+        // A sparse page can move while most coarse cells stay white. A
+        // repeated multi-screen cycle still needs an independent offset.
+        let visual = !contrary && (anchors || moved) && (!repeated || trail.count == 1)
+        // AX offsets grow downward while content moves upward.
+        let advanced = after.canKeepCue(from:before) && after.browserTitleID == before.browserTitleID &&
+            (offset.map { $0.isFinite && $0 * Double(lines.signum()) < 0 } ?? visual)
         if trail.count >= 6 { trail.removeFirst() }
         if !new.isEmpty { trail.append(new) }
         exhausted = advanced ? nil : (point,lines.signum(),new)

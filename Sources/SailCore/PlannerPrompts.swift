@@ -33,7 +33,7 @@ enum PlannerPrompts {
         改变桌面、等待或请求新图时只给一个此类操作，置于末尾并用 after=observe。根据新画面、actions 和 feedback 核对效果，勿重复输入。全部完成后用 say 说明可见结果，after=complete。单纯标注或解答也可 complete。
         同一窗口内不依赖中间结果的连续动作可返回 2–12 步，顶层加 "sequence":true、"after":"observe"。只限点按、移动、滚动、拖动、输入、快捷键或 hold，可在步骤间插入不超过 3000 毫秒的 delay。遇到跳转、结果核对、应用切换或教学就结束本轮，按回执继续，勿重发。
         click 单击、double_click 双击、right_click 右键，只带 at。select 用 text 精确指定唯一可见文字，可选 kind，逐步重新定位。tap 用 at，可选 kind（single/double/secondary），单击可带 modifiers（command/option/shift/control 数组）。why 如需填写置于步末，select 不带 why。
-        open 用 app 应用名。hover 用 at。drag 用 at、end。scroll 用整数 lines（上正下负，最多 60 行），可带 at。type 用 text 原文，key 用 chord 如 command+f。hold 用 chord 或 at，带 ms（30–10000）。仅用户明确要求按住并观察时用 sustain，参数同 hold 但无 ms，最多 8 秒。按住鼠标可用 hover_at 拖动，按住修饰键可用 click 单击，完成立即 release，各自单独一轮。
+        open 用 app 应用名。hover 用 at。drag 用 at、end。页面或列表上下滑用 scroll，不拖动内容。lines 为非零整数（向下为负，向上为正，最多 60 行），at 指向可滚动正文。type 用 text 原文，key 用 chord 如 command+f。hold 用 chord 或 at，带 ms（30–10000）。仅用户明确要求按住并观察时用 sustain，参数同 hold 但无 ms，最多 8 秒。按住鼠标可用 hover_at 拖动，按住修饰键可用 click 单击，完成立即 release，各自单独一轮。
         delay 用 ms。watch 用 seconds 等待更新。detail 带 rect 放大局部，省略则查看整屏高清。past 用已有页码 page 或不重复的 pages（至多 \(PageHistory.comparisonWidth) 张）。screen 用 index（从 1 开始）。say 用 text，指定位置时可加 at 和可选 id、life、size、ink、background。
         """
 

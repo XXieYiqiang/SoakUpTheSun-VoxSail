@@ -74,6 +74,10 @@ public struct LiveOperator {
                                              automatic: Bool, reviewing: Bool, selecting: Bool = false,
                                              applicationNames:Set<String> = []) {
         let previous = speech.progress
+        if previous.task != task || previous.step != step || !automatic || reviewing ||
+            [.paused,.stopped,.failed,.approval,.guiding,.question].contains(phase) {
+            motionOwner = nil
+        }
         if envelope.awaitingCoverage && (previous.task != task || step < previous.step || reviewing ||
             !automatic || [.failed,.paused,.stopped,.approval,.guiding].contains(phase)) {
             invalidate()
@@ -335,6 +339,7 @@ public struct LiveOperator {
     private var end: Int?
     private var lastTimedEnd: Int?
     private var turn = 0, revision = 0
+    private var motionOwner: SpeechDecision.Progress?
     // Numeric-only deltas for this event. No audio, text or remote IDs.
     package private(set) var assessedRevision: Int?
     package var spellingRevision: Int { revision }
@@ -449,6 +454,16 @@ public struct LiveOperator {
     private var carry = ""
     private var burst = ""
     public private(set) var leadingContext = ""
+
+    // Tie a bare annotation to a directed, unspent observation from the
+    // preceding breath. Keep the admitted spelling intact for correlation.
+    package func resolvingSelection(_ text:String) -> String {
+        guard !leadingContext.isEmpty, committed.trimmed == text.trimmed,
+              !envelope.awaitingCoverage, repairLink == nil,
+              RequestContinuity.refersToSelection(text),
+              let subject = ViewRequirement.annotationSubject(leadingContext) else { return text }
+        return subject + "，" + text
+    }
     // The user may name a topic in one breath and ask for the lookup
     // in the next. Keep a single adjacent referent, not an executable
     // transcript. A second reference cannot renew the lifetime.
@@ -543,6 +558,7 @@ public struct LiveOperator {
         addressedDraft = true
         admittedPrefix = words
         committed = words
+        motionOwner = nil
         envelope.admit(words,owner:speech.progress.task)
         if SpokenContinuation.slot(words) != nil { argumentHead = words }
         return .admit(turn, revision, words, think || subjectContext != nil)
@@ -610,7 +626,7 @@ public struct LiveOperator {
     public mutating func reconsiderSpeech(for number:Int, paused:Bool) -> Effect {
         guard ready, !closed, number == turn, !envelope.awaitingCoverage else { return .none }
         if paused, directed == words, addressedDraft {
-            if speech.delayedSearchValue,
+            if speech.hasDeferredPlan,
                case .admit(let plan) = speech.receive(.look(paused:true)) {
                 return admitted(think:plan)
             }
@@ -694,6 +710,10 @@ public struct LiveOperator {
     }
     // A correction without its own complete replacement has no authority.
     // Report it once after the final pause, while still accepting new audio.
+    package var unreviewedTail: Bool {
+        guard ready, !closed, !words.isEmpty, words != committed else { return false }
+        return envelope.awaitingCoverage || speech.collecting || speech.id != nil || waitingForRepair
+    }
     package var waitingForRepair:Bool {
         guard !closed, ready, quiet, !words.isEmpty, committed != words,
               !speech.isAnswer(words), !Boundary.sensitive(words),
@@ -735,6 +755,9 @@ public struct LiveOperator {
             return String(scope[range.lowerBound...])
         }
         let previousEnvelope = envelope
+        let previousMotion = motionOwner
+        let priorSelection = preservingHead && fragment == nil && kept.isEmpty && SpokenContinuation.preamble(words)
+            ? ViewRequirement.annotationSubject(leadingContext) : nil
         let previousTopic = topic
         let eligible = topicEligible
         invalidate()
@@ -743,8 +766,10 @@ public struct LiveOperator {
         if fragment == nil, !syntax.negative, !syntax.reported, !syntax.incompleteQuote {
             topicEligible = eligible
             topic = previousTopic
+            motionOwner = previousMotion
         }
         envelope = previousEnvelope
+        if let priorSelection { leadingContext = priorSelection }
         if !preservingHead || fragment != nil { envelope.retire() }
         committed = kept
         resumeSpelling = SpellingRemainder(text: fragment ?? checkpoint, task: speech.progress.task,
@@ -752,6 +777,7 @@ public struct LiveOperator {
                                          possibleSubject:fragment == nil && kept.isEmpty ? possibleSubject : nil)
     }
     public mutating func invalidate() {
+        motionOwner = nil
         topic = nil
         subjectContext = nil
         topicEligible = false
@@ -957,6 +983,13 @@ public struct LiveOperator {
             if result.stage == .background, result.vocabulary == .current,
                prefix.count > committed.count, !SpeechEnvelope.linking(String(prefix.dropFirst(committed.count))),
                !Self.hasInterruption(prefix) {
+                // An out-of-order classification of a greeting or filler
+                // has no command span to revoke. Never put the first real
+                // words behind a coverage gap with an empty object.
+                if committed.isEmpty, directed.isEmpty,
+                   SpokenContinuation.preamble(prefix) || prefix.trimmed.captures(#"[嗯呃哦噢啊对]+[，,。]?"#) != nil {
+                    return .none
+                }
                 let head = directed.count > committed.count ? directed : committed
                 envelope.withhold(after:head,through:prior.revision,progress:speech.progress,signal:result,now:now)
                 cancelHandoff()
@@ -1318,6 +1351,10 @@ public struct LiveOperator {
                 topicEligible = scope == nil && automaticAfterPause
                 turn += 1
                 turnStartMS = e.start_ms
+                // ScreenCall publishes .speech only after this first delta.
+                // Snapshot the owner now. Eligibility for action is checked
+                // again on a later revision, after the turn actually opens.
+                motionOwner = scope == nil && !restarting ? speech.progress : nil
                 if !restarting { turnOnset = claimOnset(e.start_ms) }
                 revision = 0
                 words = scope ?? ""
@@ -1368,6 +1405,20 @@ public struct LiveOperator {
                 burst += delta
                 words = SpokenContinuation.joined(carry,burst) ?? burst
             } else { words += delta }
+            if !punctuation, automaticAfterPause, motionOwner == speech.progress || envelope.awaitingCoverage,
+               vocabulary == .current, committed.isEmpty, carry.isEmpty, leadingContext.isEmpty,
+               repairLink == nil, !speech.isAnswer(words), ExecutionFeatures.reconnectSpeech,
+               let joined = envelope.repeatedMotion(endingWith:words,progress:speech.progress) {
+                // Retire the original head and all speculation about it.
+                // Only the current spelling can receive a fresh verdict.
+                cancelHandoff()
+                directed = ""
+                addressedDraft = false
+                prefixDecision = nil
+                splitLink = nil
+                versions.removeAll()
+                words = joined
+            }
             if followsSearchLead, !punctuation {
                 if automaticAfterPause, committed.isEmpty, carry.isEmpty,
                    !speech.isAnswer(words), !ConversationCue.cutsLiveInput(words) {

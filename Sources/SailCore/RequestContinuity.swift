@@ -25,9 +25,18 @@ struct RequestContinuity {
         return key.captures(lead + "(?:" + scope + "(?:[,，]?" + query + ")?|" + query + "|" + rank + ")(?:呢|吧|啊|呀)?") != nil
     }
 
+    // A mark with its own noun starts a new selection. A bare drawing
+    // request can attach to the immediately preceding comparison.
+    static func refersToSelection(_ words:String) -> Bool {
+        guard words.count <= 48, ScreenReference.requestsAnnotation(words) else { return false }
+        return SpokenContinuation.afterLead(words).captures(
+            #"(?:把|将)?(?:它|这个|那个|那一项|这一项)?(?:[圈框标](?:出来|出|起来|一下|上)|画圈|画框|高亮显示)(?:吧|啊|呀)?"#
+        ) != nil
+    }
+
     static func comparisonFollowUp(_ words:String, after previous:String) -> Bool {
         guard !previous.isEmpty, !Boundary.sensitive(previous), !LiveRevision.literal(words),
-              selectionModifier(words) || PlanningFocus.urgency(words) else { return false }
+              selectionModifier(words) || PlanningFocus.urgency(words) || refersToSelection(words) else { return false }
         let clauses = previous.replacingOccurrences(of:"\n补充意见 ",with:LiveRevision.additionSeparator)
             .components(separatedBy:LiveRevision.additionSeparator)
         // Walk through refinements only. The first unrelated request ends

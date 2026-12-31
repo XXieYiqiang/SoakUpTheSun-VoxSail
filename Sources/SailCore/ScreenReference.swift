@@ -338,7 +338,7 @@ public struct SpokenContinuation: Sendable {
     // Resolving an omitted object requires a current selection task and a
     // separate positive verdict. This never applies to a standalone "打开".
     package static func usesSelection(_ phrase:String) -> Bool {
-        if RequestContinuity.selectionModifier(phrase) { return true }
+        if RequestContinuity.selectionModifier(phrase) || RequestContinuity.refersToSelection(phrase) { return true }
         guard !phrase.hasAny(["?","？","如果","比如","不要","不想","能不能","别","刚才","还是"]) else { return false }
         return afterLead(phrase).captures(#"(?:打开|点开|查看|选中|选它)(?:一下)?(?:吧|呀|啊|嘛)?"#) != nil
     }
@@ -346,7 +346,7 @@ public struct SpokenContinuation: Sendable {
         let text = RequestContinuity.latest(goal)
         guard !text.isEmpty, !Boundary.sensitive(text), !LiveRevision.literal(text),
               !LocalIntent.isAsideOrRefusal(text) else { return false }
-        if RequestContinuity.comparisonFollowUp(text,after:goal) { return true }
+        if RequestContinuity.comparisonFollowUp(text,after:goal) || ViewRequirement.standaloneComparison(text) { return true }
         // A qualification ("the least expensive one") refines a selection;
         // a different action in the latest clause ends that association.
         if qualifiesSelection(text) {

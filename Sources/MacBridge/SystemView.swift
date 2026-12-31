@@ -109,12 +109,15 @@ extension NSScreen {
         }
         guard let top = candidates.first else { return nil }
         let box = top.bounds
-        guard box.width <= 110, box.height <= 36,
+        guard box.width <= 460, box.height <= 180,
               let next = candidates.dropFirst().first, next.bounds.width >= 200, next.bounds.height >= 100,
-              next.bounds.contains(box), box.minX - next.bounds.minX <= 32, box.minY - next.bounds.minY <= 40,
-              let focused = focusedBounds(process), AccessibilityProbe.sameFrame(next.bounds, focused)
-        else { return top }
-        return next
+              next.bounds.contains(box), let focused = focusedBounds(process),
+              AccessibilityProbe.sameFrame(next.bounds, focused) else { return top }
+        if box.width <= 110, box.height <= 36,
+           box.minX - next.bounds.minX <= 32, box.minY - next.bounds.minY <= 40 { return next }
+        // Only ignore a hover surface if the underlying window still
+        // receives input through it. Sheets and interactive popovers stay.
+        return eventWindow(at:CGPoint(x:box.midX,y:box.midY)) == next.id ? next : top
     }
 
     static var dashboardIsVisible: Bool {
@@ -257,7 +260,13 @@ extension NSScreen {
             $0.bounds.contains(point) && $0.layer >= 0 && $0.process != thisPID
         }
         guard let top = covering.first else { return .missing }
-        if top.process == expected.process && (top.layer != 0 || top.id == expected.window) { return nil }
+        if top.process == expected.process && top.id == expected.window { return nil }
+        if top.layer == 0, top.process == expected.process, expected.window != 0,
+           let next = covering.dropFirst().first, next.process == expected.process, next.id == expected.window,
+           next.layer == 0, hitTest(point) == expected.window {
+            // A passive tooltip can also be a normal-layer window.
+            return nil
+        }
         // Resolve a raised overlay only when both the first ordinary window
         // AND the actual mouse recipient are the original foreground window.
         // Never infer ownership from the application name or PID alone.

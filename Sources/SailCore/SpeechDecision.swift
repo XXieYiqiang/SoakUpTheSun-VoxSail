@@ -68,6 +68,7 @@ struct SpeechDecision {
         let answer: Bool
         let continuation: Bool
         let closedClause: Bool
+        let viewport: Bool
         let refining: Bool
         private let hasRequest: Bool
         private let short: Bool
@@ -97,11 +98,14 @@ struct SpeechDecision {
             sensitive = Boundary.sensitive(text)
             // A named document or a location can be useful context for the
             // next burst. A clock tick cannot supply its missing predicate.
-            hasRequest = answer || refining || SpeechLexicon.command.begins(key) ||
+            viewport = !sensitive && SpeechSyntax.viewportTail(request)
+            hasRequest = viewport || answer || refining || SpeechLexicon.command.begins(key) ||
                 key.hasAny(["帮我", "请你", "找出", "找到", "对比", "比较", "查看", "检查", "读屏",
                             "圈出", "标出", "指出", "滚动", "打开", "搜索", "查找", "筛选", "点击", "定位",
                             "多少", "哪一个", "在哪", "是什么", "检索", "搜查", "搜一下", "查一下", "搜一搜"])
-            if meaning == .control(.dismiss) || meaning == .control(.recall) {
+            if viewport && !LiveRevision.hasFollowup(request) && !LiveRevision.literal(text) {
+                scope = .reversible
+            } else if meaning == .control(.dismiss) || meaning == .control(.recall) {
                 scope = .reversible
             } else if meaning == .correction, !sensitive, request != text,
                       !LiveRevision.literal(request), !request.hasAny(["删除","关闭","发送","保存","提交","下载","购买","输入"]),
@@ -176,6 +180,7 @@ struct SpeechDecision {
         guard signal.scores.addressed < audienceFloor else { return false }
         if signal.stage == .unfinished,
            SpokenContinuation.preamble(key) || SpokenContinuation.slot(key) != nil ||
+           SpokenContinuation.afterLead(key).captures(#"(?:(?:看|看一|看一下|看看|找|找出|选出)?哪(?:一?[个项条款家种部]的?)?|往|向|往[上下]|向[上下])"#) != nil ||
            ["然","接下","帮","请你帮","打","启","切","搜","查","找","点","圈","标","选","看","再"].contains(key) ||
            SpokenContinuation.afterLead(key).captures(#"(?:打开|启动|切到|切换到|查看|搜索|查找|选择|圈出|点击|点开)(?:一下)?(?:我的|一个|默认的|这个|那个|第)?"#) != nil {
             return true
@@ -375,7 +380,7 @@ struct SpeechDecision {
         state = .pending(item)
     }
     var holdingArgument: Bool { source?.awaitsGap == true }
-    var delayedSearchValue:Bool { source?.deferredPlan != nil }
+    var hasDeferredPlan:Bool { source?.deferredPlan != nil }
     var id: Key? { source?.id }
     var collectingID: Key? {
         guard case .collecting(let fragment) = state else { return nil }
@@ -576,6 +581,18 @@ struct SpeechDecision {
             guard let signal, Self.directed(signal), !text.trimmed.isEmpty else { return .decline }
             let reading = Reading(text, context: context)
             let result = assessment(signal, reading, source: source, text:text)
+            // Two complete matching predicates can corroborate a ready
+            // direction even when the last packet is just a particle.
+            // Keep it provisional until the same revision reaches quiet.
+            if case .prepare = result, signal.vocabulary == .current, signal.stage == .ready,
+               signal.scores.actionable > 0, !source.extending, !reading.answer, !reading.sensitive,
+               reading.meaning == .request, !source.detachedValue, !source.varyingObject,
+               let move = SpeechSyntax.ViewportStep(text), move.repeated, move.canFinish {
+                var held = source
+                held.deferredPlan = true
+                state = .directed(held,signal,reading)
+                return .prepare
+            }
             if case .admit(let plan) = result, source.detachedValue, !source.sentenceEnd,
                !reading.sensitive, !reading.answer {
                 var held = source
@@ -584,6 +601,18 @@ struct SpeechDecision {
                 return .prepare
             }
             if case .collect = result {
+                // A high-confidence unfinished verdict can contain a complete
+                // reversible tail. Revisit this exact revision at quiet only.
+                if signal.stage == .unfinished, signal.vocabulary == .current,
+                   signal.scores.actionable >= 0.9, signal.scores.addressed >= 0.9,
+                   !reading.answer, !reading.sensitive, !reading.forbidden, !reading.preamble,
+                   reading.viewport, (source.extending || SpeechSyntax.viewportClause(text)),
+                   !LocalIntent.isAsideOrRefusal(text) {
+                    var held = source
+                    held.deferredPlan = true
+                    state = .directed(held,signal,reading)
+                    return .prepare
+                }
                 var fragment = source
                 fragment.fragmentDirected = signal.vocabulary == .current
                 state = .collecting(fragment)

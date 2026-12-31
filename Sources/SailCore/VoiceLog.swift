@@ -98,6 +98,7 @@ public struct VoiceLog: Sendable {
         public fileprivate(set) var advanceMS: Int?
         public fileprivate(set) var routingMS: Int?
         public fileprivate(set) var firstActionMS: Int?
+        public fileprivate(set) var effectMS: Int?
         public fileprivate(set) var waitingMS = 0
         public fileprivate(set) var direct = false
         fileprivate let began: Double
@@ -144,7 +145,7 @@ public struct VoiceLog: Sendable {
                 }
             }
             if let gap = firstTextGap { labels.append("首段文字到交接 \(gap) ms") }
-            if let total = onsetToAction { labels.append("声音到首动作约 \(total) ms") }
+            if let total = onsetToAction { labels.append("声音到首次派发约 \(total) ms") }
             if let handoffIndex { labels.append("本轮第 \(handoffIndex) 次任务交接") }
             if let decision {
                 let route = Decision.routeLabel(viaTranscript:decision.viaTranscript)
@@ -169,11 +170,12 @@ public struct VoiceLog: Sendable {
             if let firstPlanMS { labels.append("交接到规划 \(firstPlanMS) ms") }
             if let firstCheckMS { labels.append("交接到动作核对 \(firstCheckMS) ms") }
             if let firstActionMS {
-                labels.append("交接到首个动作 \(firstActionMS) ms")
+                labels.append("交接到首次派发 \(firstActionMS) ms")
                 if let advanceMS, advanceMS > firstActionMS {
                     labels.append("静音判定前 \(advanceMS - firstActionMS) ms 开始执行")
                 }
             }
+            if let effectMS { labels.append("原指令到可核实效果约 \(effectMS) ms") }
             if waitingMS > 0 { labels.append("等你操作 \(waitingMS) ms") }
             return labels.joined(separator: " · ")
         }
@@ -308,6 +310,37 @@ public struct VoiceLog: Sendable {
         routed(intent, immediate: immediate)
         started(phase, task: task, turn: turn)
     }
+    // Phase changes happen before hit testing. Only a driver receipt can
+    // start the input clock. Keep the earliest unfulfilled turn of this task.
+    @MainActor package mutating func receipt(task: UUID, turn: Int?, at time: Double, effect: Bool) {
+        guard let i = rows.firstIndex(where: {
+            $0.task == task && $0.linked && (turn == nil || $0.speech == turn)
+        }), let start = rows[i].received, time >= start else { return }
+        if !effect {
+            guard rows[i].firstActionMS == nil else { return }
+            rows[i].firstActionMS = Self.ms(time - start)
+            if rows[i].id != current && rows[i].id != pending && i != 0 {
+                LatencyTrace.record(.handoffToAction,rows[i].firstActionMS,task:task,turn:rows[i].id)
+                if let total = rows[i].onsetToAction {
+                    LatencyTrace.record(.onsetToAction,total,task:task,turn:rows[i].id)
+                }
+            }
+            return
+        }
+        guard rows[i].effectMS == nil else { return }
+        var origin = i
+        for j in rows.indices where j > i {
+            let r = rows[j]
+            guard r.task == task, r.linked, r.effectMS == nil, r.firstActionMS == nil,
+                  r.state != .withdrawn, r.state != .stopped, r.state != .failed else { break }
+            origin = j
+        }
+        guard let onset = rows[origin].input?.onsetToText else { return }
+        let ms = Self.ms(time - rows[origin].began) + onset
+        rows[i].effectMS = ms
+        LatencyTrace.record(.firstVisibleEffect,ms,task:task,turn:rows[origin].id)
+    }
+
     public mutating func started(_ phase: TravelPhase, task: UUID? = nil, turn: Int? = nil) {
         guard let i = openIndex else { return }
         if let turn, rows[i].speech != turn { return }
@@ -337,9 +370,6 @@ public struct VoiceLog: Sendable {
         case .waiting where listening: rows[i].state = .listening
         case .performing:
             rows[i].state = .performing
-            if rows[i].firstActionMS == nil, let at = rows[i].received {
-                rows[i].firstActionMS = Self.ms(now - at)
-            }
         case .failed: conclude(.failed)
         case .stopped: conclude(.stopped)
         case .finished: conclude(.done)

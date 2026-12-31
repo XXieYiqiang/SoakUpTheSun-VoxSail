@@ -86,6 +86,7 @@ import Foundation
         }
         guard trip?.id == task, addition == nil else { return }
         trip?.deliveredGraphic = true
+        if policy.continuousLive { onReceipt?(task, dispatchTurn(for:task), uptime(), true) }
         if shapes.count == 1, trip?.viewRule?.scope == .openMarked {
             let area = shapes[0].pin.area
             markOrigin = (task,frame,area)
@@ -125,6 +126,7 @@ import Foundation
     @Published public private(set) var currentApp = ""
     @Published public private(set) var inserted = 0
     public private(set) var pages = [RememberedPage]()
+    package var onReceipt: (@MainActor (UUID, Int?, TimeInterval, Bool) -> Void)?
     public var onChange: (@MainActor () -> Void)?
     public var onCompletion: (@MainActor (Trip) -> Void)?
     package var onReviewRequest: (@MainActor (UUID, Date, Int) -> Void)?
@@ -1015,8 +1017,12 @@ import Foundation
     }
 
     /// An expired, unissued draft must not be resumable via “继续”.
-    @discardableResult public func expireSpeechRevision() -> Bool {
-        guard awaitingSpeechRevision, phase == .paused else { return false }
+    @discardableResult public func expireSpeechRevision(turn:Int? = nil) -> Bool {
+        let waiting = turn != nil && unreviewedTurn == turn && !reviewedOutput &&
+            trip != nil && unresolvedSpeech == trip?.id && running && checkpoint == nil &&
+            ![.approval,.guiding,.question,.paused].contains(phase)
+        let heldRevision = holdingForSpeech && (turn == nil || speechHold?.turn == turn)
+        guard waiting || heldRevision || (awaitingSpeechRevision && phase == .paused) else { return false }
         finish(.stopped, reason:"补充内容未确认，未继续执行。")
         return true
     }
@@ -3196,9 +3202,25 @@ extension Navigator {
             {
                 continue
             }
+            // The first, single-step visual proposal can identify the
+            // receiver. Bind the sign to the complete live request before
+            // checking scope, permissions, duplicates or dispatch receipts.
+            if fromModel, policy.continuousLive, policy.runsDirectly,
+               current.steps.isEmpty, current.viewRule == nil, pending.count == 1,
+               current.goal == trip?.goal, addition == nil, held == nil,
+               !current.inspectionOnly, !hintsOnly, case .scroll(let lines,let at) = item.action,
+               let move = SpeechSyntax.ViewportStep(current.goal) {
+                let amount = move.bounded(lines)
+                if amount != lines {
+                    item.action = .scroll(amount,at)
+                    LatencyTrace.record(.scrollAdjusted,task:current.id,kind:.scroll)
+                }
+            }
             // A scroll with no position must be bound before asking for confirmation.
             if case .scroll(let lines, nil) = item.action {
-                item.action = .scroll(lines, scene.mouse ?? Spot(0.5, 0.5))
+                guard let anchor = scene.scrollAnchor else { throw SailError("无法确认窗口的可滚动区域。") }
+                item.action = .scroll(lines, anchor)
+                LatencyTrace.record(.scrollRetarget,task:current.id,kind:.scroll)
             }
             if localReturn {
                 guard let label = remainingLabel, let verified = FinalLabel.exact(label, in: scene),
@@ -3375,6 +3397,10 @@ extension Navigator {
                 do { detail = try await interpret(item, scene: scene, token: token) }
                 catch let change as UpdatedWindow {
                     releaseStream()
+                    if change.change == .content, current.viewRule?.comparison == true, addition == nil,
+                       trip?.attempts.tried("comparison-refresh",around:.full,scene:scene) == true {
+                        throw SailError("比较区域没有新增依据，未沿用不确定的排名。")
+                    }
                     try renewUnsentPlan(change,token:token,reviewingMark:true)
                     finalMessage = ""
                     continue
@@ -4096,6 +4122,11 @@ extension Navigator {
             if previousDispatch?.task != sent.task || previousDispatch?.turn != sent.turn || previousDispatch?.worker != token {
                 firstDispatchAt = sent.began
             }
+            let taskID = sent.task, owner = sent.turn, number = sent.step, kind = action.latencyKind
+            moment?.onFirst = { [weak self] at in
+                LatencyTrace.record(.dispatchReceipt,task:taskID,step:number,kind:kind)
+                self?.onReceipt?(taskID, owner, at, false)
+            }
             privateDispatch = sent
             sending = sent
         } else { sending = nil }
@@ -4192,6 +4223,16 @@ extension Navigator {
                 guard !surface.inputIsHeld else { throw error }
                 point = target
                 operation = "移动鼠标"
+            case .scroll(_,let target?):
+                // Only a known pre-dispatch miss may trigger relocation.
+                // A real window or tab change cannot inherit this plan.
+                guard sending?.issued == nil, !surface.inputIsHeld, retries == 0,
+                      policy.continuousLive, policy.runsDirectly, fromModel else { throw error }
+                let live = try await observe(.image, token)
+                guard live.canKeepCue(from:updated), live.browserTitleID == updated.browserTitleID,
+                      addition == nil, unresolvedSpeech == nil else { throw error }
+                point = target
+                operation = "滚动"
             default: throw error
             }
             // No press was sent. Obtain one fresh proposal, never
@@ -4221,9 +4262,14 @@ extension Navigator {
         try check(token)
         timing?.end()
         awaitingPartial = false
+        if let sending, sending.moment == nil, action.opensApplication {
+            LatencyTrace.record(.dispatchReceipt,task:sending.task,step:sending.step,kind:action.latencyKind)
+            onReceipt?(sending.task,sending.turn,uptime(),false)
+        }
         if let result = rangeResult {
             let issued = rangeMoment?.first != nil
             if !issued { withdrawDispatch() }
+            if issued, result.verified, let sending { onReceipt?(sending.task, sending.turn, uptime(), true) }
             if issued {
                 if let receipt = trip?.execution?.record(.sent) {
                     trip?.execution?.observed(receipt,changed:result.verified)
@@ -4442,6 +4488,15 @@ extension Navigator {
                                      canAdapt: !resumingWindow && decision == .allow,
                                      destination: item.destinationWindow, delivered: deliveredCharacters)
         try check(token)
+        if case .scroll = action, policy.runsDirectly,
+           !after.canKeepCue(from:updated) || after.browserTitleID != updated.browserTitleID {
+            timing?.end(.unverified)
+            releaseStream()
+            sequence = nil
+            viewCache = nil
+            if let delivered { trip?.execution?.observed(delivered, changed:false) }
+            throw SailError("滚动后接收窗口、焦点或页面已变化，未继续旧页面的步骤。")
+        }
         // An activation can pass through a windowless frame. Separate the
         // dispatch receipt from deciding where the next plan may start.
         // Never send the rest of the old row to a newly activated app.
@@ -4563,15 +4618,40 @@ extension Navigator {
         var changed = changedTab || sceneChanged || clickEffect?.observed == true ||
             (effect != .unchanged && effect != .unknown)
         if case .scroll(let lines,let point) = action, policy.runsDirectly {
-            changed = trip?.attempts.scroll(lines,at:point,from:updated,to:after) == true
+            let pane = sending?.moment?.scrollPane ?? updated.visibleWindowPatch ?? .full
+            let offset = sending?.moment?.readDisplacement?()
+            changed = trip?.attempts.scroll(lines,at:point,from:updated,to:after,pane:pane,offset:offset) == true
             LatencyTrace.record(.scrollProgress,outcome:changed ? .ok : .unchanged,
                                 task:trip?.id,step:trip?.steps.count,kind:.scroll)
-            if !changed && !AttemptMemory.explicitScroll(goal) {
+            if !changed {
+                // Neither a redraw nor a prior winner can satisfy a request
+                // to inspect additional content. Never retry uncertain input.
                 releaseStream()
-                pending = Array(pending.prefix(1))
                 sequence = nil
-                next = .observe
+                viewCache = nil
+                timing?.end(.unchanged)
+                if policy.runsDirectly { automaticInputs.observed(action,changed:false,after:after) }
+                if let delivered { trip?.execution?.observed(delivered,changed:false) }
+                if let offset, offset != 0 { throw SailError("列表移动方向与请求不符，已停止后续步骤。") }
+                throw SailError("已发出滚动，未确认目标区域前进，未重复输入或使用旧画面。")
             }
+            if fromModel, policy.continuousLive, pending.count == 1, trip?.goal == goal,
+               trip?.viewRule == nil, addition == nil, pendingInspection == nil,
+               SpeechSyntax.satisfiedByScroll(goal,lines:lines) {
+                // The movement was just verified on the original receiver.
+                // Finish through the normal tail and delivery checks.
+                releaseStream()
+                next = .complete
+            }
+        }
+        if let sending, sending.issued != nil {
+            let verified: Bool
+            switch action {
+            case .scroll: verified = changed
+            case .click: verified = clickEffect?.observed == true
+            default: verified = changedTab || (action.opensApplication && effect == .application)
+            }
+            if verified { onReceipt?(sending.task,sending.turn,uptime(),true) }
         }
         if let clickEffect {
             LatencyTrace.record(.inputVerified,outcome:clickEffect.observed ? .ok : .unverified,
@@ -4690,6 +4770,19 @@ extension Navigator {
                held == nil, addition == nil, !surface.inputIsHeld, !stopAfterDispatch,
                !hintsOnly, !readOnlyReturn, stepStream?.hasIssue != true, spokenForm == nil {
                 var effect = SettlingEvidence.localEffect(action,needs:dependency,before:before,prior:last,now:newer)
+                if case .scroll(let lines,let spot?) = action, dependency == .observe,
+                   elapsed >= 0.16, last.taken > before.taken, newer.taken > last.taken,
+                   newer.canKeepCue(from:last), newer.canKeepCue(from:before),
+                   newer.browserTitleID == before.browserTitleID, last.browserTitleID == newer.browserTitleID,
+                   let pane = privateDispatch?.moment?.scrollPane ?? before.visibleWindowPatch,
+                   let a = before.sample, let b = last.sample, let c = newer.sample,
+                   c.difference(from:b,area:pane) < 0.005,
+                   c.difference(from:a,area:pane) > 0.025,
+                   AttemptMemory.moved(a,c,at:spot,lines:lines,pane:pane) {
+                    // Stop sampling only. The dispatch still needs a receipt,
+                    // including the scroll bar when the control exposes it.
+                    return newer
+                }
                 if !checkedWrite, dependency == .submit || dependency == .observe,
                    case .text(let text) = action, !text.isEmpty, text.count == delivered,
                    last.taken > before.taken, newer.taken > last.taken,
