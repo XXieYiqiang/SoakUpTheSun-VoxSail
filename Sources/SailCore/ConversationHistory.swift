@@ -30,6 +30,12 @@ public struct ConversationHistory: Sendable {
         var execution: ExecutionReport?
         var ageSeconds: Int?
         var ending: String?
+        // Local routing fact only. This can never be reconstructed from a
+        // textual reply or sent as part of the planner's conversation.
+        package var answeredOpening = false
+        enum CodingKeys: String, CodingKey {
+            case task, name, request, phase, count, result, notes, steps, execution, ageSeconds, ending
+        }
     }
     /// Only admitted speech and actually presented planner replies. Never
     /// insert transcript candidates, Live guesses or speculative tool calls.
@@ -199,7 +205,12 @@ public struct ConversationHistory: Sendable {
                      notes: sensitive ? [] : facts(active ? Array(trip.notes.suffix(1)) : trip.notes),
                      steps: sensitive ? [] : ConversationEvidence.summarize(trip, active: active),
                      execution: trip.execution,
-                     ending: trip.phase == .finished ? "finished" : trip.phase == .stopped ? "stopped" : "unfinished")
+                     ending: trip.phase == .finished ? "finished" : trip.phase == .stopped ? "stopped" : "unfinished",
+                     answeredOpening: !sensitive && trip.mode == .automatic && !trip.rehearsal &&
+                         trip.phase == .finished && !trip.inspectionOnly &&
+                         trip.steps.count == 2 && trip.steps[0].beforeQuiet &&
+                         trip.steps[0].delivery == .desktop && trip.steps[1].delivery == .reply &&
+                         trip.execution?.states.contains(.uncertain) != true)
     }
 
     /// Idempotent when called on every observable UI update. A resumed task

@@ -4108,7 +4108,31 @@ extension Navigator {
                     item.reason = "切回原任务，首次操作需要你重新确认"
                 }
                 var copiedValue = false
-                var correctedInput:CorrectedInput?
+                var checkedInput:CheckedInput?
+                if let evidence = policy.evidence, evidence.editorOnly {
+                    guard policy.continuousLive, policy.runsDirectly, fromModel, policy.modelDirected,
+                          !item.needsPermission, !item.requiresMenuPress, !item.requiresNativePress,
+                          item.destinationWindow == nil, !item.reuseLinkTab, item.browserNavigation == nil,
+                          !checkPrint, !localReturn, !hintsOnly, !rehearsal, typing == nil, held == nil,
+                          session.entryQuestion == nil, !session.actions.pending(current.id),
+                          !scene.focus.secure, !Boundary.sensitive(current.goal) else {
+                        throw SailError("引述内容还不完整，请说明需要填写的内容。")
+                    }
+                    switch action {
+                    case .click(_, .single) where current.steps.isEmpty:
+                        guard let proof = retentionCandidate(item,in:scene,independent:false) else {
+                            throw SailError("未确认可编辑的位置，请补充目标。")
+                        }
+                        earlyTarget = proof
+                    case .text(let value):
+                        guard let target = confirmedEmptyEditor(evidence,task:current,scene:scene) else {
+                            throw SailError("输入位置或原话尚未确认，请说明要填写的内容。")
+                        }
+                        checkedInput = CheckedInput(request:evidence,value:value,origin:.editor(target))
+                    default:
+                        throw SailError("引述范围还不明确，未发出其他操作。")
+                    }
+                }
                 if let evidence = policy.evidence, action.changesDesktop,
                    session.conversation.requiresRetainedInput(evidence,task:current.id) {
                     guard policy.continuousLive, policy.runsDirectly, typing == nil, !localReturn,
@@ -4142,13 +4166,13 @@ extension Navigator {
                               !session.actions.hasDeliveryOrClaim(old), stepStream?.hasIssue != true else {
                             throw SailError("没有核实更正后的位置和原文，未写入或提交。")
                         }
-                        correctedInput = CorrectedInput(request:evidence,value:retained,target:target)
+                        checkedInput = CheckedInput(request:evidence,value:retained,origin:.correction(target))
                         releaseStream()
                         pending = Array(pending.prefix(1))
                         sequence = nil
                         next = .complete
                     } else if let input = SpokenValue(action,spoken:spoken,answering:session.entryQuestion != nil),
-                              input.answering || !input.literal {
+                              input.answering || !input.literal || evidence.editorOnly {
                         let stamp = session.revision
                         let reading = try await checkSpokenValue(input,trip:current,scene:scene,token:token)
                         try check(token)
@@ -4164,7 +4188,7 @@ extension Navigator {
                             try await askSpelling(question)
                             continue
                         }
-                        guard let origin = reading?.source else {
+                        guard let origin = reading?.source, !evidence.editorOnly || origin == .derive else {
                             if input.answering {
                                 throw SailError("未从新回答中核实完整文字，未写入或提交。")
                             }
@@ -4183,23 +4207,23 @@ extension Navigator {
                 let answering = session.entryQuestion != nil
                 let result = try await doInput(item, scene:scene, token:token, checkPrint:checkPrint,
                                                submission:submission,copiedValue:copiedValue,
-                                               correctedInput:correctedInput,earlyTarget:earlyTarget,recheckBoundary:recheckBoundary)
+                                               checkedInput:checkedInput,earlyTarget:earlyTarget,recheckBoundary:recheckBoundary)
                 try check(token)
                 if !result {
-                    if let correctedInput, correctedInput.request == policy.evidence, session.entryQuestion == nil {
-                        throw SailError("更正后的输入已撤回，请重新说明目标。")
+                    if let checkedInput, checkedInput.request == policy.evidence, session.entryQuestion == nil {
+                        throw SailError("已撤回输入，请重新说明目标。")
                     }
                     if pending.isEmpty { releaseStream() }
                     continue
                 }
                 finalMessage = (action == .manageWorkspace || trip?.rangeVerified == true) ? feedback : ""
-                if answering || correctedInput != nil {
+                if answering || checkedInput != nil {
                     session.entryQuestion = nil
                     releaseStream()
                     pending = Array(pending.prefix(1))
                     sequence = nil
                     next = .complete
-                    finalMessage = "已发出更正输入，未提交。"
+                    finalMessage = policy.evidence?.editorOnly == true ? "已填写核实的文字，未提交。" : "已发出更正输入，未提交。"
                 }
                 stalled = 0
             } else {
@@ -4648,24 +4672,47 @@ extension Navigator {
         try check(token)
     }
 
-    private struct CorrectedInput {
-        let request:SpeechRequest
-        let value:String
-        let target:SpeechDispatch.FocusedEditor
+    // A visual proposal may focus one AX-verified editor despite a
+    // dangling quote. Only a new scored suffix on that same editor may
+    // request input. The blind value check cannot authorize a submission.
+    private func confirmedEmptyEditor(_ evidence:SpeechRequest, task:Trip, scene:Snapshot) -> EmptyEditor? {
+        guard evidence.purpose == .extend, evidence.task == task.id, evidence.amendment,
+              let posted = privateDispatch, posted.task == task.id, posted.step == 1,
+              posted.issued != nil, posted.turn == evidence.turn, posted.clickEffect == .editor,
+              task.steps.first?.delivery == .desktop, task.steps.dropFirst().allSatisfy({ $0.delivery == .reply }),
+              let (head,editor) = posted.emptyOpening, evidence.step >= posted.step,
+              evidence.extendsCoverage(of:head), editor.matches(scene), editor.isCurrent(on:surface),
+              let source = session.conversation.inputSource(evidence,task:task.id),
+              policy.liveCommand?(source.trimmed) == .ready else { return nil }
+        return editor
     }
 
-    private func validCorrection(_ source:CorrectedInput, scene:Snapshot, task:UUID) -> Bool {
+    private struct CheckedInput {
+        enum Origin { case correction(SpeechDispatch.FocusedEditor), editor(EmptyEditor) }
+        let request:SpeechRequest
+        let value:String
+        let origin:Origin
+    }
+
+    private func validInput(_ source:CheckedInput, scene:Snapshot, task:UUID) -> Bool {
         guard let evidence = policy.evidence, let previous = evidence.task,
-              trip?.id == task, trip?.steps.count == 1, unresolvedSpeech == nil, addition == nil,
-              !session.actions.hasDeliveryOrClaim(previous),
-              source.request == evidence,
-              let literal = session.conversation.retainedInput(evidence,task:task,display:policy.displayID,now:uptime()),
-              source.value.utf8.elementsEqual(literal.utf8) else { return false }
-        return source.target.matches(scene,on:surface)
+              trip?.id == task, unresolvedSpeech == nil, addition == nil, source.request == evidence else { return false }
+        switch source.origin {
+        case .editor(let target):
+            guard previous == task, evidence.editorOnly,
+                  let words = session.conversation.inputSource(evidence,task:task),
+                  policy.liveCommand?(words.trimmed) == .ready else { return false }
+            return target.matches(scene) && target.isCurrent(on:surface)
+        case .correction(let target):
+            guard trip?.steps.count == 1, !session.actions.hasDeliveryOrClaim(previous),
+                  let literal = session.conversation.retainedInput(evidence,task:task,display:policy.displayID,now:uptime()),
+                  source.value.utf8.elementsEqual(literal.utf8) else { return false }
+            return target.matches(scene,on:surface)
+        }
     }
 
     private func doInput(_ item: PlanItem, scene: Snapshot, token: UUID, checkPrint: Bool,
-                         submission: ActionLedger.Disposition, copiedValue:Bool, correctedInput:CorrectedInput?,
+                         submission: ActionLedger.Disposition, copiedValue:Bool, checkedInput:CheckedInput?,
                          earlyTarget:RetainedTarget?,recheckBoundary:Bool) async throws -> Bool {
         let checkSubmission = submission.requiresReview
         let action = item.action
@@ -5130,11 +5177,11 @@ extension Navigator {
                 throw SailError("两次听写的字词不一致，未输入或提交。请说明这个词具体是哪几个字。")
             }
         }
-        if let correctedInput {
-            guard case .text = action, decision == .allow, let id = trip?.id,
-                  !item.needsPermission, !checkPrint, !checkSubmission,
-                  validCorrection(correctedInput,scene:updated,task:id) else {
-                throw SailError("更正后的输入位置已变化，未写入。")
+        if let checkedInput {
+            guard case .text(let value) = action, value.utf8.elementsEqual(checkedInput.value.utf8),
+                  decision == .allow, let id = trip?.id, !item.needsPermission, !checkPrint, !checkSubmission,
+                  validInput(checkedInput,scene:updated,task:id) else {
+                throw SailError("核实过的输入位置已变化，未写入。")
             }
         }
         if copiedValue {
@@ -5275,7 +5322,7 @@ extension Navigator {
                     if recheckBoundary, self.speakingForTask?(taskID) == true,
                        state != .ready { return false }
                 }
-                if let correctedInput, !self.validCorrection(correctedInput,scene:updated,task:taskID) { return false }
+                if let checkedInput, !self.validInput(checkedInput,scene:updated,task:taskID) { return false }
                 if let answering {
                     guard let latest = self.session.entryQuestion, latest.reply == answering.reply,
                           latest.matches(updated), latest.isCurrent(on:self.surface,now:self.uptime()) else { return false }
@@ -5952,6 +5999,11 @@ extension Navigator {
                       request.turn == sending.turn, sending.issued != nil,
                       after.focus.field != nil, !after.focus.secure, !Boundary.sensitive(goal) {
                 privateDispatch?.readingTarget = (ReceiptTarget(after),after.browserTitleID)
+            }
+            if evidence == .editor, let request = dispatchEvidence, request.editorOnly,
+               sending.issued != nil, sending.step == 1, request.turn == sending.turn,
+               let editor = EmptyEditor(scene:after,surface:surface) {
+                privateDispatch?.emptyOpening = (request,editor)
             }
             if evidence == .editor, policy.evidence?.purpose == .repair,
                let editor = EmptyEditor(scene:after,surface:surface),

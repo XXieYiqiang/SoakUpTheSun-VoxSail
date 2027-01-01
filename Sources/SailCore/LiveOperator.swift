@@ -129,8 +129,11 @@ public struct LiveOperator {
     /// caption, remote decision, screen image or another task's transcript.
     package mutating func updateSpeechContext(task: UUID?, step: Int, phase: TravelPhase,
                                              automatic: Bool, reviewing: Bool, selecting: Bool = false,
-                                             applicationNames:Set<String> = []) {
+                                             applicationNames:Set<String> = [], answeredOpening:Bool = false) {
         let previous = speech.progress
+        let finishedDuringSpeech = answeredOpening && modelStream && !quiet && !openVeto &&
+            speech.executing && !speech.answering && speech.permitsModelRequest &&
+            previous.task == task && envelope.admittedOwner == task
         if previous.task != task || previous.step != step || !automatic || reviewing ||
             [.paused,.stopped,.failed,.approval,.guiding,.question].contains(phase) {
             motionOwner = nil
@@ -146,7 +149,9 @@ public struct LiveOperator {
         speech.receive(.context(.init(task: task, step: step, phase: phase,
                                       automatic: automatic, reviewing: reviewing, selecting: selecting,
                                       applicationNames:applicationNames)))
-        timeline.updateContext(speech.progress,executing:speech.executing && !speech.answering && speech.permitsModelRequest)
+        timeline.updateContext(speech.progress,executing:speech.executing && !speech.answering && speech.permitsModelRequest,
+                               completed:speech.completed && speech.permitsModelRequest,
+                               answeredOpening:finishedDuringSpeech)
         if let anchor = pending?.anchor, (anchor.owner != speech.progress || !automatic || reviewing) {
             cancelHandoff()
         } else if previous.task != task || (previous.step != step && pending?.relation != .request) {
@@ -1313,13 +1318,18 @@ public struct LiveOperator {
             SpeechLexicon.acknowledgement(words))
         // Keep literal integrity and acknowledgements as execution
         // constraints. Do not apply another parser to a model's route.
-        let pendingArgument = syntax.incompleteQuote || (!speech.answering && SpeechLexicon.acknowledgement(words))
+        let openQuote = syntax.incompleteQuote
+        let quotedOnly = openQuote && control.trimmed.first.map {
+            QuoteScanner.pairs[$0] != nil || QuoteScanner.pairs.values.contains($0)
+        } == true
+        let pendingArgument = (openQuote && (quotedOnly || speech.answering || explicitRefusal || brake)) ||
+            (!speech.answering && SpeechLexicon.acknowledgement(words))
         let unscoped = signal?.route == .automatic && signal?.revision == nil &&
             signal?.stage == .ready && !speech.answering && committed.isEmpty
         let provisional = unscoped && (emptyResponse || SpokenContinuation.incompleteHead(words))
         let outcome = timeline.assess(signal,source:source,span:envelope,progress:speech.progress,
                                       floor:speech.planningFloor,at:now,canPlan:allowed,
-                                      pendingArgument:pendingArgument,provisional:provisional,paused:quiet,
+                                      pendingArgument:pendingArgument,openQuote:openQuote,provisional:provisional,paused:quiet,
                                       executing:speech.executing && !speech.answering,completed:speech.completed,
                                       repair:repair,correctionStart:correctionStart,checksPause:checksPause)
         routingReason = timeline.reason
@@ -1395,7 +1405,8 @@ public struct LiveOperator {
     private func continuesCapture(_ event:Event, gap:Int, at now:ContinuousClock.Instant,
                                   matches:(TimeInterval,TimeInterval) -> Bool) -> Bool {
         guard gap > SpeechRechecks.quietMS, Duration.milliseconds(gap) < SpeechCadence.associationLimit,
-              !quiet, !openVeto, speech.executing, !speech.answering, speech.permitsModelRequest,
+              !quiet, !openVeto, !speech.answering, speech.permitsModelRequest,
+              speech.executing || (speech.completed && timeline.answeredOpening == speech.progress),
               timeline.hasScoredRemainder(envelope,progress:speech.progress,at:now),
               event.event_id != nil, let onset = turnOnset, let origin = turnStartMS,
               let start = event.start_ms, let finish = event.end_ms, finish > start, start > origin

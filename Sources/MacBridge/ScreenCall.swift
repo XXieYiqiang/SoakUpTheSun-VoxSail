@@ -775,12 +775,13 @@ public enum DuplexStatus: Sendable {
             (receipt.2.active || receipt.2 == .finished)
     }
     private var sessionReady: Bool { omni?.ready ?? (operating ? stream?.ready == true : captions?.ready == true) }
-    private func syncSpeechContext() {
+    private func syncSpeechContext(answeredOpening:Bool = false) {
         let phase = lastTask?.2 ?? .ready
         stream?.updateSpeechContext(task: lastTask?.0, step: lastTask?.1 ?? 0, phase: phase,
                                     automatic: quietOperation?() == true,
                                     reviewing: localReview != nil || phase == .approval,
-                                    selecting: selectionBelongs(to:lastTask?.0),applicationNames:Applications.liveNames)
+                                    selecting: selectionBelongs(to:lastTask?.0),applicationNames:Applications.liveNames,
+                                    answeredOpening:answeredOpening)
     }
 
     private func receiveOperator(_ packet: Data, run: UUID) throws {
@@ -1391,9 +1392,11 @@ public enum DuplexStatus: Sendable {
         // source must be rebound to the completed receipt even at the same step.
         let advanced = lastTask?.0 != updated?.0 || lastTask?.1 != updated?.1 ||
             (updated?.2 == .finished && lastTask?.2 != .finished)
+        let answeredOpening = hearing && state == .sharing && entry.answeredOpening &&
+            lastTask?.0 == updated?.0 && lastTask?.2.active == true
         lastTask = updated
         selectionOwner = (selecting ?? entry.selectingTarget) ? updated?.0 : nil
-        syncSpeechContext()
+        syncSpeechContext(answeredOpening:answeredOpening)
         if advanced { publishOpenSpeech() }
         lastReceipt = entry.progressSummary
         sendProgress(lastReceipt)

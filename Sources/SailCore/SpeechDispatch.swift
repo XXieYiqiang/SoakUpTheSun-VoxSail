@@ -171,6 +171,9 @@ struct SpeechDispatch {
         }
     }
     var focusedEditor: FocusedEditor?
+    // Independent of a speculative value read, which can be consumed
+    // before a visual proposal returns. Contains no text or image.
+    var emptyOpening:(source:SpeechRequest, editor:EmptyEditor)?
     var enteredPage: SearchSurface.Page?
     var observedSingleClick:Bool { clickEffect?.observed == true }
     // An exact label can disprove a putative reminder of the final
