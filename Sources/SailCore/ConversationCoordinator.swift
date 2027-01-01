@@ -299,7 +299,7 @@ import Foundation
     func bind(_ request: SpeechRequest, to revision: LiveRevision, boundary:BoundaryCheck? = nil) {
         guard intents[request.id]?.request == request else { return }
         closedQuestion = nil
-        boundaryCheck = request.waitsForBoundary ? boundary : nil
+        boundaryCheck = request.requiresBoundaryCheck ? boundary : nil
         if let active, active != request.id, let prior = intents[active] {
             switch prior.state {
             case .planning,.assigning: intents[active]?.state = .superseded(request.id)
@@ -353,7 +353,7 @@ import Foundation
     }
 
     func boundaryState(_ request:SpeechRequest,task:UUID) -> LiveCommand.State {
-        guard request.waitsForBoundary, let source = inputSource(request,task:task),
+        guard request.requiresBoundaryCheck, let source = inputSource(request,task:task),
               let boundaryCheck else { return .unavailable }
         return boundaryCheck(source.trimmed)
     }

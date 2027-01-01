@@ -617,9 +617,8 @@ import Foundation
             session.plans.boundaryRevision = next
             return true
         }
-        // A selected payload cannot be retained across revisions. Keep
-        // just the newest pending spelling until it is settled, instead of
-        // repeatedly asking a planner for a shorter version of that value.
+        // A selected payload cannot be retained across revisions. A waiter
+        // can discard it for one fresh read of a later, fully scored burst.
         if case .direct(let item) = pending.first {
             // A clarification on the old prefix has no action to retain.
             // Replan once from the newly scored source, without providing
@@ -653,6 +652,16 @@ import Foundation
                     switch item.action {
                     case .click(_, .single), .scroll(_, .some):
                         guard !Boundary.sensitive(trip.goal) else { return false }
+                    case .text:
+                        // Do not spend the one replacement on a fragment
+                        // belonging to the original planning window. Never
+                        // carry the old value or field into the new plan.
+                        guard replacing, !preservingFirst, !next.explicitContinuation,
+                              !next.checksCompletion, !next.checksPause, next.correctionStart == nil,
+                              evidence.receivedAt + session.plans.policy.maximum <= next.receivedAt,
+                              scene.focus.textFocus == true, scene.focus.field != nil,
+                              !Boundary.restricted(scene.focus.bundle), !Boundary.sensitive(trip.goal)
+                        else { return false }
                     case .key(let chord) where chord.key == "return":
                         guard scene.focus.textFocus == true, scene.focus.field != nil,
                               chord.modifiers.isEmpty else { return false }
@@ -794,7 +803,7 @@ import Foundation
     // A prepared answer can wait for its own audio boundary or be replaced
     // by a newer revision. Loss of the binding cannot be repaired by a timer.
     private func inputReadiness(_ evidence:SpeechRequest,task:UUID) -> LiveCommand.State {
-        guard evidence.waitsForBoundary else { return .ready }
+        guard evidence.requiresBoundaryCheck else { return .ready }
         guard policy.evidence == evidence else { return .unavailable }
         if unresolvedSpeech != nil { return .revising }
         if let update = addition {
@@ -3818,7 +3827,7 @@ extension Navigator {
             }
             var earlyTarget:RetainedTarget?
             var recheckBoundary = false
-            if let evidence = policy.evidence, evidence.waitsForBoundary {
+            if let evidence = policy.evidence, evidence.requiresBoundaryCheck {
                 let readiness = inputReadiness(evidence,task:current.id)
                 guard readiness != .unavailable else {
                     throw SailError("这轮语音已失效，未执行预备步骤。")
@@ -4585,7 +4594,7 @@ extension Navigator {
             // one clock tick. A verified editor on the same page can
             // start a blind read now. Delivery still needs a fresh check.
             if let hint = session.plans.valuePreparation, hint.request == request,
-               hint.step == request.step, request.step > 0, request.task == task,
+               hint.step == request.step, request.step > 0 || request.waitsForBoundary, request.task == task,
                request.purpose == .extend, request.amendment, request.correctionStart == nil,
                !request.scansList, !request.checksPause, !request.checksCompletion {
                 return true
@@ -5256,7 +5265,7 @@ extension Navigator {
                           self.inputReadiness(bound,task:taskID) == .ready,
                           let source = self.session.conversation.inputSource(bound,task:taskID),
                           bound == dispatchEvidence ||
-                            (!dispatchEvidence.waitsForBoundary && dependency.allowsRetainedHead &&
+                            (!dispatchEvidence.requiresBoundaryCheck && dependency.allowsRetainedHead &&
                              self.addition?.retainedTarget != nil)
                     else { return false }
                     // Local voice may have resumed during pointer travel,
@@ -5389,7 +5398,7 @@ extension Navigator {
                 guard resumed else { throw SailError("未确认补充内容，旧动作没有发出。") }
                 _ = applyAddition(token)
             }
-            if let evidence = dispatchEvidence, evidence.waitsForBoundary, evidence == self.policy.evidence,
+            if let evidence = dispatchEvidence, evidence.requiresBoundaryCheck, evidence == self.policy.evidence,
                let id = trip?.id, inputReadiness(evidence,task:id) != .ready {
                 throw SailError("输入前语音授权已失效，未发送预备操作。")
             }
@@ -7721,7 +7730,9 @@ extension Navigator {
             session.plans.valuePreparation = (next,target.source,target.page,0)
         }
         if let evidence = policy.evidence, evidence.task == current.id, evidence.purpose == .extend,
-           evidence.amendment, !evidence.waitsForBoundary, !evidence.scansList, evidence.correctionStart == nil,
+           evidence.amendment, !evidence.scansList, evidence.correctionStart == nil,
+           !evidence.waitsForBoundary || (!evidence.explicitContinuation && !evidence.preservesFirst &&
+                                         !evidence.checksCompletion && !evidence.checksPause),
            current.steps.isEmpty, fromModel, let scene = basis, !scene.focus.secure, scene.focus.field != nil,
            case .direct(let item) = pending.first, case .text = item.action, !item.needsPermission,
            let spoken = session.conversation.inputSource(evidence,task:current.id),
@@ -8910,7 +8921,7 @@ extension Navigator {
             return blocked("上一步可能已发出，请核对后再继续。")
         }
         if nextPolicy.needsAssignment || request.purpose == .observe {
-            if !request.waitsForBoundary && !request.checksCompletion { nextPolicy.liveCommand = nil }
+            if !request.requiresBoundaryCheck && !request.checksCompletion { nextPolicy.liveCommand = nil }
             nextPolicy.planningRoute = .visual
             nextPolicy.visualIntent = true
             nextPolicy.preferPlanner = true

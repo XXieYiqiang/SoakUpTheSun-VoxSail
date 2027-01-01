@@ -22,6 +22,10 @@ package struct SpeechRequest: Sendable, Equatable {
     // silence. Delivery gets one merge window, shared with capture and
     // planning, to drain a newer revision already in transit.
     var inferredEnd: ContinuousClock.Instant?
+    // Planning may start either side of the pause timer. Both kinds of
+    // amendment still need the live source to attest the input boundary,
+    // including after a focus change or a slow driver call.
+    var requiresBoundaryCheck: Bool { waitsForBoundary || inferredEnd != nil }
     var preservesFirst = false
     var anchoredFirst = false
     // The model retired an admitted opening before delivery. This scopes

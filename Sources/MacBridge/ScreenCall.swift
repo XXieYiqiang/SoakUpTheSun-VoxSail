@@ -894,6 +894,13 @@ public enum DuplexStatus: Sendable {
         return Double(duration.seconds) * 1000 + Double(duration.attoseconds) / 1e15
     }
 
+    // A timer can finish sleeping while its main-actor continuation is
+    // still queued. Another fragment in the same turn retires that timer,
+    // even when sleep has already returned successfully.
+    private func ownsPauseClock(_ run: UUID, turn: Int, since start: ContinuousClock.Instant) -> Bool {
+        !Task.isCancelled && generation == run && state == .sharing && speechTurn == turn && lastWords == start
+    }
+
     private func handle(_ effect: LiveOperator.Effect, run: UUID) {
         if routeWait != nil {
             if case .stop = effect { end("本次对话已结束。") }
@@ -1000,29 +1007,29 @@ public enum DuplexStatus: Sendable {
             let payloadInterval = stream?.payloadInterval
             let valueInterval = payloadInterval == nil ? stream?.argumentInterval : nil
             let checkContinuation = stream?.usesModelStream == true && payloadInterval == nil && valueInterval == nil
+            let start = lastWords
             quietJob = Task { [weak self] in
-                let start = ContinuousClock.now
                 // A waiter without a stable native target can request one
                 // new location after a burst. This does not end speech or
                 // make a missing decision ready. New deltas cancel the job.
                 if checkContinuation {
                     do { try await Task.sleep(until:start + SpeechRechecks.continuation,clock:.continuous) }
                     catch { return }
-                    guard let self, !Task.isCancelled, generation == run, speechTurn == turn, state == .sharing else { return }
+                    guard let self, ownsPauseClock(run,turn:turn,since:start) else { return }
                     if stream?.pendingAmendment == true { offerContinuation() }
                     checkInputBoundary(turn)
                 }
                 if let valueInterval {
                     do { try await Task.sleep(until:start.advanced(by:valueInterval),clock:.continuous) }
                     catch { return }
-                    guard let self, !Task.isCancelled, generation == run, speechTurn == turn, state == .sharing else { return }
+                    guard let self, ownsPauseClock(run,turn:turn,since:start) else { return }
                     // The microphone can still be active when the spelling
                     // settles. Catch its trailing edge before the general
                     // recheck. New speech cancels this revision's quietJob.
                     let limit = start.advanced(by:SpeechRechecks.first)
                     while voiceContinues, stream?.argumentInterval != nil, ContinuousClock.now < limit {
                         do { try await Task.sleep(for:.milliseconds(40)) } catch { return }
-                        guard !Task.isCancelled, generation == run, speechTurn == turn, state == .sharing else { return }
+                        guard ownsPauseClock(run,turn:turn,since:start) else { return }
                     }
                     if !voiceContinues, quietOperation?() == true, conversation?.acceptsUpdates == true {
                         syncSpeechContext()
@@ -1032,12 +1039,12 @@ public enum DuplexStatus: Sendable {
                 if let early = checks.early {
                     do { try await Task.sleep(until: start.advanced(by: early), clock:.continuous) }
                     catch { return }
-                    guard let self, generation == run, speechTurn == turn else { return }
+                    guard let self, ownsPauseClock(run,turn:turn,since:start) else { return }
                     if stream?.canReviewEarly == true { revisit(turn, paused:true, run:run) }
                 }
                 do { try await Task.sleep(until: start.advanced(by: SpeechRechecks.first), clock:.continuous) }
                 catch { return }
-                guard let self, generation == run, speechTurn == turn else { return }
+                guard let self, ownsPauseClock(run,turn:turn,since:start) else { return }
                 if checkContinuation, stream?.preservingFirst == true { offerContinuation() }
                 if !voiceContinues { revisit(turn,paused:true,run:run) }
                 if checkContinuation { checkInputBoundary(turn) }
@@ -1047,12 +1054,12 @@ public enum DuplexStatus: Sendable {
                 let gap = matched ? SpeechRechecks.quiet : payloadInterval ?? SpeechRechecks.quiet
                 do { try await Task.sleep(until: start.advanced(by:gap), clock:.continuous) }
                 catch { return }
-                guard generation == run, speechTurn == turn else { return }
+                guard ownsPauseClock(run,turn:turn,since:start) else { return }
                 let grace = start.advanced(by:checks.followUp)
                 if voiceContinues, stream?.canExtendBreath == true {
                     repeat {
                         do { try await Task.sleep(for:.milliseconds(60)) } catch { return }
-                        guard !Task.isCancelled, generation == run, speechTurn == turn else { return }
+                        guard ownsPauseClock(run,turn:turn,since:start) else { return }
                     } while voiceContinues && ContinuousClock.now < grace
                 }
                 stream?.markQuiet()
@@ -1067,7 +1074,7 @@ public enum DuplexStatus: Sendable {
                 publishOpenSpeech()
                 do { try await Task.sleep(until:start.advanced(by:checks.followUp),clock:.continuous) }
                 catch { return }
-                guard !Task.isCancelled, generation == run, speechTurn == turn, state == .sharing else { return }
+                guard ownsPauseClock(run,turn:turn,since:start) else { return }
                 revisit(turn,paused:true,run:run)
                 if serviceHint == nil, !voiceContinues, quietOperation?() == true,
                    stream?.waitingForRepair == true {
@@ -1099,7 +1106,7 @@ public enum DuplexStatus: Sendable {
                     (stream == nil ? .milliseconds(3900) : LiveOperator.chatterLifetime)
                 do { try await Task.sleep(until:start.advanced(by:expiry),clock:.continuous) }
                 catch { return }
-                guard generation == run, speechTurn == turn, state == .sharing, !voiceContinues else { return }
+                guard ownsPauseClock(run,turn:turn,since:start), !voiceContinues else { return }
                 if stream?.unresolvedSpeech == true {
                     serviceHint = "这次要求尚未确认，已暂停相关操作，请补充目标。"
                     onChange?()
