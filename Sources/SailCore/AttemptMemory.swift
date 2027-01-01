@@ -50,7 +50,11 @@ struct AttemptMemory: Sendable {
     }
     private var attempts = [Attempt]()
     private var scrollPlace: Place?
-    private var trail = [[UInt8]]()
+    private struct Visit: Sendable {
+        let cells: [UInt8]
+        let content: ScrollContent?
+    }
+    private var trail = [Visit]()
     private var scrollPane:Patch?
     private var exhausted: (at: Spot, direction:Int, image:[UInt8])?
 
@@ -94,19 +98,14 @@ struct AttemptMemory: Sendable {
         return false
     }
 
-    static func explicitScroll(_ goal:String) -> Bool {
-        let latest = RequestContinuity.latest(goal).normalized
-        return latest.hasAny(["滚","翻","滑","往下","往上","下拉","上拉","scroll"]) &&
-            latest.hasAny(["继续","再来","再往","一直","多次","连续","再滚","再滑","两次","三次","再翻","again"])
-    }
-    func stalls(_ action:SailAction, in scene:Snapshot, goal:String) -> Bool {
+    func stalls(_ action:SailAction, in scene:Snapshot) -> Bool {
         guard case .scroll(let lines,let p) = action, let exhausted, scrollPlace == Place(scene),
-              !Self.explicitScroll(goal), lines.signum() == exhausted.direction else { return false }
+              lines.signum() == exhausted.direction else { return false }
         let point = p ?? scene.scrollAnchor ?? Spot(0.5,0.5)
         return point.distance(to:exhausted.at) < 0.28 && Self.same(exhausted.image,Self.cells(scene,area:scrollPane ?? .full))
     }
-    /// Confirm vertical displacement in independent bands of the same pane.
-    /// An animated card, focus flash or changing spinner is insufficient.
+    /// Sampling hint only. A change in a few columns can end the settling
+    /// wait but never confirms delivery to a list.
     static func moved(_ a:Luma, _ b:Luma, at point:Spot, lines:Int, pane:Patch = .full) -> Bool {
         let w = a.width, h = a.height
         guard w == b.width, h == b.height, w>=24, h>=32 else { return false }
@@ -151,11 +150,20 @@ struct AttemptMemory: Sendable {
               before.windowBounds == after.windowBounds, after.canKeepCue(from:before),
               after.browserTitleID == before.browserTitleID else { return false }
         let old = Self.cells(before,area:pane), new = Self.cells(after,area:pane)
-        if scrollPlace != Place(before) || scrollPane != pane || (trail.last.map { !Self.same($0,old) } ?? true) {
-            scrollPlace = Place(before); scrollPane = pane; trail = [old]
+        // When the receiver has a readable offset (including zero), it is
+        // authoritative. Don't spend time indexing the image in that case.
+        let prior = offset == nil ? ScrollContent(before,pane:pane) : nil
+        let current = offset == nil ? ScrollContent(after,pane:pane) : nil
+        if scrollPlace != Place(before) || scrollPane != pane || (trail.last.map { !Self.same($0.cells,old) } ?? true) {
+            scrollPlace = Place(before); scrollPane = pane; trail = [Visit(cells:old,content:prior)]
         }
-        let repeated = trail.contains { !$0.isEmpty && Self.same($0,new) }
-        let moved = before.sample.flatMap { a in after.sample.map { Self.moved(a,$0,at:point,lines:lines,pane:pane) } } ?? false
+        let shift = prior.flatMap { a in current.flatMap { a.displacement(to:$0) } }
+        let moved = shift?.signum() == lines.signum()
+        let repeated = trail.dropLast().contains { visit in
+            guard !visit.cells.isEmpty, Self.same(visit.cells,new) else { return false }
+            guard moved, let current, let earlier = visit.content else { return true }
+            return !current.distinct(from:earlier)
+        }
         var displacements = [Int:Int]()
         let labels = Dictionary(grouping:after.words.filter { !$0.requiresReview },by:\.text)
         let original = Dictionary(grouping:before.words.filter { !$0.requiresReview },by:\.text)
@@ -172,14 +180,13 @@ struct AttemptMemory: Sendable {
             if delta != 0 { displacements[delta,default:0] += 1 }
         }
         let anchors = displacements.contains { $0.key.signum() == lines.signum() && $0.value >= 2 }
-        let contrary = displacements.contains { $0.key.signum() == -lines.signum() && $0.value >= 2 }
-        // A sparse page can move while most coarse cells stay white. A
-        // repeated multi-screen cycle still needs an independent offset.
-        let visual = !contrary && (anchors || moved) && (!repeated || trail.count == 1)
+        let contrary = shift?.signum() == -lines.signum() ||
+            displacements.contains { $0.key.signum() == -lines.signum() && $0.value >= 2 }
+        let visual = (anchors || moved) && !repeated
         // AX offsets grow downward while content moves upward.
         let advanced = !contrary && (offset.map { $0.isFinite && $0 * Double(lines.signum()) < 0 } ?? visual)
         if trail.count >= 6 { trail.removeFirst() }
-        if !new.isEmpty { trail.append(new) }
+        if !new.isEmpty { trail.append(Visit(cells:new,content:current)) }
         exhausted = advanced ? nil : (point,lines.signum(),new)
         return advanced
     }

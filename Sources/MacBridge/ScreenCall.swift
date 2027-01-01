@@ -227,11 +227,20 @@ public enum DuplexStatus: Sendable {
     private var voiceContinues:Bool {
         guard stream != nil, sessionReady, capture != nil, routeWait == nil, !failedPeer,
               quietOperation?() == true else { return false }
-        let now = ProcessInfo.processInfo.systemUptime
+        return activeMicrophone(at:ProcessInfo.processInfo.systemUptime)
+    }
+    private func activeMicrophone(at now:TimeInterval) -> Bool {
         #if VOX_RTC && canImport(VoxRTC)
         if let nativePump { return nativePump.timing.ongoing(at:now) }
         #endif
         return inputTiming.ongoing(at:now)
+    }
+    // Called synchronously while consuming a transcript. Use only the
+    // capture clock here. A fresh run or a stalled input cannot join text.
+    private func matchesCapture(_ onset:TimeInterval, _ span:TimeInterval) -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        return capture != nil && routeWait == nil && !failedPeer && now - onset >= span &&
+            activeMicrophone(at:now) && latestOnset == onset
     }
     private var localPause: LiveInputTiming.Pause? {
         guard sessionReady, capture != nil, routeWait == nil, !failedPeer,
@@ -785,6 +794,7 @@ public enum DuplexStatus: Sendable {
             let held = stream?.waitingOnCoverage == true
             let wasCollecting = stream?.collectingFragment == true
             guard let effect = try stream?.consume(packet, automaticAfterPause:automatic,
+                                                    matchesCapture: matchesCapture,
                                                     claimOnset: claimSpeechOnset) else { return }
             if !wasCollecting && stream?.collectingFragment == true {
                 localInputStatus?(.collecting,speechTurn)

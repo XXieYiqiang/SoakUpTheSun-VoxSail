@@ -128,12 +128,23 @@ import Foundation
                     continue
                 }
                 // A speech decision or the tail of a cancelled producer
-                // can briefly hold the slot. Recheck availability for at
-                // most one prefix lifetime. Only reserve once, below.
+                // can briefly hold the slot. Do not renew that allowance.
                 if temporarilyBusy() {
                     let start = now()
                     let limit = retryUntil ?? start.advanced(by:SpeechFlights.prefixLifetime)
                     retryUntil = limit
+                    // The last fragment can land after the first alarm.
+                    // Check when that fragment actually goes idle, leaving
+                    // time for an alternative inside the original budget.
+                    // A preview never owns dispatch. A checked row or
+                    // cancellation still disarms the timer above.
+                    if let expiry = primary?.partialExpiry, expiry > start, let began {
+                        let deadline = PlanCoordinator.current?.deadline ?? began + PlanCoordinator.Policy().firstStep
+                        if expiry + SpeechFlights.prefixLifetime <= deadline {
+                            schedule(expiry)
+                            continue
+                        }
+                    }
                     if start < limit {
                         let again = min(limit,start.advanced(by:.milliseconds(200)))
                         schedule(again)

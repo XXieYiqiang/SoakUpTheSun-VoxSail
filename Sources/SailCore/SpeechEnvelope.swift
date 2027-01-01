@@ -9,6 +9,7 @@ struct SpeechEnvelope {
     private(set) var mediaEnd:Int?
     private(set) var accepted = ""
     private var owner:UUID?
+    var admittedOwner:UUID? { valid ? owner : nil }
     private var valid = false
     private var admittedAt:ContinuousClock.Instant?
     private var latestAt:ContinuousClock.Instant?
@@ -141,12 +142,12 @@ struct SpeechEnvelope {
     private(set) var missingSource = false
 
     mutating func append(turn:Int, revision:Int, delta:String, end:Int?, at now:ContinuousClock.Instant,
-                         source:String? = nil, start:Int? = nil) {
+                         source:String? = nil, start:Int? = nil, sameCapture:Bool = false) {
         if self.turn != turn { self = SpeechEnvelope(); self.turn = turn }
         guard revision > self.revision else { return }
         let formatting = Self.separator(delta)
         if revision != self.revision + 1 { continuous = false }
-        if let start, let mediaEnd, start - mediaEnd > SpeechRechecks.quietMS { continuous = false }
+        if !sameCapture, let start, let mediaEnd, start - mediaEnd > SpeechRechecks.quietMS { continuous = false }
         if source == nil && !formatting {
             missingSource = true
         }

@@ -55,7 +55,7 @@ package struct OpenTaskReading: Sendable, Equatable {
     extend 表示用户明确补全对象、指定新条件、追加同任务下一步或明确要求再做一次。correct 仅表示用户已明确纠正原任务并说全了替代目标。duplicate 是复述或催促，separate 是独立新任务，aside 是无关说话、引用或撤回，incomplete 是残句、歧义或尚未说完的改口。不要把猜测、停顿、单纯附和或屏幕里的信息当成授权。
     unaffected 仅表示用户明确在补充同一任务且尚未发出的原步骤（对象、参数、范围和效果）完全不受影响。不得用它确认、替换或发起新步骤。若有改口、否定、范围变化、缺少指向或无法证明，禁止选它。此时 route 必须为 automatic，gesture 为 none。
     route 是后续规划路径。仅 extend 且无需分析时可选 ready_tool（单次打开应用或网页搜索）、ready_screen（需要画面）或 ready_parallel（两者都可能完成同一首步），否则选 automatic。
-    planFirst 表示新要求需要先分析。仅在 extend 且无需进一步推理、第一步已确定时，可给一个当前画面可见目标的 click 或 scroll。坐标为相对整屏左上角的千分比整数，向下滚动 lines 为负，单次最多 12 行。点击时 lines 为 0。目标只是输入框时仅定位框，禁止代填搜索词。不得重复已执行的动作。其他情况 gesture 选 none 且 x、y、lines 都为 0。只按指定结构返回。
+    planFirst 表示新要求需要先分析。仅在 extend 且无需进一步推理、第一步已确定时，可给一个当前画面可见目标的 click、scroll_down（向下）或 scroll_up（向上）。x、y 为相对整屏左上角的千分比整数，滚动时指向目标区域内的正文，lines 为 1 至 12 的正整数。点击时 lines 为 0。目标只是输入框时仅定位框，禁止代填搜索词。不得重复已执行的动作。其他情况 gesture 选 none 且 x、y、lines 都为 0。只按指定结构返回。
     """
     static let schemaName = "open_task"
     // This reader has one local recipient and no desktop tools. It may
@@ -108,8 +108,8 @@ package struct OpenTaskReading: Sendable, Equatable {
             "relation":["type":"string","enum":Relation.allCases.filter { !assignment || $0 != .unaffected }.map(\.rawValue)] as Map,
             "planFirst":["type":"boolean"],
             "route":["type":"string","enum":PlanningRoute.allCases.map(\.rawValue)] as Map,
-            "gesture":["type":"string","enum":["none","click","scroll"]] as Map,
-            "x":["type":"integer"], "y":["type":"integer"], "lines":["type":"integer"]
+            "gesture":["type":"string","enum":["none","click",PlannerCapabilities.wheelUp.name,PlannerCapabilities.wheelDown.name]] as Map,
+            "x":["type":"integer"], "y":["type":"integer"], "lines":["type":"integer","minimum":0,"maximum":12] as Map
         ]
         if assignment {
             fields["candidate"] = ["type":"integer","enum":[0,1,2,3]] as Map
@@ -164,15 +164,16 @@ package struct OpenTaskReading: Sendable, Equatable {
         let permitsGesture = (relation == .extend || (candidate == 0 && relation == .separate)) && complete != false
         let op = try row.string("gesture")
         let x = try row.number("x"), y = try row.number("y"), lines = try row.number("lines")
-        guard (0...1000).contains(x), (0...1000).contains(y), (-12...12).contains(lines) else { throw invalid }
+        guard (0...1000).contains(x), (0...1000).contains(y), (0...12).contains(lines) else { throw invalid }
         var gesture:Instruction?
         if op == "none" {
             guard x == 0, y == 0, lines == 0 else { throw invalid }
         } else {
-            guard permitsGesture, !think, (op == "click" && lines == 0) || (op == "scroll" && lines != 0)
+            let wheel = op == PlannerCapabilities.wheelUp.name || op == PlannerCapabilities.wheelDown.name
+            guard permitsGesture, !think, (op == "click" && lines == 0) || (wheel && lines > 0)
             else { throw invalid }
             var step:[String:Any] = ["op":op,"at":[x,y]]
-            if op == "scroll" { step["lines"] = lines }
+            if wheel { step["lines"] = lines }
             gesture = try PlanDecoder.decodeStep(step)
         }
         let path = hasRoute ? try row.string("route") : PlanningRoute.automatic.rawValue

@@ -7,7 +7,8 @@ enum PlannerAction: Hashable, Sendable {
         case desktop, observation, annotation, task, interaction, execution
     }
 
-    case launch, click(Press), tap, select, hover, drag, scroll, type, shortcut, hold, sustain, release
+    enum Wheel: Sendable { case up, down, signed }
+    case launch, click(Press), tap, select, hover, drag, scroll(Wheel), type, shortcut, hold, sustain, release
     case activateControl, navigateTab, switchWindow, manageWorkspace
     case locate, detail, history, display
     case draw, adjustMark, editCaption, moveMark, style, erase, restore
@@ -102,6 +103,11 @@ enum PlannerCapabilities {
     // The streaming form is sealed as soon as the application name closes.
     // A normal open may still receive a trailing review request.
     static let immediateLaunch = Operation("activate_application", .launch, "app", form: .fixed)
+    // Native tools always identify a viewport and an unambiguous direction.
+    // The old signed form belongs to the standalone JSON decoder only.
+    static let wheelUp = Operation("scroll_up", .scroll(.up), "at lines", form: .fixed)
+    static let wheelDown = Operation("scroll_down", .scroll(.down), "at lines", form: .fixed)
+    static let signedWheel = Operation("scroll", .scroll(.signed), "lines", optional: "at")
 
     // The first spelling is the canonical JSON step for a native function.
     static let operations: [Operation] = [
@@ -113,7 +119,7 @@ enum PlannerCapabilities {
         .init("select", .select, "text", optional: "kind", form: .exact),
         .init("hover_at", .hover, "at", form: .fixed), .init("hover", .hover, "at"),
         .init("drag_to", .drag, "at end", form: .fixed), .init("drag", .drag, "at end"),
-        .init("scroll", .scroll, "lines", optional: "at"),
+        wheelUp, wheelDown, signedWheel,
         .init("type_text", .type, "text", form: .fixed), .init("type", .type, "text"),
         .init("hotkey", .shortcut, "chord", form: .fixed), .init("key", .shortcut, "chord"),
         .init("hold", .hold, "ms", optional: "chord at kind"),
@@ -140,7 +146,7 @@ enum PlannerCapabilities {
     ]
     static let byName = Dictionary(uniqueKeysWithValues: operations.map { ($0.name, $0) })
     static let canonical = Dictionary(operations.map { ($0.action, $0.name) }, uniquingKeysWith: { first, _ in first })
-    static let chainOps = Set(operations.filter { $0.action.canChain }.map(\.name))
+    static let chainOps = Set(operations.filter { $0.action.canChain && $0.action != .scroll(.signed) }.map(\.name))
 
     /// The classifier selects a suggestion already present in the local
     /// snapshot. No parsing of an arbitrary suffix into a new task number.

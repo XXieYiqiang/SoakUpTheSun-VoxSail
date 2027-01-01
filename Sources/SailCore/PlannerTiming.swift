@@ -21,7 +21,7 @@ import os
     private var building: ContinuousClock.Instant?
     private var sent: ContinuousClock.Instant?
     private var transport: LatencyKind?
-    private var responded = false
+    private var responseAt: ContinuousClock.Instant?
     private var accepted = false
     private var ended = false
     // URLSession runs off the main actor. Copy only the status and failure
@@ -180,7 +180,7 @@ import os
         if let ms = times.serverMS { record(.reportedServer,ms) }
         if let content = times.content, let firstAccepted {
             record(.contentToStep,elapsed(content,firstAccepted))
-        } else if times.content == nil && !responded {
+        } else if times.content == nil && responseAt == nil {
             record(.noContent,LatencyTrace.ms(since:sent),outcome:outcome == .ok ? .unchanged : outcome)
         }
     }
@@ -310,12 +310,13 @@ import os
     var awaitingStep: Bool { sent != nil && !ended && !expired && !accepted }
     // A partial argument is useful while bytes are arriving. It is not
     // an action and must not disarm recovery for a stalled connection.
+    var partialExpiry:ContinuousClock.Instant? {
+        guard awaitingStep, let last = wire.withLock({ $0.lastContent }) ?? responseAt else { return nil }
+        return last + SpeechFlights.prefixLifetime
+    }
+
     func canBackUp(at now:ContinuousClock.Instant = .now) -> Bool {
-        guard awaitingStep else { return false }
-        if let last = wire.withLock({ $0.lastContent }) {
-            return last.duration(to:now) >= SpeechFlights.prefixLifetime
-        }
-        return !responded
+        awaitingStep && (partialExpiry.map { $0 <= now } ?? true)
     }
 
     func received(_ progress: PlanProgress) {
@@ -325,8 +326,8 @@ import os
     }
 
     func firstResponse() {
-        guard !ended, !responded, let sent else { return }
-        responded = true
+        guard !ended, responseAt == nil, let sent else { return }
+        responseAt = .now
         record(.firstResponse, LatencyTrace.ms(since: sent))
     }
 

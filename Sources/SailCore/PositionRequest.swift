@@ -35,13 +35,13 @@ enum PositionRequest: Sendable {
         case .streamed:
             return location + #"""
 
-            只返回一个 JSON 对象。先写 after，再写仅含一项的 steps，如 {"after":"observe","steps":[{"op":"click","at":[300,420]}]}。单击用 click，确需双击用 double_click。禁止修饰键和文字输入。看不清用 detail，加载中用 watch 和 seconds，翻页用 scroll 和 lines。
-            """# + (direct ? "定位前先核实，不猜位置。" : "目标不明确用 ask 和 text。")
+            只返回一个 JSON 对象。先写 after，再写仅含一项的 steps，如 {"after":"observe","steps":[{"op":"click","at":[300,420]}]}。单击用 click，确需双击用 double_click。禁止修饰键和文字输入。看不清用 detail，加载中用 watch 和 seconds。
+            """# + PlannerTools.wheelGuide + (direct ? "定位前先核实，不猜位置。" : "目标不明确用 ask 和 text。")
         case .single:
             return location + #"""
 
-            只输出一个 JSON 对象，无解释和代码块。目标明确时返回 {"op":"tap","at":[横坐标,纵坐标]}，仅在图标需要双击时加 "kind":"double"。看不清用 {"op":"detail"}，加载中用 {"op":"watch","seconds":2}，需要翻页用 {"op":"scroll","lines":-4}。
-            """# + (direct ? "定位前先核实，不猜位置。" : #"有歧义或目标不在前台用 {"op":"ask","text":"一个简短问题"}。"#)
+            只输出一个 JSON 对象，无解释和代码块。目标明确时返回 {"op":"tap","at":[横坐标,纵坐标]}，仅在图标需要双击时加 "kind":"double"。看不清用 {"op":"detail"}，加载中用 {"op":"watch","seconds":2}。
+            """# + PlannerTools.wheelGuide + (direct ? "定位前先核实，不猜位置。" : #"有歧义或目标不在前台用 {"op":"ask","text":"一个简短问题"}。"#)
         }
     }
 

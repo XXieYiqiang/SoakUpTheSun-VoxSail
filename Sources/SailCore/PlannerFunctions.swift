@@ -172,7 +172,8 @@ extension PlannerCapabilities {
     }
 
     private static let sharedSteps: [Variant] = [
-        .init([.scroll], ["lines": .lines]), .init([.detail]), .init([.ask], ["text": .text]),
+        .init([.scroll(.up), .scroll(.down)], ["at": .point, "lines": .lines]),
+        .init([.detail]), .init([.ask], ["text": .text]),
         .init([.watch], ["seconds": .seconds])
     ]
     static let positionSteps: [Variant] = [
@@ -188,7 +189,6 @@ extension PlannerCapabilities {
         .init([.shortcut, .sustain], ["chord": .nonempty(90)]),
         .init([.type, .select, .handoff], ["text": .text]),
         .init([.launch], ["app": .nonempty(70)]),
-        .init([.scroll], ["at": .point, "lines": .lines]),
         .init([.delay], ["ms": .delay]), .init([.wait], ["for": .waitFor]),
         .init([.nameTask], ["name": .taskName]), .init([.takeNote], ["text": .note]),
         .init([.hold], ["chord": .nonempty(90), "ms": .duration]),
@@ -230,7 +230,7 @@ extension PlannerCapabilities {
                 }
                 return array(["anyOf": variants.compactMap { $0.definition(scope, direct: direct) }], 1, scope == .position ? 1 : 12)
             case .waitFor: return choices(direct || scope == .position || scope == .inspect ? ["screen"] : ["screen", "user", "step"])
-            case .lines: return integer(-60, 60)
+            case .lines: return integer(1, 60)
             case .seconds: return integer(1, 600)
             case .delay: return integer(0, 3000)
             case .duration: return integer(30, 10000)

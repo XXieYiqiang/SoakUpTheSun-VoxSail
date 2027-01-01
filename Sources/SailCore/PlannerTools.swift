@@ -8,6 +8,8 @@ enum PlannerTools {
         PlannerCapabilities.functionByName[name]?.action.isAside == true
     }
 
+    static let wheelGuide = "向下看后文用 scroll_down，向上看前文用 scroll_up。lines 为正行数，at 落在目标区域内可见的正文上，避开标题、空白和边缘。"
+
     private static func operatingGuide(history: Bool, marks: Bool, workspace: WorkspaceTools, openingOnly: Bool, direct: Bool, redirect: Bool) -> String {
         var sections = [
             "只调用函数。核对 goal、补充与回执，继续未完成部分。" +
@@ -19,6 +21,7 @@ enum PlannerTools {
                 : "同一窗口内可确定的连续操作用一次 act。先写 after=observe、sequence（单步 false，2–12 步 true），再写 steps，每步先写 op。聚焦快捷键 hotkey 和已明确的原文 type_text 可放同组。仅用户明确要求提交时追加 return。新页面、候选列表或目标需核实时结束本组，观察后继续。memo、title 不变时留空。",
             "单个目标用 point_out，多个或并列用 draw。rect 为整屏左、上、宽、高，宽高为正，左+宽、上+高均不超过 1000。保留此前指定的对象和比较标准，估计需说明依据。简答用 reply，尚有后续填 finished=false。全部完成才用 done。"
         ]
+        sections.append(wheelGuide)
         if !openingOnly { sections.append("可附加 task 命名或 take_note 记下跨页事实，不触发操作。") }
         if marks { sections.append("修改现有标注只用 marks 中的编号。") }
         if history { sections.append("确需回看用 look_back，定位仍以当前整屏为准。") }
@@ -107,7 +110,8 @@ enum PlannerTools {
                 case .review, .tidy:
                     guide = "\n只用当前标注工具。每次指定一个已有编号，每个标注只改一次。无需修改用 done。"
                 case .position:
-                    guide = "\n用 act，after 为 observe，steps 仅一项。单击用 click，确需双击用 double_click，传入 at。翻页用 scroll。看不清用 look_closer，未加载用 wait。rect 宽高为正，左+宽、上+高均不超过 1000。" +
+                    guide = "\n用 act，after 为 observe，steps 仅一项。单击用 click，确需双击用 double_click，传入 at。" + wheelGuide +
+                        "看不清用 look_closer，未加载用 wait。rect 宽高为正，左+宽、上+高均不超过 1000。" +
                         (direct ? "结合目标和当前画面自行定位，不发起确认。" : "有歧义用 ask。")
                 case .inspect:
                     guide = "\n只调用一次观察工具。优先用 point_out 或 draw 指出结果，不输出操作。rect 宽高为正，左+宽、上+高均不超过 1000。"
@@ -436,6 +440,9 @@ struct ToolAssembly {
                 continue
             }
             do {
+                guard op != PlannerCapabilities.signedWheel.name else {
+                    throw ProposalError("请指定滚动方向和位置。")
+                }
                 guard WorkspaceTools.operations[op] == nil else {
                     throw ProposalError("窗口工具必须单独调用。")
                 }

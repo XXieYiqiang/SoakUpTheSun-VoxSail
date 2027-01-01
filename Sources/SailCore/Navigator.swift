@@ -279,6 +279,8 @@ import Foundation
         // Its producer may have started after the Trip's original goal.
         var openingGoal: String?
         var retainedTarget: RetainedTarget?
+        // A hint to read the new utterance, never a text value or a gesture.
+        var readingTarget: (source: ReceiptTarget, page: Int?)?
     }
     private var addition: LiveAddition? {
         get { session.addition }
@@ -2868,7 +2870,14 @@ extension Navigator {
                       addition?.worker == token, addition?.retainedTarget == nil,
                       source.focus.field != nil, model.forecastStillCurrent(source),
                       let scope = session.plans.foreground, scope.turn == next.turn else { return }
-                prepareReading(next,model,in:source,for:trip,token:token,scope:scope,replacing:true)
+                if !scope.available, scope.canValidate, policy.evidence == next {
+                    // This scope already spent both attempts (e.g. a tool
+                    // handed off to vision). Restart on the new admission.
+                    // The old scope cannot issue a third request.
+                    addition?.readingTarget = (ReceiptTarget(source),source.browserTitleID)
+                } else {
+                    prepareReading(next,model,in:source,for:trip,token:token,scope:scope,replacing:true)
+                }
             }
             flights.checkTarget = { [weak self] head, old, new in
                 guard let self, self.run == token, self.addition?.worker == token,
@@ -3522,6 +3531,10 @@ extension Navigator {
                     continue
                 }
                 guard current.steps.count < policy.steps else { throw SailError("已达到本次任务步数上限。") }
+                if !retrying, try await mergePendingEntry(current,token:token) {
+                    finalMessage = ""
+                    continue
+                }
                 if !retrying, try await prepareLiveOperation(current,token:token) { continue }
                 var planning = stepTiming(token)
                 planning?.begin(.planning)
@@ -3840,6 +3853,14 @@ extension Navigator {
                 guard let spoken = session.conversation.inputSource(evidence,task:current.id) else {
                     throw SailError("本次操作的语音依据已过期，未继续操作。")
                 }
+                // A timer and the next transcript can be queued on the
+                // same actor turn. Re-enter through the normal ownership
+                // and target checks after draining that short burst.
+                if let end = evidence.inferredEnd, unresolvedSpeech == nil, addition == nil,
+                   end + session.plans.policy.merge > .now {
+                    _ = try await awaitSpeech(token,message:nil,until:end + session.plans.policy.merge)
+                    continue
+                }
                 // Do not dispatch a proposal behind a newer, unclassified
                 // spelling. A wakeup reruns target checks and applies any
                 // replacement before a payload reaches the input driver.
@@ -3887,6 +3908,23 @@ extension Navigator {
                     guard woke else { throw SailError("未确认完整要求，已停在输入之前。") }
                     continue
                 }
+            }
+            // A fast, text-only final reply can beat the next transcript.
+            // Keep the opening available for a scored update while the
+            // source is still speaking. No gesture, mark or confirmed
+            // response waits here, and waking never renews the deadline.
+            if fromModel, policy.continuousLive, policy.runsDirectly, !reviewedOutput,
+               unresolvedSpeech == nil, addition == nil, !rehearsal, !readOnlyReturn, !localReturn,
+               !hintsOnly, !current.inspectionOnly, current.steps.isEmpty, !surface.inputIsHeld,
+               pending.count == 1, next == .complete, case .answer = item.action, item.replyPin == nil,
+               let evidence = policy.evidence, evidence.purpose == .plan, evidence.step == 0,
+               speakingForTask?(current.id) == true,
+               let source = session.conversation.inputSource(evidence,task:current.id),
+               policy.liveCommand?(source.trimmed) == .listening,
+               ContinuousClock.now < evidence.receivedAt + SpeechRechecks.first {
+                _ = try await awaitSpeech(token,message:"正在听后续要求。",
+                                          until:evidence.receivedAt + SpeechRechecks.first,input:evidence)
+                continue
             }
             if fromModel, unresolvedSpeech == current.id, held == nil, earlyTarget?.protectsHead != true {
                 // The scope of a comparison can arrive after its scroll.
@@ -4008,7 +4046,7 @@ extension Navigator {
             let action = item.action
             if action.changesDesktop {
                 try requireScope(item,in:scene)
-                if current.attempts.stalls(action,in:scene,goal:current.goal) {
+                if current.attempts.stalls(action,in:scene) {
                     LatencyTrace.record(.methodExhausted,outcome:.unchanged,task:current.id,kind:.scroll)
                     throw SailError("同一列表没有新内容或已回到先前位置，已停止重复滚动。")
                 }
@@ -4463,6 +4501,34 @@ extension Navigator {
         return .updated(revision)
     }
 
+    /// Coalesce a replacement of a discarded text proposal before capturing
+    /// or paying for an intermediate request. Other openings stay immediate.
+    private func mergePendingEntry(_ current: Trip, token: UUID) async throws -> Bool {
+        guard let hint = session.plans.valuePreparation, hint.step == 0, current.steps.isEmpty,
+              current.id == hint.request.task, hint.request == policy.evidence,
+              hint.request.amendment, !hint.request.waitsForBoundary,
+              !awaitingSpeechRevision, !holdingForSpeech, addition == nil,
+              !session.actions.pending(current.id), !surface.inputIsHeld else { return false }
+        let cadence = session.plans.policy
+        let start = hint.request.receivedAt
+        // The next delta can arrive during the first capture. Give an
+        // actively speaking source the normal merge interval, never a
+        // fresh interval after each wake. Settled input has no delay.
+        if unresolvedSpeech == nil, speakingForTask?(current.id) == true,
+           start + cadence.merge > .now {
+            _ = try await awaitSpeech(token,message:nil,until:start + cadence.merge)
+        }
+        if addition == nil, unresolvedSpeech == current.id, unreviewedTurn == hint.request.turn,
+           policy.evidence == hint.request, start + cadence.maximum > .now {
+            _ = try await awaitSpeech(token,message:nil,until:start + cadence.maximum)
+        }
+        guard canConsumeAddition(token) else { return false }
+        if let next = policy.evidence, next.continues(hint.request) {
+            addition?.readingTarget = (hint.source,hint.page)
+        }
+        return applyAddition(token)
+    }
+
     // A typed proposal that was replaced, or a verified focus transition,
     // can predict a read-only verification. The visual planner never
     // supplies an argument or any authority to enter it.
@@ -4515,8 +4581,15 @@ extension Navigator {
         switch policy.liveCommand?(spoken.trimmed) {
         case .ready: return true
         case .listening:
-            // Both a retained opening and a follow-up preview can
-            // prepare a spelling. The read has no input authority.
+            // An accepted amendment may precede the input boundary by
+            // one clock tick. A verified editor on the same page can
+            // start a blind read now. Delivery still needs a fresh check.
+            if let hint = session.plans.valuePreparation, hint.request == request,
+               hint.step == request.step, request.step > 0, request.task == task,
+               request.purpose == .extend, request.amendment, request.correctionStart == nil,
+               !request.scansList, !request.checksPause, !request.checksCompletion {
+                return true
+            }
             return (request.waitsForBoundary && request.step > 0) ||
                 (request.step == 0 && request.amendment && request.preservesFirst)
         case .none: return speakingForTask?(task) != true
@@ -5733,7 +5806,9 @@ extension Navigator {
         var scrollOffset:Double?
         if case .scroll(let lines,let point) = action, policy.runsDirectly {
             let moment = sending?.moment
-            let pane = moment?.scrollPane ?? updated.visibleWindowPatch ?? .full
+            let pane = moment?.scrollPane ?? ScrollContent.neighborhood(
+                updated.visibleWindowPatch ?? .full, at: point ?? updated.scrollAnchor ?? Spot(0.5,0.5),
+                sample: updated.sample)
             // A composited list or its AX bar can settle after the first
             // stable image. Give a delayed compositor a bounded read-only
             // recovery window. Only the final sample enters the history.
@@ -7637,6 +7712,13 @@ extension Navigator {
         if update.retainedTarget == nil || update.through != current.steps.count ||
            session.plans.valuePreparation?.request != policy.evidence {
             session.plans.valuePreparation = nil
+        }
+        if let target = update.readingTarget, update.retainedTarget == nil,
+           update.through == 0, current.steps.isEmpty, pending.isEmpty,
+           let next = policy.evidence, next.task == current.id, next.step == 0, next.waitsForBoundary,
+           next.amendment, next.explicitContinuation, next.preservesFirst, !next.revisedOpening,
+           next.correctionStart == nil, !next.scansList, !next.checksPause, !next.checksCompletion {
+            session.plans.valuePreparation = (next,target.source,target.page,0)
         }
         if let evidence = policy.evidence, evidence.task == current.id, evidence.purpose == .extend,
            evidence.amendment, !evidence.waitsForBoundary, !evidence.scansList, evidence.correctionStart == nil,

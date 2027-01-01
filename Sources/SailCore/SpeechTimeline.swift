@@ -18,6 +18,10 @@ package struct SpeechRequest: Sendable, Equatable {
     package var amendment: Bool { prefixBytes > 0 }
     package var explicitContinuation = false
     var waitsForBoundary = false
+    // A transcript timer can start planning without certifying microphone
+    // silence. Delivery gets one merge window, shared with capture and
+    // planning, to drain a newer revision already in transit.
+    var inferredEnd: ContinuousClock.Instant?
     var preservesFirst = false
     var anchoredFirst = false
     // The model retired an admitted opening before delivery. This scopes
@@ -131,6 +135,24 @@ struct SpeechTimeline {
         return true
     }
     var preservingFirst:Bool { rolling?.request.preservesFirst == true }
+    // An explicit continuation and the opening receipt can cross in
+    // flight. In either order only the last scored range may stay open.
+    func hasScoredRemainder(_ span:SpeechEnvelope, progress:SpeechDecision.Progress,
+                            at now:ContinuousClock.Instant) -> Bool {
+        guard !invalid, !veto, span.intact, span.turn == turn, let task = progress.task,
+              task == span.admittedOwner, progress.step > 0,
+              lastClaim > max(closedThrough,interruptedThrough) else { return false }
+        if let (next,signal) = coveredAmendment(turn:turn,span:span,now:now) {
+            return signal.revision == .independent && next.purpose == .extend &&
+                next.task == task && next.step == progress.step
+        }
+        guard let request, request.task == task, request.purpose == .extend,
+              request.preservesFirst, request.step == 0, progress.step == 1,
+              request.revision == span.revision, request.revision == lastClaim,
+              request.coverage == span.effectiveBytes,
+              request.receivedAt.duration(to:now) < SpeechCadence.associationLimit else { return false }
+        return true
+    }
     // After a receipt, one idle worker can use a longer scored range
     // to plan the next step. Another preview needs another receipt.
     var pendingProgress:SpeechRequest? {
@@ -158,7 +180,14 @@ struct SpeechTimeline {
     }
     mutating func updateContext(_ progress:SpeechDecision.Progress, executing:Bool) {
         if !executing || notice?.owner != progress { notice = nil }
-        guard let next = rolling?.request, next.correctionStart != nil else { return }
+        guard let (next,signal) = rolling else { return }
+        if signal.revision == .independent, next.step > 0,
+           !executing || progress.task != next.task || progress.step != next.step {
+            rolling = nil
+            reason = "continuationSuperseded"
+            return
+        }
+        guard next.correctionStart != nil else { return }
         if (next.task != nil && !executing) || progress.task != next.task || progress.step != next.step {
             rolling = nil
             reason = "correctionSuperseded"
@@ -317,9 +346,15 @@ struct SpeechTimeline {
         continuity = nil
         deliveredTail = nil
         let uninterrupted = lastClaim > max(closedThrough, interruptedThrough)
+        // The model's first-intact score concerns an unissued opening.
+        // Once this exact task has advanced, the same "keep" describes
+        // the remainder. It cannot retain an action or reopen a closed turn.
+        let afterOpening = executing && progress.step > 0 && progress.task != nil &&
+            span.admittedOwner == progress.task && prior?.step == 0
+        let remaining = afterOpening && signal?.revision == .independent
         if repair || !canPlan || signal == nil || signal?.revision == .refining || signal?.stage == .background ||
             signal?.revision == .unchanged || signal?.revision == .observation ||
-            signal?.firstIntact.map({ $0 < floor }) == true ||
+            (!remaining && signal?.firstIntact.map({ $0 < floor }) == true) ||
             (prior?.anchoredFirst == true && signal?.firstIntact == nil && signal?.revision != .independent) ||
             (signal?.scores.addressed ?? 0) < floor {
             interruptedThrough = item.revision
@@ -406,7 +441,7 @@ struct SpeechTimeline {
             guard let prior, prior.id == identity, prior.turn == turn,
                   prior.revision > interruptedThrough, prior.revision > closedThrough,
                   prior.purpose != .observe, prior.purpose != .repair,
-                  prior.step == 0, progress.step == 0, prior.task == nil || prior.task == progress.task,
+                  prior.step == 0, progress.step == 0 || remaining, prior.task == nil || prior.task == progress.task,
                   progress.task != nil, executing, !repair else {
                 reason = "noIndependentStep"
                 return .collect
@@ -455,7 +490,7 @@ struct SpeechTimeline {
            prior.step == 0, progress.step == 0 {
             claim.preservesFirst = true
         } else {
-            claim.preservesFirst = signal.revision == .independent && claim.amendment && !repair
+            claim.preservesFirst = signal.revision == .independent && progress.step == 0 && claim.amendment && !repair
         }
         claim.explicitContinuation = signal.revision == .supplement || claim.preservesFirst
         claim.scansList = signal.revision == .scan
@@ -477,7 +512,7 @@ struct SpeechTimeline {
         // step. Repeating it does not request that step again. Keep the
         // latest covered argument separately from the issued prefix.
         // A different tool recommendation alone is not a new step.
-        let cumulative = (signal.revision == nil && signal.stage == .ready &&
+        let cumulative = remaining || (signal.revision == nil && signal.stage == .ready &&
             (signal.route == prior?.route || (executing && prior?.purpose != .observe))) ||
             (claim.scansList && prior?.scansList == true)
         // The first interruption can replace the old proposal immediately.
@@ -537,10 +572,15 @@ struct SpeechTimeline {
     }
 
     mutating func finishAmendment(turn:Int, span:SpeechEnvelope,
-                                  now:ContinuousClock.Instant, planningOnly:Bool = false) -> (SpeechRequest,LiveDecision.Speech)? {
+                                  now:ContinuousClock.Instant, planningOnly:Bool = false,
+                                  inferredEnd:Bool = false) -> (SpeechRequest,LiveDecision.Speech)? {
         guard let (covered,signal) = coveredAmendment(turn:turn,span:span,now:now) else { return nil }
         var current = covered
         current.waitsForBoundary = planningOnly
+        if inferredEnd, !planningOnly, current.purpose == .extend, current.amendment,
+           !current.explicitContinuation, !current.anchoredFirst, current.correctionStart == nil {
+            current.inferredEnd = now
+        }
         publish(current)
         reason = "amendmentReady"
         return (current,signal)

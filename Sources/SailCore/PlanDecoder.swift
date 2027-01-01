@@ -215,8 +215,12 @@ public enum PlanDecoder {
             return .hover(try f.point("at"))
         case .drag:
             return .drag(try f.point("at"), try f.point("end"))
-        case .scroll:
+        case .scroll(.signed):
             return .scroll(try f.number("lines"), f.raw["at"] == nil ? nil : try f.point("at"))
+        case .scroll(let direction):
+            let lines = try f.number("lines")
+            guard lines > 0 else { throw ProposalError("滚动行数必须为正整数。") }
+            return .scroll(direction == .down ? -lines : lines, try f.point("at"))
         case .type:
             return .text(try f.string("text", max: 12000, allowWhitespace: true))
         case .shortcut:

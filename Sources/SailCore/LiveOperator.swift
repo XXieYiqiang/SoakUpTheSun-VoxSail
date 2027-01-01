@@ -865,9 +865,10 @@ public struct LiveOperator {
         return releaseAmendment(planningOnly:true)
     }
 
-    private mutating func releaseAmendment(planningOnly:Bool = false) -> Effect {
+    private mutating func releaseAmendment(planningOnly:Bool = false, inferredEnd:Bool = false) -> Effect {
         guard ready, !closed, handback == nil, speech.permitsModelRequest, !openVeto,
-              let (request, signal) = timeline.finishAmendment(turn:turn,span:envelope,now:.now,planningOnly:planningOnly)
+              let (request, signal) = timeline.finishAmendment(turn:turn,span:envelope,now:.now,
+                                                               planningOnly:planningOnly,inferredEnd:inferredEnd)
         else { return .none }
         routingReason = timeline.reason
         return publishRequest(request, signal:signal)
@@ -876,7 +877,7 @@ public struct LiveOperator {
     public mutating func reconsiderSpeech(for number:Int, paused:Bool, localEnd:Bool = false) -> Effect {
         if modelStream {
             guard paused, quiet || localEnd, number == turn else { return .none }
-            return releaseAmendment()
+            return releaseAmendment(inferredEnd:!localEnd)
         }
         guard ready, !closed, number == turn, !envelope.awaitingCoverage,
               payloadInterval == nil else { return .none }
@@ -1387,9 +1388,24 @@ public struct LiveOperator {
         return .admit(turn,revision,words,signal?.planFirst == true)
     }
 
+    // Live may timestamp only the last slice of a multi-syllable delta.
+    // Keep a scored remainder on its original clock only while that same
+    // microphone run and task are still active. The next bytes still need
+    // their own decision. A missing source, pause or takeover always wins.
+    private func continuesCapture(_ event:Event, gap:Int, at now:ContinuousClock.Instant,
+                                  matches:(TimeInterval,TimeInterval) -> Bool) -> Bool {
+        guard gap > SpeechRechecks.quietMS, Duration.milliseconds(gap) < SpeechCadence.associationLimit,
+              !quiet, !openVeto, speech.executing, !speech.answering, speech.permitsModelRequest,
+              timeline.hasScoredRemainder(envelope,progress:speech.progress,at:now),
+              event.event_id != nil, let onset = turnOnset, let origin = turnStartMS,
+              let start = event.start_ms, let finish = event.end_ms, finish > start, start > origin
+        else { return false }
+        return matches(onset,Double(finish-origin)/1000)
+    }
+
     /// For automatic sessions the byte stream is the sole transcript.
     /// Background results retire their own proposal without splicing words.
-    private mutating func appendModelSpeech(_ event: Event, delta: String, boundary: Bool,
+    private mutating func appendModelSpeech(_ event: Event, delta: String, boundary: Bool, sameCapture:Bool,
                                             now: ContinuousClock.Instant, restarting: Bool,
                                             claimOnset: (Int?) -> TimeInterval?) -> Effect {
         if boundary {
@@ -1418,7 +1434,7 @@ public struct LiveOperator {
         revision += 1
         if !boundary { envelope.joinSplitAddress(delta:delta,start:event.start_ms) }
         envelope.append(turn:turn,revision:revision,delta:delta,end:event.end_ms,at:now,
-                        source:event.event_id,start:event.start_ms)
+                        source:event.event_id,start:event.start_ms,sameCapture:sameCapture)
         words = envelope.activeSpelling
         timeline.advance(envelope,at:now,task:speech.progress.task)
         cadence.append(start:event.start_ms,end:event.end_ms,at:now,boundary:boundary,punctuation:punctuation)
@@ -1739,6 +1755,7 @@ public struct LiveOperator {
 
     package mutating func consume(_ data: Data, now: ContinuousClock.Instant = .now,
                                   automaticAfterPause: Bool = false,
+                                  matchesCapture: (TimeInterval,TimeInterval) -> Bool = { _,_ in false },
                                   claimOnset: (Int?) -> TimeInterval?) throws -> Effect {
         activeDecisionAt = nil
         focusRevision = nil
@@ -1869,11 +1886,14 @@ public struct LiveOperator {
                 boundary = quiet || (e.start_ms.flatMap { start in end.map { start - $0 > SpeechRechecks.quietMS } }
                     ?? (age > SpeechRechecks.quiet)) || age >= Self.chatterLifetime
             }
-            if boundary || revision == 0 {
+            let sameCapture = boundary && modelStream && automaticAfterPause && !restarting &&
+                age < SpeechCadence.associationLimit && !SpeechEnvelope.separator(delta) &&
+                mediaGap.map { continuesCapture(e,gap:$0,at:now,matches:matchesCapture) } == true
+            if (boundary && !sameCapture) || revision == 0 {
                 modelStream = speech.automaticSession && vocabulary == .current
             }
             if modelStream {
-                return appendModelSpeech(e,delta:delta,boundary:boundary,now:now,
+                return appendModelSpeech(e,delta:delta,boundary:boundary && !sameCapture,sameCapture:sameCapture,now:now,
                                          restarting:restarting,claimOnset:claimOnset)
             }
             let punctuation = !boundary && !words.trimmed.isEmpty &&
