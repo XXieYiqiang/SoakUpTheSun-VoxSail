@@ -101,6 +101,9 @@ enum InputDependency {
     package var scrollPane: Patch?
     package var scrollRange: ScrollRange?
     package var scrollReceiver:LatencyOutcome = .unverified
+    package internal(set) var entryVersion:UUID?
+    // Available only during the final check of a complete, owned entry.
+    package internal(set) var submittingEntry:String?
     package var sameScrollPane: (@MainActor () -> Bool)?
     package var readDisplacement: (@MainActor () -> Double?)?
     var onFirst: ((TimeInterval) -> Void)?

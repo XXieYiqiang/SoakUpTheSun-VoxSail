@@ -32,8 +32,8 @@ import Foundation
         var submission: UUID?
         var button: String?
 
-        init(task:UUID, scene:Snapshot, value:String) {
-            version = UUID()
+        init(write:UUID, task:UUID, scene:Snapshot, value:String) {
+            version = write
             target = ReceiptTarget(scene)
             page = scene.browserTitleID
             field = scene.focus.field?.nilIfEmpty
@@ -286,6 +286,10 @@ import Foundation
                                 intent:intent,target:ReceiptTarget(scene),page:scene.browserTitleID,
                                 submission:submission,operation:operation,written:written,state:.claimed)
         order.append(dispatch.id)
+        // Carry the identity of the actual write through the driver. A
+        // different worker cannot manufacture it by proposing Return.
+        if written != nil { dispatch.moment?.entryVersion = dispatch.id }
+        if case .written(let version) = submission { dispatch.moment?.entryVersion = version }
         if case .written(let version) = submission, case .button(let name)? = control(item,in:scene) {
             fields[version]?.button = name
         }
@@ -313,7 +317,7 @@ import Foundation
         guard let row = rows[id], active == id, row.state == .issued else { return }
         if case .text(let text) = item.action, !text.isEmpty, !scene.focus.secure,
            row.operation == item.action.hashValue, row.target.matchesView(scene), row.page == scene.browserTitleID {
-            record(Editor(task:row.task,scene:scene,value:text))
+            record(Editor(write:id,task:row.task,scene:scene,value:text))
         }
     }
     func acknowledged(_ id:UUID) {

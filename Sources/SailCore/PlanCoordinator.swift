@@ -219,6 +219,14 @@ import Foundation
     // A hint expires at the next proposal. Do not retain the previous
     // candidate or a screenshot to validate a new value.
     var valuePreparation: (request:SpeechRequest, source:ReceiptTarget, page:Int?, step:Int)?
+    // An input queued behind a focus click has a different step number
+    // from the visual proposal. Do not let issuing the click retire this
+    // independent, read-only check of the approved speech.
+    var queuedReading:(request:SpeechRequest,scope:Scope)?
+    func cancelQueuedReading() {
+        queuedReading?.scope.close()
+        queuedReading = nil
+    }
     private(set) var foreground:Scope?
     private var prepared: (turn:Int, words:String, scope:Scope)?
     init(policy:Policy = .init()) {
@@ -238,6 +246,7 @@ import Foundation
 
     func begin(task:UUID,worker:UUID,step:Int,turn:Int?,goal:String,retrying:Bool,deep:Bool,
                evidence:SpeechRequest? = nil) -> Scope {
+        cancelQueuedReading()
         if let foreground, retrying, foreground.task == task, foreground.worker == worker,
            foreground.step == step, foreground.turn == turn { return foreground }
         let scope = Scope(task:task,worker:worker,step:step,turn:turn,
@@ -255,6 +264,7 @@ import Foundation
     }
 
     func retireWorker() {
+        cancelQueuedReading()
         boundaryRevision = nil
         valuePreparation = nil
         foreground?.close()

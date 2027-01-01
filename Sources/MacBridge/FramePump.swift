@@ -252,8 +252,10 @@ struct CapturePacing {
     }
 
     func read(_ filter: SCContentFilter, config: SCStreamConfiguration, fps: Int, verify: Bool,
-              after:TimeInterval? = nil, adaptiveDisplay: UInt32? = nil) async throws -> CGImage
+              after:TimeInterval? = nil, adaptiveDisplay: UInt32? = nil,
+              keepWarm:Bool = false) async throws -> CGImage
     {
+        let requested = ProcessInfo.processInfo.systemUptime
         stop?.cancel()
         do {
             // A changing estimate must never interrupt a pending verification.
@@ -271,7 +273,10 @@ struct CapturePacing {
             if ticket == token {
                 stop?.cancel()
                 stop = Task { [weak self] in
-                    do { try await Task.sleep(for: .milliseconds(780)) } catch { return }
+                    // Keep the stream, never a pre-input verification frame,
+                    // across a model round trip on a live shared display.
+                    let idle:Duration = keepWarm ? .seconds(ScreenScope.maximumAge) : .milliseconds(780)
+                    do { try await Task.sleep(for: idle) } catch { return }
                     guard let self, token == ticket else { return }
                     self.clear()
                 }
@@ -286,7 +291,9 @@ struct CapturePacing {
             let first = try receiver.sample()
             // An idle notification advances the stream revision but keeps the
             // previous pixel buffer. Verification needs a new capture.
-            let capturedSince = verify ? max(start, after ?? start) : after
+            // Opening the stream can itself deliver the requested frame.
+            // Use display time, not the end of startCapture(), as the fence.
+            let capturedSince = verify ? max(requested, after ?? requested) : after
             let interval = max(0.028, 1.0 / Double(frequency))
             let until = start + Self.waitLimit(interval:interval,cold:first == nil,verify:verify)
             while true {
@@ -299,7 +306,9 @@ struct CapturePacing {
                     // The next callback confirmed idle pixels older than
                     // this input. Ask for a fresh still immediately.
                     if !eligible && fresh && frame.idle { break }
-                    let acceptable = eligible && (verify ? fresh && now - frame.captured < 0.120 : now - frame.updated < 0.45)
+                    let acceptable = eligible && (verify
+                        ? frame.captured > requested && frame.captured <= now && now - frame.captured < 0.120
+                        : now - frame.updated < 0.45)
                     if acceptable {
                         let copy = await Task.detached(priority: .userInitiated) { VideoMailbox.copy(frame.buffer) }
                             .value

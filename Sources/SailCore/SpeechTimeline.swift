@@ -391,11 +391,23 @@ struct SpeechTimeline {
             prior.map { $0.receivedAt.duration(to:now) < LiveOperator.chatterLifetime } == true
         let afterOpening = (executing || answered) && progress.step > 0 && progress.task != nil &&
             span.admittedOwner == progress.task && prior?.step == 0
-        let remaining = afterOpening && signal?.revision == .independent
+        // An utterance can start inside an existing task. Its first
+        // unissued step is relative to that admission, not step zero of
+        // the whole conversation. Accept the scored remainder only for
+        // the current owner. It cannot re-authorize any previous input.
+        let extending = executing && progress.step > 0 && progress.task != nil &&
+            span.admittedOwner == progress.task && prior.map {
+                $0.task == progress.task && $0.purpose == .extend && $0.step > 0 &&
+                $0.step <= progress.step && $0.explicitContinuation && !$0.amendment &&
+                $0.correctionStart == nil && !$0.checksPause && !$0.checksCompletion && !$0.scansList
+            } == true
+        let remaining = (afterOpening || extending) && signal?.revision == .independent
         let interrupted = repair || !canPlan || signal == nil || signal?.revision == .refining ||
             signal?.stage == .background || signal?.revision == .unchanged || signal?.revision == .observation ||
             (signal?.scores.addressed ?? 0) < floor
-        let weak = !remaining && signal?.firstIntact.map({ $0 < floor }) == true
+        let startsExtension = prior == nil && lastClaim == 0 && progress.step > 0 &&
+            progress.task != nil && signal?.revision == .supplement
+        let weak = !remaining && !startsExtension && signal?.firstIntact.map({ $0 < floor }) == true
         let missing = prior?.anchoredFirst == true && signal?.firstIntact == nil && signal?.revision != .independent
         if interrupted || weak || missing { interruptedThrough = item.revision }
         if interrupted || missing || checksPause || correctionStart != nil || signal?.revision != .independent {
@@ -505,7 +517,7 @@ struct SpeechTimeline {
             guard let prior, prior.id == identity, prior.turn == turn,
                   prior.revision > interruptedThrough || replan, prior.revision > closedThrough,
                   prior.purpose != .observe, prior.purpose != .repair,
-                  prior.step == 0, progress.step == 0 || remaining, prior.task == nil || prior.task == progress.task,
+                  (prior.step == 0 && progress.step == 0) || remaining, prior.task == nil || prior.task == progress.task,
                   progress.task != nil, executing || remaining, !repair else {
                 reason = "noIndependentStep"
                 return .collect

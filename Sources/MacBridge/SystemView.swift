@@ -34,6 +34,7 @@ extension NSScreen {
         var bounds: CGRect
         var layer: Int
         var browserTitleID: Int?
+        var ordinary:Bool { layer == 0 && bounds.width > 15 && bounds.height > 12 }
     }
 
     nonisolated static func windows(includeDesktop: Bool = false, browser: pid_t? = nil) -> [VisibleWindow] {
@@ -81,12 +82,11 @@ extension NSScreen {
     // notification. In that case use the ordinary window just revealed.
     static func returnCandidate(previous: pid_t?, windows: [VisibleWindow], screen: Monitor) -> pid_t? {
         guard let top = windows.first(where: {
-            $0.process > 0 && $0.process != thisPID && $0.layer == 0 &&
-            $0.bounds.width > 15 && $0.bounds.height > 12 &&
+            $0.process > 0 && $0.process != thisPID && $0.ordinary &&
             screen.bounds.contains(CGPoint(x: $0.bounds.midX, y: $0.bounds.midY))
         }), previous == nil || previous == top.process,
         let leading = windows.first(where: {
-            $0.process == top.process && $0.layer == 0 && $0.bounds.width > 15 && $0.bounds.height > 12
+            $0.process == top.process && $0.ordinary
         }), leading.id == top.id else { return nil }
         return top.process
     }
@@ -105,7 +105,7 @@ extension NSScreen {
         focusedBounds: @MainActor (pid_t) -> CGRect? = { AccessibilityProbe.WindowWitness.focusedBounds($0) }
     ) -> VisibleWindow? {
         let candidates = windows.lazy.filter {
-            $0.process == process && $0.layer == 0 && $0.bounds.width > 15 && $0.bounds.height > 12
+            $0.process == process && $0.ordinary
         }
         guard let top = candidates.first else { return nil }
         let box = top.bounds
@@ -602,6 +602,40 @@ extension AccessibilityProbe {
         func isFront() -> Bool {
             guard !application.isTerminated, let current = Self.frontWindow(identity.process) else { return false }
             return CFEqual(original, current)
+        }
+        // A selected completion is acceptable *during* typing. It must
+        // never authorize Return. Check the field's actual AX window as
+        // well as the application focus and the collapsed insertion point.
+        func ownsInsertionPoint(in bounds:CGRect, units:Int) -> Bool {
+            guard units > 0, !IsSecureEventInputEnabled(), SystemView.external == application,
+                  verifies(identity,bounds:bounds), isFront(),
+                  attribute(original,kAXModalAttribute) as? Bool != true,
+                  (attribute(original,"AXSheets") as? [Any])?.isEmpty != false else { return false }
+            let app = AXUIElementCreateApplication(identity.process)
+            AXUIElementSetMessagingTimeout(app,0.055)
+            guard let raw = attribute(app,kAXFocusedUIElementAttribute),
+                  CFGetTypeID(raw) == AXUIElementGetTypeID() else { return false }
+            let field = raw as! AXUIElement
+            AXUIElementSetMessagingTimeout(field,0.055)
+            let keys = [kAXRoleAttribute,kAXSubroleAttribute,"AXProtectedContent",kAXPositionAttribute,
+                        kAXSizeAttribute,kAXEnabledAttribute,kAXWindowAttribute,
+                        kAXNumberOfCharactersAttribute,kAXSelectedTextRangeAttribute]
+            var values:CFArray?
+            var pid:pid_t = 0
+            guard AXUIElementGetPid(field,&pid) == .success, pid == identity.process,
+                  AXUIElementCopyMultipleAttributeValues(field,keys as CFArray,[],&values) == .success,
+                  let row = values as? [AnyObject], row.count == keys.count,
+                  let p = decodeProfile(Array(row.prefix(5))), !p.secure, p.area == identity.editorArea,
+                  [kAXTextFieldRole,kAXComboBoxRole].contains(p.role),
+                  identity.field == "\(p.role)-\(CFHash(field))", row[5] as? Bool == true,
+                  CFGetTypeID(row[6]) == AXUIElementGetTypeID(), CFEqual(row[6],original),
+                  let size = row[7] as? NSNumber, CFGetTypeID(size) == CFNumberGetTypeID(),
+                  Int(exactly:size.doubleValue) == units, CFGetTypeID(row[8]) == AXValueGetTypeID()
+            else { return false }
+            var range = CFRange()
+            return AXValueGetValue(row[8] as! AXValue,.cfRange,&range) &&
+                range.location == units && range.length == 0 && isFront() &&
+                SystemView.external == application && !IsSecureEventInputEnabled()
         }
         func raise(_ focus: Focus, bounds: CGRect) -> Bool {
             guard verifies(focus, bounds: bounds) else { return false }

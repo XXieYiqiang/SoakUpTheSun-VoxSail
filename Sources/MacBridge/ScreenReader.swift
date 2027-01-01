@@ -238,6 +238,7 @@ struct PlanningSample {
 /// Revalidating a filter does not require stopping an identical stream.
 /// Match the real protected processes as well as the reported exclusions.
 struct ScreenScope:Equatable {
+    static let maximumAge:TimeInterval = 2.5
     struct Process:Hashable {
         let id:pid_t
         let bundle:String
@@ -256,7 +257,7 @@ struct ScreenScope:Equatable {
 
     func permitsTransfer(to monitor:Monitor, protected:Set<Process>, age:TimeInterval) -> Bool {
         id == monitor.id && frame == monitor.bounds && scale.isFinite && scale > 0 &&
-            (0..<2.5).contains(age) && apps == protected &&
+            (0..<Self.maximumAge).contains(age) && apps == protected &&
             apps.allSatisfy { $0.launched != nil } && covered == Set(protected.map(\.id))
     }
 
@@ -268,6 +269,18 @@ struct ScreenScope:Equatable {
 
 @MainActor final class ScreenReader {
     private let media:Bool
+    var editorOverlay:EditorOverlay?
+    private func sample(display:UInt32?, browser:pid_t?) async throws
+        -> (focus:Focus,bounds:CGRect?,windows:[SystemView.VisibleWindow]) {
+        let lease = editorOverlay?.version
+        let raw = try await SystemView.sample(desktopOn:display,browser:browser)
+        guard !media, let entry = editorOverlay, entry.version == lease else { return raw }
+        guard browser == entry.owner.process, entry.matches(raw.focus,windows:raw.windows,display:display) else {
+            editorOverlay = nil
+            return raw
+        }
+        return (entry.owner,entry.bounds,raw.windows)
+    }
     private var planningBoundary:TimeInterval = 0
     func invalidatePlanningFrames() {
         resetLabels()
@@ -312,7 +325,7 @@ struct ScreenScope:Equatable {
         guard let source = liveSource?(display), source !== self, let scope = source.filter?.scope,
               source.matchesStream(scope,on:display,focus:focus,title:title) else { return nil }
         if let local = filter, local.scope.id == display.id,
-           ProcessInfo.processInfo.systemUptime - local.time < 2.5,
+           ProcessInfo.processInfo.systemUptime - local.time < ScreenScope.maximumAge,
            !scope.renews(local.scope) { return nil }
         let generation = source.epoch, owner = epoch
         let boundary = max(minimum,source.earliestPixels ?? 0)
@@ -408,6 +421,7 @@ struct ScreenScope:Equatable {
 
     func clear(physicalChange:Bool = true) {
         epoch &+= 1
+        editorOverlay = nil
         if physicalChange { invalidatePlanningFrames() }
         pump.clear()
         captureFocus = nil
@@ -427,7 +441,7 @@ struct ScreenScope:Equatable {
     func offer(_ frame:Snapshot) -> PlanningSample? {
         guard media, let image = frame.image, let captured = pump.currentCapture(of:image),
               let filter, filter.scope.id == frame.monitor.id, filter.scope.frame == frame.monitor.bounds,
-              ProcessInfo.processInfo.systemUptime - filter.time < 2.5,
+              ProcessInfo.processInfo.systemUptime - filter.time < ScreenScope.maximumAge,
               filter.scope.apps == Self.exclusions() else { return nil }
         return PlanningSample(frame:frame,captured:captured)
     }
@@ -439,7 +453,7 @@ struct ScreenScope:Equatable {
         if let cache = filter, cache.scope.id == monitor.id, cache.scope.frame == monitor.bounds,
             cache.scope.apps == privateApps
         {
-            if now - cache.time < 2.5 { return cache.content }
+            if now - cache.time < ScreenScope.maximumAge { return cache.content }
         } else {
             if filter != nil { pump.clear() }
             filter = nil
@@ -539,7 +553,7 @@ struct ScreenScope:Equatable {
             // Consume only the lease present before we yield. A new input
             // check must not accidentally be satisfied by a previous frame.
             if !requireFresh { strict = false }
-            let before = try await SystemView.sample(desktopOn:selected,browser:browser)
+            let before = try await sample(display:selected,browser:browser)
             try verifyLifetime()
             (front, rect) = (before.focus, before.bounds)
             initialTitle = browser == front.process ? SystemView.browserTitleID(of:front,in:before.windows) : nil
@@ -601,8 +615,10 @@ struct ScreenScope:Equatable {
                 config.capturesAudio = false
                 config.scalesToFit = true
                 if frameRate > 0 {
+                    let warm = adaptive && adaptiveFrameRate && allowDesktop && displayID == monitor.id
+                        && filter?.scope.constrained == false
                     shot = try await pump.read(f, config:config, fps:frameRate, verify:liveCheck, after:earliestPixels,
-                                               adaptiveDisplay: adaptiveFrameRate ? monitor.id : nil)
+                                               adaptiveDisplay: adaptiveFrameRate ? monitor.id : nil,keepWarm:warm)
                 } else {
                     shot = try await SCScreenshotManager.captureImage(contentFilter: f, configuration: config)
                 }
@@ -625,7 +641,7 @@ struct ScreenScope:Equatable {
             try verifyLifetime()
         }
         try Task.checkCancellation()
-        let sampled = try await SystemView.sample(desktopOn:selected,browser:browser)
+        let sampled = try await self.sample(display:selected,browser:browser)
         try verifyLifetime()
         let (after,newRect,windows) = sampled
         let sameDisplays = monitors == SystemView.monitors()

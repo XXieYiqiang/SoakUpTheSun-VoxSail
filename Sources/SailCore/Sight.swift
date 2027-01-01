@@ -42,7 +42,7 @@ public enum EditorArea: Equatable, Sendable {
     case unavailable
     case bounds(CGRect)
 
-    func containsDraft(_ text: String, on monitor: Monitor, words: [WordBox]) -> Bool {
+    package func containsDraft(_ text: String, on monitor: Monitor, words: [WordBox]) -> Bool {
         let target = text.trimmed
         guard !target.isEmpty else { return false }
         let inside: [WordBox]

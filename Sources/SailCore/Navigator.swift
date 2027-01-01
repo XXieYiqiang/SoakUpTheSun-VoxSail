@@ -4205,11 +4205,17 @@ extension Navigator {
                     }
                 }
                 let answering = session.entryQuestion != nil
+                if case .click(let point,.single) = action, !item.needsPermission, !checkPrint,
+                   checkedInput == nil, earlyTarget == nil, fromModel, sequence != nil {
+                    collectSteps()
+                    prepareQueuedEntry(at:point,in:scene,token:token)
+                }
                 let result = try await doInput(item, scene:scene, token:token, checkPrint:checkPrint,
                                                submission:submission,copiedValue:copiedValue,
                                                checkedInput:checkedInput,earlyTarget:earlyTarget,recheckBoundary:recheckBoundary)
                 try check(token)
                 if !result {
+                    session.plans.cancelQueuedReading()
                     if let checkedInput, checkedInput.request == policy.evidence, session.entryQuestion == nil {
                         throw SailError("已撤回输入，请重新说明目标。")
                     }
@@ -4630,6 +4636,49 @@ extension Navigator {
         }
     }
 
+    // A sequence may already name the next text operation. The reader
+    // sees only the current speech, never the proposed value or pixels.
+    // The later input still has to pass its own fresh editor preflight.
+    private func prepareQueuedEntry(at point:Spot, in scene:Snapshot, token:UUID,
+                                    issued:SpeechDispatch? = nil) {
+        guard session.plans.queuedReading == nil, run == token, let current = trip,
+              case .direct(let next)? = pending.dropFirst().first, !next.needsPermission,
+              case .text = next.action, let request = policy.evidence, !request.editorOnly,
+              scene.sameEditor(as:scene),
+              case .bounds(let bounds) = scene.focus.editorArea, bounds.contains(scene.monitor.position(point)),
+              policy.continuousLive, policy.runsDirectly, !rehearsal, !hintsOnly, !localReturn,
+              !readOnlyReturn, !policy.needsAssignment, !current.inspectionOnly, !current.checkingPosition,
+              !current.planFirst, !planRecovery.isRecovering, session.entryQuestion == nil,
+              !session.plans.reviews.reviewing, !request.scansList,
+              typing == nil, draftCompletion == nil, spokenForm == nil, verifyAfterReturn == nil,
+              addition == nil, unresolvedSpeech == nil, !holdingForSpeech, !awaitingSpeechRevision,
+              !surface.inputIsHeld, !stopAfterDispatch, !awaitingPartial, stepStream?.hasIssue != true,
+              current.requests + 1 < policy.requests, !Boundary.sensitive(current.goal),
+              !request.checksCompletion, !request.checksPause, request.correctionStart == nil,
+              let words = session.conversation.inputSource(request,task:current.id),
+              !ConversationHistory.privateContent(words),
+              canReadValue(words,request:request,task:current.id),
+              let entry = SpokenValue(next.action,spoken:words), !entry.literal,
+              !ConversationHistory.privateContent(entry.value),
+              let model = planner as? ModelPlanner, model.isPrivateSession else { return }
+        // The text may have arrived in the stream after the focus click
+        // was delivered. Bind it to that exact step in both orderings.
+        let clickStep:Int
+        if let issued {
+            guard issued.worker == token, issued.task == current.id, issued.turn == request.turn,
+                  issued.step == current.steps.count, issued.issued != nil else { return }
+            clickStep = issued.step
+        } else {
+            guard !session.actions.pending(current.id) else { return }
+            clickStep = current.steps.count + 1
+        }
+        let scope = PlanCoordinator.Scope(task:current.id,worker:token,step:clickStep + 1,
+                                          turn:request.turn,deadline:.now + session.plans.policy.firstStep)
+        guard model.prepareValue(words,in:scope) else { return }
+        session.plans.queuedReading = (request,scope)
+        trip?.requests += 1
+    }
+
     private func checkSpokenValue(_ value:SpokenValue, trip current:Trip, scene:Snapshot,
                                   token:UUID) async throws -> SpokenValue.Reading? {
         guard !scene.focus.secure, !Boundary.restricted(scene.focus.bundle),
@@ -4637,7 +4686,14 @@ extension Navigator {
               let model = planner as? ModelPlanner, model.isPrivateSession else { return nil }
         let scope:PlanCoordinator.Scope
         let step = current.steps.count + 1
-        if let live = session.plans.foreground, live.task == current.id, live.worker == token, live.step == step {
+        let queued = session.plans.queuedReading
+        session.plans.queuedReading = nil
+        defer { queued?.scope.close() }
+        if let queued, queued.request == policy.evidence, queued.scope.task == current.id,
+           queued.scope.worker == token, queued.scope.step == step, queued.scope.canValidate,
+           queued.scope.hasReading(for:value) {
+            scope = queued.scope
+        } else if let live = session.plans.foreground, live.task == current.id, live.worker == token, live.step == step {
             guard live.canValidate else { return nil }
             scope = live
         } else {
@@ -5397,6 +5453,11 @@ extension Navigator {
                     }
                     return
                 }
+                let moment = InputMoment.current
+                if let version = fieldVersion, version == moment?.entryVersion {
+                    moment?.submittingEntry = submittedValue
+                }
+                defer { moment?.submittingEntry = nil }
                 try await surface.perform(deliveryItem, verified: updated) { [weak self] count in
                     guard let self, run == token else { return }
                     inserted = count
@@ -6332,6 +6393,10 @@ extension Navigator {
                 if pending.count <= 1 { collectSteps() }
                 awaitingDependency = false
                 dependency = .select(after: action, next: pending.dropFirst().first, chain: sequence)
+                if dependency == .type, case .click(let point,.single) = action,
+                   let sent = privateDispatch, sequence != nil, newer.sameEditor(as:before) {
+                    prepareQueuedEntry(at:point,in:newer,token:token,issued:sent)
+                }
                 evidence = SettlingEvidence(action, after: before, next: dependency,
                                              delivered: delivered, timing: timing)
                 verifying = adaptive && evidence != nil
@@ -6341,6 +6406,19 @@ extension Navigator {
                held == nil, addition == nil, !surface.inputIsHeld, !stopAfterDispatch,
                !hintsOnly, !readOnlyReturn, stepStream?.hasIssue != true, spokenForm == nil {
                 var effect = SettlingEvidence.localEffect(action,needs:dependency,before:before,prior:last,now:newer)
+                // A queued keystroke needs a recipient, not a quiet page.
+                // The focused field may already have been empty when the
+                // click landed. This ends the wait only. Always run the
+                // ordinary fresh preflight and speech check for the write.
+                if dependency == .type, case .click(let point,.single) = action,
+                   newer.taken > before.taken, newer.sameEditor(as:before),
+                   case .bounds(let field) = newer.focus.editorArea,
+                   field.contains(newer.monitor.position(point)),
+                   let cursor = surface as? any TextCursorChecking,
+                   cursor.insertionAtEnd(ofUTF16:0,in:newer.focus) {
+                    try check(token)
+                    return newer
+                }
                 if case .scroll(let lines,let spot?) = action, dependency == .observe,
                    elapsed >= 0.16, last.taken > before.taken, newer.taken > last.taken,
                    newer.canKeepCue(from:last), newer.canKeepCue(from:before),
@@ -6356,12 +6434,13 @@ extension Navigator {
                 }
                 if !checkedWrite, dependency == .submit || dependency == .observe,
                    case .text(let text) = action, !text.isEmpty, text.count == delivered,
-                   last.taken > before.taken, newer.taken > last.taken,
+                   (dependency == .submit || last.taken > before.taken), newer.taken > last.taken,
                    newer.sameEditor(as:before), newer.sameEditor(as:last),
                    previousFields.onlyCompleteEntry(in:newer.focus) == text,
                    !Boundary.sensitive(trip?.goal ?? ""), let reader = surface as? any OwnEntryChecking {
-                    checkedWrite = true
-                    if reader.checkOwnEntry(text,in:newer.focus) == .exact { effect = "written" }
+                    let entry = reader.checkOwnEntry(text,in:newer.focus)
+                    checkedWrite = last.taken > before.taken || entry == .exact
+                    if entry == .exact { effect = "written" }
                 }
                 if effect != nil {
                     try check(token)
@@ -7767,6 +7846,7 @@ extension Navigator {
     /// executor consumes it at its next planning boundary. Never let an old
     /// batch continue for more than two steps without re-observing.
     private func applyAddition(_ token:UUID) -> Bool {
+        if addition?.worker == token { session.plans.cancelQueuedReading() }
         guard canConsumeAddition(token), let update = addition, let current = trip else { return false }
         // A verified opening may have landed on behalf of this exact
         // revision. The next step can use its editor receipt once.

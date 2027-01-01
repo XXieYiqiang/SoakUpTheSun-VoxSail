@@ -214,6 +214,9 @@ extension MacSurface: SearchTargetChecking {
 
 extension MacSurface: OwnEntryChecking {
     package func checkOwnEntry(_ expected: String, in focus: Focus) -> EntryEvidence {
+        checkEntry(expected,in:focus,overlay:editorOverlay)
+    }
+    func checkEntry(_ expected:String, in focus:Focus, overlay:EditorOverlay?) -> EntryEvidence {
         let count = expected.utf16.count
         guard (1...1024).contains(count), !expected.contains(where:\.isNewline),
               !focus.secure, focus.textFocus == true, !focus.isDesktop, focus.window != 0,
@@ -252,7 +255,13 @@ extension MacSurface: OwnEntryChecking {
               AXUIElementCopyParameterizedAttributeValue(field,kAXStringForRangeParameterizedAttribute as CFString,
                                                         param,&response) == .success,
               let value = response as? String else { return .unavailable }
-        guard !IsSecureEventInputEnabled(), SystemView.current(measureEditor:true).0 == focus else { return .changed }
+        guard !IsSecureEventInputEnabled() else { return .changed }
+        let rows = overlay.map { _ in SystemView.windows(browser:focus.process) }
+        let front = SystemView.current(measureEditor:true,visibleWindows:rows).0
+        if let overlay, let rows {
+            guard overlay.owner == focus, overlay.matches(front,windows:rows,display:overlay.monitor.id)
+            else { return .changed }
+        } else if front != focus { return .changed }
         return value.utf16.elementsEqual(expected.utf16) ? .exact : .different
     }
 }

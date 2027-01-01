@@ -164,6 +164,7 @@ import SailCore
 
     public let rehearsal = false
     private let reader = ScreenReader()
+    var editorOverlay:EditorOverlay? { reader.editorOverlay }
     private var lastOpening:(name:String,owner:NSRunningApplication)?
     package func activeBurstRate(for display: UInt32) -> Int? {
         reader.activeBurstRate(for: display)
@@ -215,6 +216,7 @@ import SailCore
     /// Restore only a visible, ordinary window on the chosen display, and
     /// only while VoxSail still owns the foreground. Don't launch any app.
     public func beginSharing(_ screen: Monitor, returningFocus: Bool) {
+        reader.editorOverlay = nil
         idleSample = nil
         reader.invalidatePlanningFrames()
         sharedDisplay = screen
@@ -225,7 +227,7 @@ import SailCore
     public func endSharing() {
         idleSample = nil
         lastOpening = nil
-        reader.invalidatePlanningFrames()
+        reader.clear()
         sharedDisplay = nil
         focusRequest = nil
     }
@@ -444,6 +446,8 @@ import SailCore
 
     public func perform(_ item: PlanItem, verified: Snapshot, progress: @escaping @MainActor (Int) -> Void) async throws
     {
+        let previousEditor = reader.editorOverlay
+        reader.editorOverlay = nil
         idleSample = nil
         defer { reader.invalidatePlanningFrames() }
         lastOpening = nil
@@ -595,6 +599,7 @@ import SailCore
         try Task.checkCancellation()
         let editorWindow: AccessibilityProbe.WindowWitness?
         var prefixUnits = 0
+        var typingOverlay:UInt32?
         var needsCursorEvidence = false
         var typedUnits: [Int] = []
         if case .text(let value) = effective, automaticOperation(), sharedDisplay == monitor,
@@ -752,9 +757,10 @@ import SailCore
                 // Command-T has already gone down. Key release stays within
                 // the lease. Its own postcondition below checks the new tab.
                 if item.verifySearchTab && !beforeKey { return }
-                let title = beforeKey && item.isBrowserShortcut(in: expected.bundle) ? verified.browserTitleID : nil
+                let title = beforeKey && (previousEditor != nil || item.isBrowserShortcut(in: expected.bundle))
+                    ? verified.browserTitleID : nil
                 let rows = title.map { _ in SystemView.windows(browser: expected.process) }
-                let (focus, rect) = SystemView.current(visibleWindows: rows)
+                let (focus, rect) = SystemView.current(measureEditor:beforeKey && previousEditor != nil,visibleWindows: rows)
                 guard !focus.secure else {
                     if case .scroll = effective { InputMoment.current?.scrollReceiver = .inputUnavailable }
                     throw SailError("已切入受保护输入框，停止输入。")
@@ -762,6 +768,17 @@ import SailCore
                 if beforeKey {
                     guard focus.field == expected.field, focus.textFocus == expected.textFocus else {
                         throw SailError("按键前输入焦点已切换。")
+                    }
+                    if let entry = previousEditor, let rows, !focus.sameWindow(as:expected) {
+                        guard sharedDisplay == monitor, automaticOperation(), hardwareIsIdle,
+                              entry.matches(focus,windows:rows,display:monitor.id),
+                              entry.permits(effective,in:verified,moment:InputMoment.current,read:{
+                                  self.checkEntry($0,in:expected,overlay:entry)
+                              }), hardwareIsIdle, readyForInput() else {
+                            throw SailError("未能核对原输入框和候选窗口，未发送按键。")
+                        }
+                        try InputMoment.current?.checkAdmission()
+                        return
                     }
                     if let title, let rows {
                         guard rect == verified.windowBounds, SystemView.browserTitleID(of: focus, in: rows) == title else {
@@ -787,6 +804,7 @@ import SailCore
                           AccessibilityProbe.acceptsContinuation(expected,count:prefixUnits,window:editorWindow),
                           hardwareIsIdle, automaticOperation()
                     else { throw EditorDelay.pending }
+                    if crossed { typingOverlay = focus.window }
                     needsCursorEvidence = false
                 }
                 if case .text = item.action,
@@ -800,6 +818,14 @@ import SailCore
                 if count > 0 && count <= typedUnits.count { prefixUnits += typedUnits[count-1] }
                 progress(count)
             })
+        if case .text(let value) = effective, let overlay = typingOverlay, let editorWindow,
+           let rect = verified.windowBounds, let version = InputMoment.current?.entryVersion,
+           prefixUnits == value.utf16.count, sharedDisplay == monitor, automaticOperation(), hardwareIsIdle {
+            let count = prefixUnits
+            reader.editorOverlay = EditorOverlay(write:version,in:verified,overlay:overlay,units:count) {
+                editorWindow.ownsInsertionPoint(in:rect,units:count)
+            }
+        }
         if item.verifySearchTab, case .key(let command) = effective, command.description == BrowserNavigation.newTab.shortcut {
             // Wait only for this navigation, not a global screen change.
             // A refused shortcut cannot fall through into typing on the old tab.
