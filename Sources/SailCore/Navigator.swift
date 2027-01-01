@@ -603,9 +603,9 @@ import Foundation
             return true
         }
         guard listeningAfterLaunch?.isCancelled == false else { return false }
-        if refresh, let next, next.step > evidence.step, !next.explicitContinuation,
+        if let next, next.step > evidence.step, !next.explicitContinuation,
            next.task == task, next.extendsCoverage(of:evidence),
-           phase == .waiting, pending.isEmpty, addition == nil, !policy.needsAssignment,
+           phase == .waiting, waitingForMoreWords, addition == nil, !policy.needsAssignment,
            policy.liveCommand != nil, !surface.inputIsHeld, !awaitingScreenAfterInput,
            !session.actions.pending(task), !session.plans.reviews.reviewing,
            !hintsOnly, !readOnlyReturn, !localReturn, !rehearsal, !issuedLastControl,
@@ -685,6 +685,15 @@ import Foundation
             }
         }
         return true
+    }
+    private var waitingForMoreWords:Bool {
+        if pending.isEmpty { return true }
+        guard fromModel, pending.count == 1, case .direct(let item) = pending[0],
+              item.replyPin == nil, !item.needsPermission else { return false }
+        switch item.action {
+        case .answer, .ask, .awaitChange: return true
+        default: return false
+        }
     }
     public var openingPrefix: String? { trip?.liveOpening?.prefix }
     private func awaitingTail(_ current: Trip) -> Bool {
@@ -2665,7 +2674,12 @@ extension Navigator {
         defer { if offeredPages?.ticket == ticket { offeredPages = nil } }
         context.allowHedge = !planRecovery.isRecovering && !trip.exploredAlternative
         context.retryingPlan = retrying
-        if policy.continuousLive { context.incomingSpeechTurn = admittedSpeech(for:trip.id) }
+        if policy.continuousLive {
+            context.incomingSpeechTurn = admittedSpeech(for:trip.id)
+            if let request = policy.evidence, request.turn == context.incomingSpeechTurn {
+                context.currentUtterance = session.conversation.inputSource(request,task:trip.id)
+            }
+        }
         if policy.continuousLive {
             let owner = trip.id
             context.reportTools = { [weak self] summary in
@@ -2824,12 +2838,19 @@ extension Navigator {
            !hintsOnly, held == nil, !readOnlyReturn, !localReturn,
            typing == nil, draftCompletion == nil, spokenForm == nil, verifyAfterReturn == nil,
            policy.visualOpening == nil, let reserve = request.requestAnother {
-            if !retrying { prepareRevisedValue(model,in:source,for:trip,token:token) }
+            if !retrying {
+                prepareRevisedValue(model,in:source,for:trip,token:token)
+                if let request = policy.evidence, request.amendment, request.step > 0,
+                   request.preview != .worker, session.plans.foreground?.preparingValue != true {
+                    prepareEditorReading(request,in:source,token:token,model:model)
+                }
+            }
             var initial = SpeechFlights.Request(goal:trip.goal,think:trip.planFirst,turn:admittedSpeech(for:trip.id),evidence:policy.evidence)
             if trip.steps.isEmpty, let evidence = policy.evidence,
                let words = session.conversation.inputSource(evidence,task:trip.id) {
                 initial.bindSource(words)
             }
+            let originalEvidence = initial.evidence
             let flights = SpeechFlights(initial,stream:stream,task:trip.id,cadence:session.plans.policy,reserve:{
                 // An intervening page change makes a second request against
                 // the original capture obsolete before it even leaves the Mac.
@@ -2851,6 +2872,9 @@ extension Navigator {
                 fresh.retryingPlan = false
                 fresh.trip.goal = update.goal
                 fresh.incomingSpeechTurn = update.turn
+                fresh.currentUtterance = update.evidence.flatMap {
+                    self.session.conversation.inputSource($0,task:fresh.trip.id)
+                }
                 fresh.trip.planFirst = update.think
                 fresh.feedback += " 用户正在补充要求，依据现有回执只做未完成的部分。"
                 // A supplement may require a different tool scope. Never
@@ -2863,6 +2887,9 @@ extension Navigator {
                 // Keep the foreground budget callback. It distinguishes active streams from forecasts.
                 let updated = fresh
                 let visual: @MainActor @Sendable () async throws -> Proposal = {
+                    if let evidence = update.evidence, let prior = originalEvidence, evidence.extendsCoverage(of:prior) {
+                        self.prepareEditorReading(evidence,in:source,token:token,model:model)
+                    }
                     if let lane {
                         return try await lane.start { try await model.predict(updated,preview:visible(lane)) }
                     }
@@ -4178,7 +4205,10 @@ extension Navigator {
                         try check(token)
                         guard policy.evidence == evidence, unresolvedSpeech == nil, addition == nil,
                               session.revision == stamp else { continue }
-                        if reading == .disagreement, !input.answering, case .text = action,
+                        let settled = policy.liveCommand?(spoken.trimmed) == .ready &&
+                            speakingForTask?(current.id) != true
+                        if (reading == .disagreement || (reading == nil && settled && !evidence.editorOnly)),
+                           !input.answering, case .text = action,
                            !item.needsPermission, !checkPrint,
                            policy.liveCommand?(spoken.trimmed) == .ready,
                            let question = makeEntryQuestion(evidence,scene:scene,token:token) {
@@ -4195,8 +4225,10 @@ extension Navigator {
                             // The end marker may precede a delayed word.
                             // A timer can make the uncertainty visible, but
                             // never supplies an input value or accepts a guess.
-                            _ = try await awaitSpeech(token,message:"正在等完整的输入内容。",
-                                                      until:.now + SpeechRechecks.quiet)
+                            if !settled {
+                                _ = try await awaitSpeech(token,message:"正在等完整的输入内容。",
+                                                          until:.now + SpeechRechecks.quiet)
+                            }
                             if unresolvedSpeech != nil || addition != nil || policy.evidence != evidence ||
                                 session.revision != stamp { continue }
                             throw SailError("没有核实要输入的内容，未写入或提交。请补充完整内容。")
@@ -4328,6 +4360,20 @@ extension Navigator {
             switch item.action {
             case .text(let text)
             where (6...96).contains(text.count) && pending.count == 2 && surface is any TextCursorChecking:
+                // Only a following named control or a value copied from
+                // the screen needs labels. For a proven spoken value the
+                // next key still has its own fresh submission preflight.
+                if fromModel, let chain = sequence, chain.count > 0,
+                   case .direct(let next) = pending[1], case .key = next.action,
+                   !item.needsPermission, policy.continuousLive, policy.runsDirectly,
+                   let task = trip, let request = policy.evidence,
+                   let words = session.conversation.inputSource(request,task:task.id),
+                   let entry = SpokenValue(item.action,spoken:words), !chain.latest.focus.secure {
+                    let queued = session.plans.queuedReading
+                    if entry.literal || (queued?.request == request && queued?.scope.task == task.id &&
+                        queued?.scope.worker == run && queued?.step == task.steps.count + 1 &&
+                        queued?.scope.derived(entry,in:chain.latest) == true) { return .image }
+                }
                 return .words
             case .launch, .webSearch, .visit, .erase, .recall, .recallMark, .display, .revise, .pause, .inspectHistory, .compareHistory,
                 .handoff, .verifyIntent:
@@ -4480,7 +4526,7 @@ extension Navigator {
     }
 
     private func askSpelling(_ question:EntryQuestion) async throws {
-        let message = "核对结果不一致，尚未写入。请单独说出要填写的完整内容，可以逐字说明。"
+        let message = "尚未核实输入内容，未写入。请单独说出要填写的完整内容，可以逐字说明。"
         session.conversation.block(question.original,message)
         session.entryQuestion = question
         releaseStream()
@@ -4588,7 +4634,7 @@ extension Navigator {
                 request.step == 0 && sent.step == 1 && request.task != nil &&
                 !session.conversation.requiresRetainedInput(request,task:current.id) &&
                 session.conversation.linkedFact(for:current.id,display:policy.displayID,now:uptime())?.id == request.task
-            if appended || correction {
+            if (appended && request.preview != .worker) || correction {
                 privateDispatch?.readingTarget = nil
                 session.plans.valuePreparation = (request,target.source,target.page,sent.step)
             }
@@ -4636,12 +4682,42 @@ extension Navigator {
         }
     }
 
+    // A new range can become actionable while the planner is using
+    // the current picture. If the keyboard already has a verified empty
+    // recipient, read the speech in parallel, without granting any input.
+    private func prepareEditorReading(_ request:SpeechRequest,in frame:Snapshot,
+                                      token:UUID,model:ModelPlanner) {
+        guard request == policy.evidence, request.step > 0, request.purpose == .extend,
+              request.preview != .worker, !request.editorOnly, !request.scansList,
+              request.correctionStart == nil, !request.checksCompletion, !request.checksPause,
+              let current = trip, current.id == request.task, current.steps.count == request.step,
+              run == token, !current.planFirst, !policy.needsAssignment, !current.missingGraphic,
+              session.entryQuestion == nil, !session.actions.pending(current.id),
+              !session.plans.reviews.reviewing, current.requests + 2 < policy.requests,
+              !awaitingScreenAfterInput, !awaitingPartial, !surface.inputIsHeld,
+              !holdingForSpeech, !awaitingSpeechRevision, !stopAfterDispatch,
+              frame.sameEditor(as:frame), model.forecastStillCurrent(frame),
+              !Boundary.sensitive(current.goal),
+              let cursor = surface as? any TextCursorChecking,
+              cursor.insertionAtEnd(ofUTF16:0,in:frame.focus),
+              let spoken = session.conversation.inputSource(request,task:current.id),
+              !ConversationHistory.privateContent(spoken),
+              session.plans.queuedReading?.request != request else { return }
+        let step = current.steps.count + 1
+        let scope = PlanCoordinator.Scope(task:current.id,worker:token,step:step,
+                                          turn:request.turn,deadline:.now + session.plans.policy.firstStep)
+        guard model.prepareValue(spoken,in:scope) else { return }
+        session.plans.cancelQueuedReading()
+        session.plans.queuedReading = (request,scope,step)
+        trip?.requests += 1
+    }
+
     // A sequence may already name the next text operation. The reader
     // sees only the current speech, never the proposed value or pixels.
     // The later input still has to pass its own fresh editor preflight.
     private func prepareQueuedEntry(at point:Spot, in scene:Snapshot, token:UUID,
                                     issued:SpeechDispatch? = nil) {
-        guard session.plans.queuedReading == nil, run == token, let current = trip,
+        guard run == token, let current = trip,
               case .direct(let next)? = pending.dropFirst().first, !next.needsPermission,
               case .text = next.action, let request = policy.evidence, !request.editorOnly,
               scene.sameEditor(as:scene),
@@ -4672,10 +4748,17 @@ extension Navigator {
             guard !session.actions.pending(current.id) else { return }
             clickStep = current.steps.count + 1
         }
+        if let queue = session.plans.queuedReading {
+            guard queue.request == request, queue.scope.task == current.id,
+                  queue.scope.worker == token, queue.step == clickStep,
+                  queue.scope.step == clickStep, queue.scope.hasReading(for:entry) else { return }
+            session.plans.queuedReading?.step = clickStep + 1
+            return
+        }
         let scope = PlanCoordinator.Scope(task:current.id,worker:token,step:clickStep + 1,
                                           turn:request.turn,deadline:.now + session.plans.policy.firstStep)
         guard model.prepareValue(words,in:scope) else { return }
-        session.plans.queuedReading = (request,scope)
+        session.plans.queuedReading = (request,scope,clickStep + 1)
         trip?.requests += 1
     }
 
@@ -4690,7 +4773,7 @@ extension Navigator {
         session.plans.queuedReading = nil
         defer { queued?.scope.close() }
         if let queued, queued.request == policy.evidence, queued.scope.task == current.id,
-           queued.scope.worker == token, queued.scope.step == step, queued.scope.canValidate,
+           queued.scope.worker == token, queued.step == step, queued.scope.canValidate,
            queued.scope.hasReading(for:value) {
             scope = queued.scope
         } else if let live = session.plans.foreground, live.task == current.id, live.worker == token, live.step == step {
@@ -5855,6 +5938,23 @@ extension Navigator {
             deliveryScreen = policy.continuousLive ? updated.monitor.id : nil
             windowBookmark = nil
             basis = nil
+            if case .webSearch = action, !fromModel, let sent = sending, let moment = sent.moment,
+               moment.searchLanding != nil {
+                transition(.waiting,"已发出搜索，正在核对结果页。")
+                let landing = try await moment.reviewSearch {
+                    self.run == token && self.trip?.id == sent.task && self.privateDispatch?.id == sent.id &&
+                    self.unresolvedSpeech == nil && self.addition == nil && self.policy.evidence == dispatchEvidence &&
+                    !self.surface.inputIsHeld && !self.stopAfterDispatch
+                }
+                try check(token)
+                switch landing {
+                case .redirectLoop:
+                    throw SailError("搜索页反复重定向，未显示结果。可在设置中选择其他搜索服务，未自动重试。")
+                case .pending:
+                    throw SailError("已向浏览器发送搜索，尚未核实结果页。未重复提交。")
+                case .results, nil: break
+                }
+            }
             if fromModel {
                 if case .webSearch = action {
                     feedback = "搜索请求已处理。依据当前结果页完成未做的后续要求，不要重复搜索或另开相同页面。"
@@ -7846,7 +7946,9 @@ extension Navigator {
     /// executor consumes it at its next planning boundary. Never let an old
     /// batch continue for more than two steps without re-observing.
     private func applyAddition(_ token:UUID) -> Bool {
-        if addition?.worker == token { session.plans.cancelQueuedReading() }
+        if addition?.worker == token, session.plans.queuedReading?.request != policy.evidence {
+            session.plans.cancelQueuedReading()
+        }
         guard canConsumeAddition(token), let update = addition, let current = trip else { return false }
         // A verified opening may have landed on behalf of this exact
         // revision. The next step can use its editor receipt once.

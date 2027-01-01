@@ -17,7 +17,11 @@ package struct SpeechRequest: Sendable, Equatable {
     package let receivedAt: ContinuousClock.Instant
     package var amendment: Bool { prefixBytes > 0 }
     package var explicitContinuation = false
-    var waitsForBoundary = false
+    // A model handoff can prepare the argument alongside the screen.
+    // A worker pulling a growing prefix should only request the screen.
+    enum Preview: Sendable { case worker, notified }
+    var preview: Preview?
+    var waitsForBoundary: Bool { preview != nil }
     // A transcript timer can start planning without certifying microphone
     // silence. Delivery gets one merge window, shared with capture and
     // planning, to drain a newer revision already in transit.
@@ -175,7 +179,7 @@ struct SpeechTimeline {
               next.step > prior.step, prior.revision > closedThrough,
               next.task != nil, prior.task == nil || next.task == prior.task,
               next.extendsCoverage(of:prior), !next.explicitContinuation,
-              signal.stage == .ready, signal.revision == nil,
+              signal.stage == .ready, signal.revision == nil || signal.revision == .independent,
               next.correctionStart == nil, !next.scansList else { return nil }
         return next
     }
@@ -654,11 +658,16 @@ struct SpeechTimeline {
     }
 
     mutating func finishAmendment(turn:Int, span:SpeechEnvelope,
-                                  now:ContinuousClock.Instant, planningOnly:Bool = false,
+                                  now:ContinuousClock.Instant, preview:SpeechRequest.Preview? = nil,
                                   inferredEnd:Bool = false) -> (SpeechRequest,LiveDecision.Speech)? {
         guard let (covered,signal) = coveredAmendment(turn:turn,span:span,now:now) else { return nil }
         var current = covered
-        current.waitsForBoundary = planningOnly
+        current.preview = preview
+        // A preview of the remainder cannot reuse the delivered opening.
+        if current.waitsForBoundary && current.step > 0 {
+            current.anchoredFirst = false
+            current.preservesFirst = false
+        }
         if inferredEnd { current.inferBoundary(at:now) }
         publish(current)
         reason = "amendmentReady"

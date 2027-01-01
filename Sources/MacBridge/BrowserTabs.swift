@@ -63,6 +63,22 @@ enum BrowserTabs {
         return window
     }
 
+    static func landing(_ search:BrowserDestination, process:pid_t, bounds:CGRect,
+                        bundle:String) -> BrowserDestination.Landing {
+        guard !Task.isCancelled, !IsSecureEventInputEnabled(),
+              let window = focused(process,bounds:bounds), children(window,"AXSheets").isEmpty else { return .pending }
+        let document = address(window,kAXDocumentAttribute)
+        let title = AX.attribute(window,kAXTitleAttribute) as? String
+        let state = search.landing(document:document,title:title,bundle:bundle)
+        if state != .pending { return state }
+        return inspectTabs(in:window,until:.now.advanced(by:.milliseconds(50))) { buttons in
+            let active = buttons.filter(selected)
+            guard active.count == 1, let current = active.first, owned(current,by:process) else { return nil }
+            let entry = tab(current)
+            return search.landing(document:document ?? entry.url,title:entry.title,bundle:bundle)
+        } ?? .pending
+    }
+
     static func vacant(_ focus:Focus, bounds:CGRect) -> Bool {
         guard let window = focused(focus.process,bounds:bounds), children(window,"AXSheets").isEmpty else { return false }
         func empty(_ document:URL) -> Bool {

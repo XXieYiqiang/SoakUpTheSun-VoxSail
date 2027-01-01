@@ -459,7 +459,26 @@ import SailCore
             return
         }
         if case .webSearch(let query) = item.action {
-            try await browse(BrowserDestination(search:query),with:query.browser,in:verified)
+            let destination = try BrowserDestination(search:query,locale:.current)
+            try await browse(destination,with:query.browser,in:verified)
+            if let browser = SystemView.external, let bundle = browser.bundleIdentifier,
+               BrowserNavigation.supports(bundle), let moment = InputMoment.current {
+                let pid = browser.processIdentifier
+                moment.searchLanding = { [weak self] in
+                    guard let self, !browser.isTerminated, SystemView.external == browser, self.hardwareIsIdle,
+                          !IsSecureEventInputEnabled(), let front = SystemView.frontWindow(process:pid,windows:SystemView.windows()),
+                          self.sharedDisplay?.bounds.intersects(front.bounds) != false else { return .pending }
+                    let box = front.bounds
+                    let job = Task.detached(priority:.userInitiated) {
+                        BrowserTabs.landing(destination,process:pid,bounds:box,bundle:bundle)
+                    }
+                    let result = await withTaskCancellationHandler { await job.value } onCancel: { job.cancel() }
+                    guard !Task.isCancelled, self.hardwareIsIdle, !browser.isTerminated, SystemView.external == browser,
+                          !IsSecureEventInputEnabled(), SystemView.frontWindow(process:pid,windows:SystemView.windows())?.id == front.id
+                    else { return .pending }
+                    return result
+                }
+            }
             return
         }
         if case .launch(let app) = item.action {
@@ -787,6 +806,23 @@ import SailCore
                     }
                 }
                 let crossed = !focus.sameWindow(as:expected)
+                if crossed, prefixUnits == 0, case .text = effective, let editorWindow,
+                   sharedDisplay == monitor, automaticOperation(), hardwareIsIdle,
+                   let expectedPage = verified.browserTitleID {
+                    let windows = SystemView.windows(browser:expected.process)
+                    let actual = SystemView.current(measureEditor:true,visibleWindows:windows).0
+                    guard actual.window == focus.window,
+                          let host = EditorOverlay.initialTarget(actual,windows:windows,screen:monitor.bounds,
+                              ownsEmptyField:{ candidate,box in
+                                  candidate == expected && box == verified.windowBounds &&
+                                  editorWindow.ownsInsertionPoint(in:box,units:0)
+                              }), host.page == expectedPage, hardwareIsIdle, readyForInput() else {
+                        throw SailError("未能核实候选列表对应的空输入框。")
+                    }
+                    try InputMoment.current?.checkAdmission()
+                    typingOverlay = actual.window
+                    return
+                }
                 if crossed || needsCursorEvidence || (prefixUnits > 0 && focus.field == nil) {
                     guard case .text = effective, prefixUnits > 0, let editorWindow,
                           sharedDisplay == monitor, automaticOperation(), hardwareIsIdle,
@@ -1077,6 +1113,11 @@ extension MacSurface: ShortRangeChecking {
             AccessibilityProbe.insertionAtEnd(ofUTF16: count, expected: focus)
         else { return false }
         let (now, _) = SystemView.current()
-        return !now.secure && now.sameWindow(as: focus) && now.field == focus.field
+        guard !now.secure, now.field == focus.field else { return false }
+        if now.sameWindow(as:focus) { return true }
+        guard count == 0, let sharedDisplay, automaticOperation(), hardwareIsIdle else { return false }
+        let rows = SystemView.windows(browser:focus.process)
+        let current = SystemView.current(measureEditor:true,visibleWindows:rows).0
+        return EditorOverlay.initialTarget(current,windows:rows,screen:sharedDisplay.bounds)?.focus == focus
     }
 }

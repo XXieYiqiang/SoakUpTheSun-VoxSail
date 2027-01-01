@@ -274,7 +274,13 @@ struct ScreenScope:Equatable {
         -> (focus:Focus,bounds:CGRect?,windows:[SystemView.VisibleWindow]) {
         let lease = editorOverlay?.version
         let raw = try await SystemView.sample(desktopOn:display,browser:browser)
-        guard !media, let entry = editorOverlay, entry.version == lease else { return raw }
+        guard !media, editorOverlay?.version == lease else { return raw }
+        guard let entry = editorOverlay else {
+            guard let display, browser == raw.focus.process,
+                  let target = EditorOverlay.initialTarget(raw.focus,windows:raw.windows,screen:CGDisplayBounds(display))
+            else { return raw }
+            return (target.focus,target.bounds,raw.windows)
+        }
         guard browser == entry.owner.process, entry.matches(raw.focus,windows:raw.windows,display:display) else {
             editorOverlay = nil
             return raw

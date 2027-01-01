@@ -93,9 +93,8 @@ public enum DuplexStatus: Sendable {
     package var preservingFirst:Bool { stream?.preservingFirst == true }
     package var pendingFirst:SpeechRequest? {
         if let first = stream?.pendingFirst { return first }
-        // Silence near the source span can justify a read, never a write.
-        // Only matchesSpeech or the normal boundary can release input.
-        guard mayRefreshLocation, heardQuietInterval else { return nil }
+        // Only the waiting worker that delivered the prefix can pull a
+        // scored update. Planning does not require a microphone pause.
         return stream?.pendingProgress
     }
     package var mayRefreshLocation:Bool {

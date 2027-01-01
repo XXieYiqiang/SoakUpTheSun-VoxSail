@@ -607,7 +607,7 @@ extension AccessibilityProbe {
         // never authorize Return. Check the field's actual AX window as
         // well as the application focus and the collapsed insertion point.
         func ownsInsertionPoint(in bounds:CGRect, units:Int) -> Bool {
-            guard units > 0, !IsSecureEventInputEnabled(), SystemView.external == application,
+            guard units >= 0, !IsSecureEventInputEnabled(), SystemView.external == application,
                   verifies(identity,bounds:bounds), isFront(),
                   attribute(original,kAXModalAttribute) as? Bool != true,
                   (attribute(original,"AXSheets") as? [Any])?.isEmpty != false else { return false }

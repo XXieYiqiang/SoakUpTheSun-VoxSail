@@ -827,7 +827,7 @@ public struct LiveOperator {
     package mutating func takeContinuation(for task:UUID, turn number:Int, planningOnly:Bool = false) -> Effect {
         guard modelStream, number == turn, speech.progress.task == task,
               timeline.hasContinuation(for:task) else { return .none }
-        return releaseAmendment(planningOnly:planningOnly)
+        return releaseAmendment(preview:planningOnly ? .worker : nil)
     }
 
     @MainActor package mutating func resumeWorker(for task:UUID, turn number:Int, model:ModelPlanner) -> Effect {
@@ -839,9 +839,10 @@ public struct LiveOperator {
                   !quiet, !speech.answering, speech.executing, speech.progress.task == task,
                   speech.progress.step == replacement.step, model.isPrivateSession, !envelope.awaitingCoverage,
                   let (_, signal) = timeline.coveredAmendment(turn:turn,span:envelope,now:.now),
-                  signal.stage == .ready, signal.revision == nil,
+                  signal.stage == .ready,
+                  signal.revision == nil || (replacement.step > 0 && signal.revision == .independent),
                   signal.ready(at:speech.planningFloor) else { return .none }
-            return releaseAmendment(planningOnly:true)
+            return releaseAmendment(preview:.worker)
         }
         return takeContinuation(for:task,turn:number)
     }
@@ -858,22 +859,22 @@ public struct LiveOperator {
         // A decision conflict can be reviewed during the pause. Do not
         // release its action until the same voice boundary is confirmed.
         if next.checksCompletion, signal.revision == .unchanged {
-            return releaseAmendment(planningOnly:true)
+            return releaseAmendment(preview:.worker)
         }
         if reviewCorrection, !planning, signal.revision == .refining,
            timeline.canReviewCorrection(next,for:task) {
-            return releaseAmendment(planningOnly:true)
+            return releaseAmendment(preview:.worker)
         }
         guard planning, signal.stage == .ready, signal.revision == nil,
               let scope = model.plans.foreground, scope.task == task,
               model.plans.flights?.canRevise(words,evidence:next,scope:scope) == true else { return .none }
-        return releaseAmendment(planningOnly:true)
+        return releaseAmendment(preview:.worker)
     }
 
-    private mutating func releaseAmendment(planningOnly:Bool = false, inferredEnd:Bool = false) -> Effect {
+    private mutating func releaseAmendment(preview:SpeechRequest.Preview? = nil, inferredEnd:Bool = false) -> Effect {
         guard ready, !closed, handback == nil, speech.permitsModelRequest, !openVeto,
               let (request, signal) = timeline.finishAmendment(turn:turn,span:envelope,now:.now,
-                                                               planningOnly:planningOnly,inferredEnd:inferredEnd)
+                                                               preview:preview,inferredEnd:inferredEnd)
         else { return .none }
         routingReason = timeline.reason
         return publishRequest(request, signal:signal)
@@ -1122,7 +1123,7 @@ public struct LiveOperator {
               timeline.canPrepare(speech.progress,span:envelope,at:now) else { return .none }
         // Planning still uses the keyed verdict. Never treat a delegation
         // as the end of speech or approval to send the stored action.
-        return releaseAmendment(planningOnly:true)
+        return releaseAmendment(preview:.notified)
     }
 
     private mutating func resolve(_ verdict: LiveDecision, now: ContinuousClock.Instant) -> Effect {

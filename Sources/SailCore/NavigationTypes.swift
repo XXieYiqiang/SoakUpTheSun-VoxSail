@@ -444,6 +444,7 @@ public struct PlanningContext: Sendable {
     var allowHedge = true
     var retryingPlan = false
     var incomingSpeechTurn: Int?
+    var currentUtterance:String?
     var automaticOperation = false
     var directOperation: Bool {
         automaticOperation && trip.mode == .automatic && !AutomaticInquiry.explicitlyRequested(in: trip.goal)

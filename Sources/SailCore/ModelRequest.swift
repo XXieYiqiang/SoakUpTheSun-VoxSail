@@ -122,6 +122,12 @@ enum ModelRequest {
                 data["taskProgress"] = ["recordedSteps":trip.steps.count,
                                         "freshSpeech":context.incomingSpeechTurn != nil,
                                         "pendingVerification":context.verifyReceiptOnly || trip.execution != nil]
+                if let words = context.currentUtterance, !words.trimmed.isEmpty,
+                   activeGoal.hasSuffix(LiveRevision.additionSeparator + words),
+                   !ConversationHistory.privateContent(words) {
+                    data["currentUtterance"] = words
+                    instruction += "\ncurrentUtterance 是当前已采纳的语音，旧目标只提供上下文。最新语音已直接给出输入内容时，原样保留它的文字、拼写与大小写，除非要求转换。不要混用之前的转写、翻译专名或把检索词改成网址。已完成的步骤不要再做。"
+                }
                 instruction += "\n结合本次语音与回执，只规划尚未完成的增量。先做不依赖后文的独立首步。改口替换未执行部分，重复不重做。已下发但结果未知时先核对，不得补发。输入和提交依赖完整参数与已确认焦点，页面变化后重新观察。"
                 if trip.voiceView != nil {
                     instruction += "\n严格遵循用户指定的观察范围。只读问题或仅需标注时不得操作。跨屏比较仅在授权范围内滚动，核对单位、遗漏与并列，回到目标后重新定位。证据不足先说明。"

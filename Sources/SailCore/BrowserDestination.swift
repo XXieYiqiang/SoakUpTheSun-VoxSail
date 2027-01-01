@@ -53,8 +53,25 @@ package struct BrowserDestination: Sendable {
     private let search: BrowserSearch?
     package var isDirectVisit:Bool { search == nil }
 
-    package init(search: BrowserSearch) throws {
-        url = try search.destination()
+    package init(search: BrowserSearch, locale:Locale? = nil) throws {
+        let address = try search.destination()
+        // Give the provider one explicit market at the first navigation.
+        // Never forward a browser redirect or change the selected provider.
+        if search.provider == .bing, let locale,
+           let language = locale.language.languageCode?.identifier,
+           let region = locale.region?.identifier, region.count == 2,
+           var parts = URLComponents(url:address,resolvingAgainstBaseURL:false) {
+            let script = locale.language.script?.identifier
+            let display = [language,script].compactMap { $0 }.joined(separator:"-")
+            let market = [language,region].joined(separator:"-")
+            // Keep the original percent-encoding, in particular a literal +.
+            var options = URLComponents()
+            options.queryItems = [URLQueryItem(name:"setmkt",value:market),URLQueryItem(name:"setlang",value:display)]
+            if let encoded = options.percentEncodedQuery, let original = parts.percentEncodedQuery {
+                parts.percentEncodedQuery = original + "&" + encoded
+            }
+            url = parts.url ?? address
+        } else { url = address }
         self.search = search
     }
 
@@ -96,8 +113,36 @@ package struct BrowserDestination: Sendable {
         }
         guard let items = b.queryItems, items.count < 64 else { return false }
         let query = items.filter { $0.name == key }
+        let options = items.filter { $0.name != key && !attribution.contains($0.name.lowercased()) }
+        let expected = a.queryItems?.filter { $0.name != key } ?? []
         return query.count == 1 && query.first?.value == search.query &&
-            items.allSatisfy { $0.name == key || attribution.contains($0.name.lowercased()) }
+            Set(options.map(\.name)).count == options.count && options.allSatisfy(expected.contains)
+    }
+
+    package enum Landing:Sendable { case results, redirectLoop, pending }
+
+    // An OS launch receipt does not prove that a results page loaded.
+    // URL and title are transient native evidence, not instructions.
+    package func landing(document:URL?, title:String?, bundle:String) -> Landing {
+        guard let search else { return .pending }
+        if let document {
+            guard let parts = Self.components(document), parts.host?.lowercased() == url.host?.lowercased()
+            else { return .pending }
+            var decoded = parts
+            decoded.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of:"+",with:"%20")
+            guard let items = decoded.queryItems else { return .pending }
+            let key = search.provider.location.key
+            guard items.filter({ $0.name == key }).map(\.value) == [search.query] else { return .pending }
+            // Repeated identical parameters on a redirected resource are
+            // evidence of a loop, never a reason to issue a second search.
+            if Self.path(parts) != search.provider.location.path,
+               Dictionary(grouping:items.filter { $0.name != key },by:{ $0 }).values.contains(where:{ $0.count >= 3 }) {
+                return .redirectLoop
+            }
+            guard Self.path(parts) == search.provider.location.path else { return .pending }
+        }
+        guard let title, matchesTitle(title,bundle:bundle) else { return .pending }
+        return .results
     }
 
     // Only native tab-bar labels, never OCR or a page-supplied link label.

@@ -43,6 +43,7 @@ import Foundation
         private var timeout:Task<Void,Never>?
         private var expiry = [UUID:() -> Void]()
         private var reading:(body:Data, scope:Scope, job:Task<String?,Never>)?
+        private var answer:String?
         private var readingAttempt:Int?
         private var wantsScreen:SpeechRequest?
         private(set) var visualOpening = false
@@ -78,10 +79,12 @@ import Foundation
             } else if !attempts.isEmpty { return false }
             readingAttempt = attempts.count
             let child = Scope(task:task,worker:worker,step:step,turn:turn,deadline:deadline)
-            let job = Task {
-                try? await PlanCoordinator.$current.withValue(child) {
+            let job = Task { [weak self] in
+                let result = try? await PlanCoordinator.$current.withValue(child) {
                     try await work()
                 }
+                if self?.reading?.scope === child { self?.answer = result }
+                return result
             }
             reading = (body,child,job)
             return true
@@ -90,6 +93,7 @@ import Foundation
         func discardReading() {
             let previous = reading
             reading = nil
+            answer = nil
             previous?.job.cancel()
             previous?.scope.close()
         }
@@ -104,6 +108,13 @@ import Foundation
         func hasReading(for input:SpokenValue) -> Bool {
             guard let reading else { return false }
             return (try? input.request()) == reading.body
+        }
+        var preparingValue:Bool { reading != nil }
+        // Use only as a capture hint. The regular admission and final
+        // value check still consume this exact read before any write.
+        func derived(_ input:SpokenValue,in frame:Snapshot) -> Bool {
+            guard canValidate, let answer, hasReading(for:input) else { return false }
+            return (try? input.check(answer,in:frame)) == .derive
         }
         var available:Bool {
             canValidate && attempts.count < 2
@@ -222,7 +233,7 @@ import Foundation
     // An input queued behind a focus click has a different step number
     // from the visual proposal. Do not let issuing the click retire this
     // independent, read-only check of the approved speech.
-    var queuedReading:(request:SpeechRequest,scope:Scope)?
+    var queuedReading:(request:SpeechRequest,scope:Scope,step:Int)?
     func cancelQueuedReading() {
         queuedReading?.scope.close()
         queuedReading = nil

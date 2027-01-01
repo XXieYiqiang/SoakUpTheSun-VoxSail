@@ -104,6 +104,28 @@ enum InputDependency {
     package internal(set) var entryVersion:UUID?
     // Available only during the final check of a complete, owned entry.
     package internal(set) var submittingEntry:String?
+    // Read-only, scoped to the browser that received this exact URL.
+    package var searchLanding:(@MainActor () async -> BrowserDestination.Landing)?
+    // Check the existing tab. Never launch another navigation.
+    func reviewSearch(while current:() -> Bool) async throws -> BrowserDestination.Landing? {
+        guard let probe = searchLanding else { return nil }
+        searchLanding = nil
+        let start = first?.time ?? ProcessInfo.processInfo.systemUptime
+        for offset in [0] + ReceiptReview.offsets {
+            try Task.checkCancellation()
+            guard current() else { return nil }
+            let wait = start + offset - ProcessInfo.processInfo.systemUptime
+            if wait > 0 {
+                try await Task.sleep(for:.seconds(wait))
+                guard current() else { return nil }
+            } else if offset != 0 { continue }
+            let state = await probe()
+            try Task.checkCancellation()
+            guard current() else { return nil }
+            if state != .pending { return state }
+        }
+        return .pending
+    }
     package var sameScrollPane: (@MainActor () -> Bool)?
     package var readDisplacement: (@MainActor () -> Double?)?
     var onFirst: ((TimeInterval) -> Void)?
