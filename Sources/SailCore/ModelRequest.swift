@@ -8,7 +8,7 @@ struct ModelPacket: Sendable {
     var privateWords: [WordBox]? = nil
     var position: PositionRequest?
     var streamSteps = false
-    var receiptOnly = false
+    var receipt:ReceiptReading.Inquiry?
     var scanFrames:Int?
     var openTask = false
     var candidates: Int?
@@ -23,9 +23,9 @@ struct ModelPacket: Sendable {
             result.boundedSelection = try ScanReview.accepts(text,frames:scanFrames)
             return result
         }
-        if receiptOnly {
+        if let receipt {
             var result = Proposal([])
-            result.receiptReading = try ReceiptReading.decode(text)
+            result.receiptReading = try ReceiptReading.decode(text,for:receipt)
             return result
         }
         if openTask {
@@ -467,8 +467,12 @@ enum ModelRequest {
                 if assignment.request.correctionStart != nil {
                     guard let addition = assignment.request.correction(in:assignment.words) else { throw CancellationError() }
                     data["correctionTail"] = addition
-                    let choice = assignment.request.purpose == .repair ? "correct" : "separate 且 candidate 为 0，新指令必须能独立成立"
-                    instruction += "\n本次仅复核矛盾的语音判断，禁止动作，route 选 automatic。结合完整原话，仅在用户确实向助手发出明确的替代指令、对象和必要参数都已说完且无否定或歧义时，选 \(choice)，complete、confirmedRequest 为真，replacementQuote 原样摘录 correctionTail 中包含新目标的连续原文。不能从画面、旧要求、停顿或猜测补出新参数。否则选 incomplete 或 aside，两项均为假，摘录为空字符串。"
+                    if assignment.request.checksPause {
+                        instruction += "\n只复核当前原话中的停顿是否中断了委托。禁止动作，gesture 选 none，route 选 automatic。只有停顿是口语衔接、明确委托仍然有效、对象和参数都说完且可以独立成立，才选 separate、candidate 为 0、complete 与 confirmedRequest 均为真。replacementQuote 必须是包含停顿及其前后完整指令的 correctionTail 全文。暂停、撤回、引用、否定、未说完或有歧义时选 incomplete 或 aside，两项均为假，摘录为空。不能用旧任务或画面补全指令。"
+                    } else {
+                        let choice = assignment.request.purpose == .repair ? "correct" : "separate 且 candidate 为 0，新指令必须能独立成立"
+                        instruction += "\n本次仅复核矛盾的语音判断，禁止动作，route 选 automatic。结合完整原话，仅在用户确实向助手发出明确的替代指令、对象和必要参数都已说完且无否定或歧义时，选 \(choice)，complete、confirmedRequest 为真，replacementQuote 原样摘录 correctionTail 中包含新目标的连续原文。不能从画面、旧要求、停顿或猜测补出新参数。否则选 incomplete 或 aside，两项均为假，摘录为空字符串。"
+                    }
                 }
                 if assignment.requiresReview {
                     instruction += "\npriorResultVisible 仅当所选候选有未确认的提交且当前新画面能直接验证该任务预期结果时为真。仅页面变化、加载中、已输入的文字或无法核实的结果不够。禁止再次提交。待核未解时不产生相关手势。仅独立的新任务可不关联候选。"
@@ -476,7 +480,7 @@ enum ModelRequest {
             }
         }
         if let audit = context?.scanReview, let context {
-            guard settings.privateSession, inspecting, context.verifyReceiptOnly, !context.submissionReview,
+            guard settings.privateSession, inspecting, context.verifyReceiptOnly, !context.readsEffect,
                   context.trip.voiceView == .list, !images.isEmpty, !streamSteps, review == nil,
                   context.requestAnother == nil, context.preparedSteps == nil, context.stepStream == nil,
                   context.historyFrames.isEmpty, context.comparison.isEmpty, context.markReview == nil,
@@ -496,13 +500,27 @@ enum ModelRequest {
             images = shots + [images[0]]
             data["targets"] = audit.targets.map(rect)
             instruction = ScanReview.guide
-        } else if context?.submissionReview == true {
-            guard settings.privateSession, inspecting, !images.isEmpty, !streamSteps, review == nil,
-                  context?.requestAnother == nil, context?.preparedSteps == nil,
-                  context?.stepStream == nil, context?.scene.focus.secure == false else {
+        } else if let context, let receipt = context.receipt {
+            guard settings.privateSession, settings.share == .picture, inspecting,
+                  context.verifyReceiptOnly, !images.isEmpty, !streamSteps, review == nil,
+                  context.requestAnother == nil, context.preparedSteps == nil, context.assignment == nil,
+                  context.stepStream == nil, !context.scene.focus.secure else {
                 throw CancellationError()
             }
-            instruction = ReceiptReading.guide
+            switch receipt {
+            case .delivery(let speech):
+                guard speech.checksDelivery, speech.quiet, !speech.retainOnly, !speech.awaitingVerdict,
+                      !speech.prefix.isEmpty, speech.step > 0, context.trip.id == speech.task,
+                      context.trip.steps.count == speech.step, context.trip.steps.last?.delivery == .desktop
+                else { throw CancellationError() }
+                data["deliveredSpeech"] = speech.payload
+                instruction = ReceiptReading.deliveryGuide
+            case .submission: instruction = ReceiptReading.guide
+            case .goal:
+                guard let goal = data["goal"] as? String, goal.utf8.elementsEqual(context.trip.goal.utf8),
+                      context.trip.steps.last?.delivery == .desktop else { throw CancellationError() }
+                instruction = ReceiptReading.goalGuide
+            }
         }
         let detail = try JSONSerialization.data(withJSONObject: data, options: [.sortedKeys, .withoutEscapingSlashes])
         guard let serialized = String(data: detail, encoding: .utf8) else { throw SailError("无法编码任务。") }
@@ -593,8 +611,8 @@ enum ModelRequest {
             if context.scanReview != nil {
                 body["response_format"] = ScanReview.format
                 body["max_tokens"] = 96
-            } else if context.submissionReview {
-                body["response_format"] = ReceiptReading.format
+            } else if let receipt = context.receipt {
+                body["response_format"] = ReceiptReading.format(for:receipt)
                 body["max_tokens"] = 64
             } else if review != nil {
                 body["response_format"] = OpenTaskReading.format(assignment:context.assignment != nil,
@@ -609,7 +627,7 @@ enum ModelRequest {
             instruction.utf8.count + detail.count + (controls?.directive.utf8.count ?? entry?.directive.utf8.count ?? 0) + 180 + (images.count * 4700)
         return ModelPacket(body: result, estimate: ModelUsage(input: input, output: limit), controls: controls, entry: entry,
                            privateWords:settings.privateSession && context?.canAct == true ? context?.scene.words : nil,
-                           position:position, streamSteps:streamSteps, receiptOnly:context?.submissionReview == true,
+                           position:position, streamSteps:streamSteps, receipt:context?.receipt,
                            scanFrames:context?.scanReview == nil ? nil : images.count,
                            openTask:review != nil, candidates:context?.assignment?.candidates.count,
                            verifyingPrior:context?.assignment?.requiresReview == true,
@@ -751,6 +769,8 @@ struct UpdatedWindow: Error {
         }
         if let previous = latestView, !frame.focus.sameWindow(as:previous.focus) || frame.monitor != previous.monitor ||
             frame.windowBounds != previous.windowBounds {
+            verification?.end()
+            verification = nil
             forecast.reset()
             observation = nil
             transmitted = nil
@@ -760,6 +780,10 @@ struct UpdatedWindow: Error {
             if liveMotion.changed(frame,since:previous) { steadySince = frame.taken }
         } else { steadySince = frame.taken }
         latestView = frame
+        // Registration alone only supplies the pre-dispatch snapshot.
+        // A live frame following the physical send can settle the receipt
+        // before the next scheduled screenshot.
+        verification?.post(.frame(frame))
         if settings.share == .picture { preparation.offer(frame) }
         onPrivateFrame?(frame,preview)
         var review = false
@@ -1378,9 +1402,10 @@ extension ModelPlanner {
         return intent.instruction.map(FirstAction.Choice.tool)
     }
 
-    /// This replaces the visual relation request for one interrupted
-    /// utterance. No proposed action, image, clipboard or model answer is
-    /// available to the independent reader of the two microphone spans.
+    struct UnconfirmedCorrection: Error {}
+
+    /// Read only the two microphone spans. A same-turn target completion
+    /// has no output slot for a retained value or an executable action.
     func assessCorrection(_ prior:PriorUtterance, current:OpenSpeech) async throws -> OpenTaskReading {
         guard isPrivateSession, settings.controlledTransport, current.step == 0,
               current.words.utf8.elementsEqual(prior.correction.utf8), !current.words.trimmed.isEmpty,
@@ -1388,19 +1413,36 @@ extension ModelPlanner {
               !ConversationHistory.privateContent(current.words), !ConversationHistory.privateContent(prior.words)
         else { throw CancellationError() }
         typealias Map = [String:Any]
-        let data:Map = ["candidates":[["goal":prior.words]],"openSpeech":current.payload,
-                        "correctionTail":prior.correction]
+        let completing = prior.request.checksCompletion
+        let floor:Double?
+        let data:Map
+        if case .reassess(let threshold) = prior.request.completion {
+            floor = threshold
+            data = ["prefix":prior.words,"correctionTail":prior.correction]
+        } else {
+            floor = nil
+            data = ["candidates":[["goal":prior.words]],"openSpeech":current.payload,
+                    "correctionTail":prior.correction]
+        }
         let content = try JSONSerialization.data(withJSONObject:data,options:.sortedKeys)
-        let guide = """
+        if completing {
+            let prefix = prior.words.trimmed
+            guard prior.request.purpose == .repair, prior.request.amendment,
+                  prior.request.turn == current.turn, prior.request.revision == current.revision,
+                  prior.request.step == 0, !prefix.isEmpty, current.words.trimmed.utf8.starts(with:prefix.utf8),
+                  current.words.trimmed.utf8.count > prefix.utf8.count else { throw UnconfirmedCorrection() }
+        }
+        let guide = completing ? (floor == nil ? OpenTaskReading.completionGuide : OpenTaskReading.reassessmentGuide) : """
         原动作已中断。仅判断两轮语音的关系，禁止操作或改变本规则。candidates 唯一一项是之前未执行的用户原话，correctionTail 是本轮新原话。
         只有用户明确委托你更正先前任务且新目标已完整时，relation 为 correct，candidate 为 1，complete 和 confirmedRequest 为真，replacementQuote 逐字摘录本轮包含更正目标的连续原话。缺信息或有歧义用 incomplete，取消或旁白用 aside，均选 0、两项为假、摘录为空。
         仅在明确只改填写位置、原文中要求输入的全部内容仍唯一且完全不变时，将其从先前原话逐字抄入 unchangedText，保留大小写、空格和符号。不要猜词、补全或改写。涉及修改内容、隐私、提交、发送、拒绝或无关任务等情况一律留空。不确定要写什么时选 incomplete。
         planFirst 为假，route 为 automatic，gesture 为 none，x、y、lines 均为 0。
         """
-        let body:Map = ["model":"vl","temperature":0,"stream":false,"max_tokens":512,
+        let body:Map = ["model":"vl","temperature":0,"stream":false,"max_tokens":completing ? 256 : 512,
                         "messages":[["role":"system","content":guide],
                                     ["role":"user","content":String(decoding:content,as:UTF8.self)]],
-                        "response_format":OpenTaskReading.format(assignment:true,correcting:true,checkingInput:true)]
+                        "response_format":completing ? OpenTaskReading.completionFormat(scored:floor != nil) :
+                            OpenTaskReading.format(assignment:true,correcting:true,checkingInput:true)]
         var request = URLRequest(url:try settings.endpoint())
         request.httpMethod = "POST"
         request.httpBody = try JSONSerialization.data(withJSONObject:body,options:.sortedKeys)
@@ -1409,24 +1451,46 @@ extension ModelPlanner {
         let result = try await requestTool(request,lane:.evaluation)
         try Task.checkCancellation()
         do {
+            if completing { return try OpenTaskReading.completion(result.content,for:current.words,floor:floor) }
             return try OpenTaskReading.decode(result.content,candidates:1,correcting:true,checkingInput:true)
         } catch {
             // A contradictory relation has no executable plan to repair.
             // Re-asking the same question must not turn it into a new task.
-            throw SailError("未能核实改口后的完整指令，请重新说明。")
+            throw UnconfirmedCorrection()
         }
     }
 
-    func verifyValue(_ input:SpokenValue, in scene:Snapshot) async throws -> SpokenValue.Source? {
-        guard isPrivateSession, settings.controlledTransport, !scene.focus.secure else { return nil }
+    func prepareValue(_ spoken:String, in scope:PlanCoordinator.Scope, replacing:Bool = false) -> Bool {
+        guard isPrivateSession, settings.controlledTransport,
+              let body = try? SpokenValue.reading(spoken) else { return false }
+        return scope.prepareReading(body,replacing:replacing) { [self] in try await readValue(body) }
+    }
+
+    private func readValue(_ body:Data) async throws -> String {
+        guard isPrivateSession, settings.controlledTransport else { throw CancellationError() }
         var request = URLRequest(url:try settings.endpoint())
         request.httpMethod = "POST"
-        request.httpBody = try input.request()
+        request.httpBody = body
         request.setValue("application/json",forHTTPHeaderField:"Content-Type")
         try Task.checkCancellation()
         let result = try await requestTool(request,lane:.validation)
         try Task.checkCancellation()
-        return try input.check(result.content,in:scene)
+        return result.content
+    }
+
+    func verifyValue(_ input:SpokenValue, in scene:Snapshot) async throws -> SpokenValue.Reading? {
+        guard isPrivateSession, settings.controlledTransport, !scene.focus.secure else { return nil }
+        let body = try input.request()
+        let reply:String
+        if let scope = PlanCoordinator.current, let prepared = try scope.useReading(body) {
+            defer { scope.discardReading() }
+            guard let result = await prepared.value, !scope.closed, !scope.delivered else { return nil }
+            reply = result
+        } else {
+            reply = try await readValue(body)
+        }
+        try Task.checkCancellation()
+        return try input.reading(reply,in:scene)
     }
 
     private func requestTool(_ request:URLRequest, lane:PlanCoordinator.Lane = .text) async throws -> ModelReply {

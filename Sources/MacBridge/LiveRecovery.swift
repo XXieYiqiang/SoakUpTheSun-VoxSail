@@ -341,6 +341,9 @@ struct LiveInputTiming {
     private var lastSlice:TimeInterval?
     private var lastActive:TimeInterval?
     private var lastRun:TimeInterval?
+    // The last slice belonging to a confirmed run. An isolated sound
+    // still defers dispatch but cannot retime an older spelling check.
+    private var runEnd:TimeInterval?
     // Read only. A preparation hint must not consume Live's onset queue.
     var latestOnset:TimeInterval? { lastRun }
     private var accumulated = 0
@@ -407,6 +410,7 @@ struct LiveInputTiming {
             candidate = nil
             lastRun = nil
             lastActive = nil
+            runEnd = nil
         }
         lastSlice = start
         if !active {
@@ -417,7 +421,10 @@ struct LiveInputTiming {
         }
         quiet = 0
         lastActive = start + 0.01
-        guard !started else { return }
+        if started {
+            runEnd = lastActive
+            return
+        }
         if candidate == nil || start - (candidate ?? start) > 0.25 {
             candidate = start
             voiced = 0
@@ -425,6 +432,7 @@ struct LiveInputTiming {
         voiced += 1
         if voiced >= 8, let first = candidate, start - first >= 0.085 {
             lastRun = first
+            runEnd = lastActive
             onsets.observed(at:first)
             if onset.map({ first - $0 > 12 }) ?? true { onset = first }
             candidate = nil
@@ -447,8 +455,26 @@ struct LiveInputTiming {
         }
     }
     func pause(onset:TimeInterval, span:TimeInterval, now:TimeInterval) -> Pause? {
-        guard let lastRun, let lastSlice, let lastActive, onset == lastRun,
-              (0...0.18).contains(now-lastSlice), quiet >= 55,
+        guard quiet >= 55 else { return nil }
+        return pause(onset:onset,span:span,now:now,ending:lastActive)
+    }
+    // Veto only. Never use this looser association to release a command.
+    func settledRun(now:TimeInterval) -> TimeInterval? {
+        guard quiet >= 55, let lastSlice, (0...0.18).contains(now-lastSlice) else { return nil }
+        return lastRun
+    }
+
+    func spellingPause(onset:TimeInterval, span:TimeInterval, now:TimeInterval) -> Pause? {
+        // After a full acoustic reset, a transient that never started a
+        // run can no longer suppress a disagreement. While a new onset is
+        // pending, wait for its classification just as for dispatch.
+        guard quiet >= 55 || (!started && candidate == nil && quiet > 0) else { return nil }
+        return pause(onset:onset,span:span,now:now,ending:runEnd)
+    }
+    private func pause(onset:TimeInterval, span:TimeInterval, now:TimeInterval,
+                       ending:TimeInterval?) -> Pause? {
+        guard let lastRun, let lastSlice, let lastActive = ending, onset == lastRun,
+              (0...0.18).contains(now-lastSlice),
               (0.2...40).contains(span), lastActive > onset else { return nil }
         let difference = lastActive - onset - span
         // A later spoken clause, missing beginning or media clock drift

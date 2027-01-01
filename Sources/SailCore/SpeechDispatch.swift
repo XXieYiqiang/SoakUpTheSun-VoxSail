@@ -10,12 +10,20 @@ import Foundation
     func navigationTarget(_ action:SailAction, in frame:Snapshot) -> (@MainActor () -> Bool)?
 }
 
+/// Only a native focused search field may witness an existing query.
+/// A text role, an OCR caption or a model-supplied name cannot opt in.
+@MainActor package protocol SearchTargetChecking:AnyObject {
+    func currentSearch(in frame:Snapshot) -> (@MainActor () -> Bool)?
+}
+
 struct RetainedTarget {
     let action: SailAction
     let frame: Snapshot
     let current: @MainActor () -> Bool
     var requiresIndependentStep = false
     var protectsHead = false
+    var existingSearch = false
+    var stillAuthorized: (@MainActor () -> Bool)?
 
     @MainActor func matches(_ item:PlanItem,in scene:Snapshot) -> Bool {
         guard item.action == action, !item.needsPermission, !item.requiresMenuPress,
@@ -25,6 +33,8 @@ struct RetainedTarget {
               frame.browserTitleID == scene.browserTitleID, frame.windowBounds == scene.windowBounds,
               scene.taken >= frame.taken else { return false }
         switch action {
+        case .key(let key) where existingSearch && key.description == "return":
+            return scene.stableEditor(for:action,since:frame) && current()
         case .click(_, .single), .scroll(_, .some): return current()
         case .launch: return requiresIndependentStep && current()
         default: return false
@@ -148,6 +158,10 @@ struct SpeechDispatch {
     }
     // Movement elsewhere in the window cannot retire a spoken clause.
     var clickEffect: ClickEffect?
+    // A verified focus transition can anticipate one independent reading
+    // when the next part of the same utterance is admitted. No text, image
+    // or permission to enter a value is retained here.
+    var readingTarget: (source:ReceiptTarget, page:Int?)?
     struct FocusedEditor {
         let editor:EmptyEditor
         let sameElement:@MainActor () -> Bool

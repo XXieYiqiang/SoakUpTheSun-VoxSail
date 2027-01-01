@@ -296,6 +296,10 @@ import SailCore
             if answered && !self.understanding && self.interpretation == nil { self.voiceHint = "" }
         }
         nav.requestContinuation = { [weak self] in self?.call.offerContinuation() }
+        call.inputBoundaryChanged = { [weak self] task, turn in
+            guard let self, assistsLocally, linkedTask == task, call.speechTurn == turn else { return }
+            nav.recheckInputBoundary(for:task, turn:turn)
+        }
         call.waitingForContinuation = { [weak self] task, turn in
             guard let self, linkedTask == task, assistsLocally else { return false }
             return nav.waitingForContinuation(task:task,turn:turn,preservingFirst:call.preservingFirst,

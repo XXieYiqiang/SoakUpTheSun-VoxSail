@@ -38,6 +38,12 @@ struct SpeechEnvelope {
         !delta.isEmpty && delta.allSatisfy { ($0.isWhitespace && !$0.isNewline) || "，,。！？!?、；;".contains($0) }
     }
 
+    static func displayTail(_ full:String, after prefix:String) -> Bool {
+        guard !prefix.isEmpty, full.utf8.starts(with:prefix.utf8),
+              let suffix = String(bytes:full.utf8.dropFirst(prefix.utf8.count),encoding:.utf8) else { return false }
+        return separator(suffix)
+    }
+
     // Absolute offsets into this turn. Never find a request by fuzzy suffix
     // matching. Only a rejected, non-executable salutation can advance start.
     private var startByte = 0
@@ -46,6 +52,22 @@ struct SpeechEnvelope {
     private var validIDs = true
 
     var effectiveBytes:Range<Int> { startByte..<totalBytes }
+
+    func coversCurrentSpelling(_ evidence:SpeechRequest, spoken:String) -> Bool {
+        guard intact, addressJoin == nil, gap == nil, turn == evidence.turn,
+              evidence.coverage.lowerBound == startByte, let end = contentEnd,
+              evidence.coverage.upperBound >= end.bytes.upperBound,
+              let covered = bytes(evidence.coverage), !spoken.trimmed.isEmpty else { return false }
+        return covered.trimmed.utf8.elementsEqual(spoken.trimmed.utf8)
+    }
+
+    // Local dictation may still include a prefix retired by Live. Prove
+    // exactly that prefix, without adding rejected words to the request.
+    func matchesDiscardedPrefix(_ prefix:String, for evidence:SpeechRequest, spoken:String) -> Bool {
+        guard startByte > 0, coversCurrentSpelling(evidence,spoken:spoken),
+              !prefix.isEmpty, let skipped = bytes(0..<startByte) else { return false }
+        return skipped.filter { !$0.isWhitespace && !$0.isPunctuation }.lowercased() == prefix.lowercased()
+    }
 
     private func bytes(_ part:Range<Int>) -> String? {
         let base = totalBytes - raw.utf8.count

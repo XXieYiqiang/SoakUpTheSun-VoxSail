@@ -90,8 +90,14 @@ final class NativeVoiceTiming: @unchecked Sendable {
         lock.withLock { measure.ongoing(at:now) }
     }
     var latestOnset:TimeInterval? { lock.withLock { measure.latestOnset } }
+    func settledRun(now:TimeInterval) -> TimeInterval? {
+        lock.withLock { measure.settledRun(now:now) }
+    }
     func pause(onset:TimeInterval,span:TimeInterval,now:TimeInterval) -> LiveInputTiming.Pause? {
         lock.withLock { measure.pause(onset:onset,span:span,now:now) }
+    }
+    func spellingPause(onset:TimeInterval,span:TimeInterval,now:TimeInterval) -> LiveInputTiming.Pause? {
+        lock.withLock { measure.spellingPause(onset:onset,span:span,now:now) }
     }
     func claimOnset(_ mediaMS:Int?) -> TimeInterval? {
         lock.withLock { measure.claimOnset(mediaMS:mediaMS,at:ProcessInfo.processInfo.systemUptime) }

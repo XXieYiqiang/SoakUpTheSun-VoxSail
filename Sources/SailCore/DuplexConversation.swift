@@ -104,11 +104,6 @@ public struct DuplexConversation: Sendable {
         }
         return talking ? .listening : .ready
     }
-    private static func displayTail(_ full:String, after prefix:String) -> Bool {
-        guard !prefix.isEmpty, full.utf8.starts(with:prefix.utf8),
-              let suffix = String(bytes:full.utf8.dropFirst(prefix.utf8.count),encoding:.utf8) else { return false }
-        return SpeechEnvelope.separator(suffix)
-    }
     private static func key(_ text:String) -> String {
         LiveRevision.literal(text) ? text.trimmed : text.trimmed.trimmingCharacters(in:CharacterSet(charactersIn:"。！？!?，,、. ")).trimmed
     }
@@ -268,8 +263,15 @@ public struct DuplexConversation: Sendable {
             heard = visible
             if judged {
                 let earlier = latestSpelling
-                // Keep byte-sensitive literals and corrections intact. Only
-                // standalone display punctuation can leave the prior spelling.
+                // Check before advancing the generation or reopening the
+                // microphone turn. A separator can arrive after the quiet
+                // event, just as a proposal reaches its final input check.
+                if modelStream, hasAdmission, !replaced, !awaitingAudioTail, localCut == nil,
+                   SpeechEnvelope.displayTail(value,after:admittedSpelling) {
+                    finalSpelling = finalSpelling || final
+                    latestSpelling = admittedSpelling
+                    return .none
+                }
                 latestSpelling = modelStream ? value : Self.key(value)
                 if !earlier.utf8.elementsEqual(latestSpelling.utf8) {
                     if modelStream, activeOperation, !hasAdmission, !answeringQuestion,
@@ -283,9 +285,8 @@ public struct DuplexConversation: Sendable {
                 }
                 finalSpelling = finalSpelling || final
                 let words = visible.isEmpty ? value.trimmed : visible
-                if hasAdmission, !replaced, !awaitingAudioTail, localCut == nil,
-                   modelStream ? Self.displayTail(latestSpelling,after:admittedSpelling) :
-                       LiveRevision.trailingOnly(latestSpelling,after:admittedSpelling) {
+                if !modelStream, hasAdmission, !replaced, !awaitingAudioTail, localCut == nil,
+                   LiveRevision.trailingOnly(latestSpelling,after:admittedSpelling) {
                     latestSpelling = admittedSpelling
                     return .none
                 }
@@ -367,7 +368,7 @@ public struct DuplexConversation: Sendable {
                       !evidence.coverage.isEmpty, evidence.decisionSource != nil else { return .none }
                 key = text
                 guard latestSpelling.utf8.elementsEqual(key.utf8) ||
-                    Self.displayTail(key,after:latestSpelling) else { return .none }
+                    SpeechEnvelope.displayTail(key,after:latestSpelling) else { return .none }
             } else { key = Self.key(text) }
             lastRevision = revision
             // A partial brake and a complete correction can arrive in

@@ -20,11 +20,25 @@ package struct SpeechRequest: Sendable, Equatable {
     var waitsForBoundary = false
     var preservesFirst = false
     var anchoredFirst = false
+    // The model retired an admitted opening before delivery. This scopes
+    // speculative restarts and blind reads, never authorization.
+    var revisedOpening = false
     var scansList = false
     // An unfinished correction with conflicting, high current scores is
     // eligible for a single read-only review of the new microphone bytes.
     // This is an offset into the displayed transcript, not a new authority.
     var correctionStart: Int?
+    // An earlier interruption and a later positive vote disagree. The
+    // latter can start a read-only assessment, never resume an old task.
+    var checksPause = false
+    // A conflicting verdict may request an independent reading of the
+    // whole utterance. Neither the prefix nor its scores can authorize it.
+    enum Completion: Sendable, Equatable {
+        case unchanged
+        case reassess(floor:Double)
+    }
+    var completion: Completion?
+    var checksCompletion: Bool { completion != nil }
 
     func correction(in words:String) -> String? {
         guard let start = correctionStart, start >= 0, start < words.utf8.count else { return nil }
@@ -87,15 +101,63 @@ struct SpeechTimeline {
         let until: ContinuousClock.Instant
     }
     private(set) var continuity: Continuity?
+    // A weaker score after a posted operation can request a read of
+    // its outcome. It cannot admit a suffix or re-open that operation.
+    private var deliveredTail:(revision:Int, owner:SpeechDecision.Progress)?
+    func checksDelivery(of revision:Int, progress:SpeechDecision.Progress) -> Bool {
+        !invalid && !veto && deliveredTail?.revision == revision &&
+            deliveredTail?.owner == progress && lastClaim > max(closedThrough,interruptedThrough)
+    }
+    // A proactive notification has no transcript of its own. Associate
+    // it with exactly one existing suffix. Either answer may arrive first.
+    private struct Notice {
+        let id:String
+        let owner:SpeechDecision.Progress
+        let revision:Int
+        let until:ContinuousClock.Instant
+        var spoken = false
+    }
+    private var notice:Notice?
     private var rolling: (request:SpeechRequest, signal:LiveDecision.Speech)?
     var hasAmendment:Bool { rolling != nil }
+    func canReviewCorrection(_ next:SpeechRequest,for task:UUID) -> Bool {
+        guard let prior, prior.id == next.id, prior.turn == next.turn,
+              prior.purpose == .plan, prior.step == 0, prior.task == nil || prior.task == task,
+              prior.revision > closedThrough, next.revision > prior.revision,
+              next.task == task, next.step == 0, next.purpose == .repair, next.amendment,
+              next.correctionStart != nil, !next.checksPause, !next.checksCompletion,
+              next.coverage.lowerBound == prior.coverage.lowerBound,
+              next.prefixBytes == prior.coverage.upperBound else { return false }
+        return true
+    }
     var preservingFirst:Bool { rolling?.request.preservesFirst == true }
+    // After a receipt, one idle worker can use a longer scored range
+    // to plan the next step. Another preview needs another receipt.
+    var pendingProgress:SpeechRequest? {
+        guard !invalid, !veto, let (next, signal) = rolling, let prior,
+              next.step > prior.step, prior.revision > closedThrough,
+              next.task != nil, prior.task == nil || next.task == prior.task,
+              next.extendsCoverage(of:prior), !next.explicitContinuation,
+              signal.stage == .ready, signal.revision == nil,
+              next.correctionStart == nil, !next.scansList else { return nil }
+        return next
+    }
     var pendingFirst:SpeechRequest? {
-        guard !invalid, !veto, let next = rolling?.request, next.preservesFirst,
+        guard !invalid, !veto, let (next, signal) = rolling,
               next.purpose == .extend, next.revision > closedThrough else { return nil }
+        if !next.preservesFirst {
+            // A complete newer range may be planned without any claim
+            // that the old target survived. Never promote it to a keep.
+            guard let prior, prior.step == 0, next.step == 0, !prior.amendment,
+                  prior.purpose == .plan, prior.revision > closedThrough,
+                  !next.explicitContinuation, !next.scansList, next.correctionStart == nil,
+                  next.extendsCoverage(of:prior), signal.stage == .ready, signal.revision == nil
+            else { return nil }
+        }
         return next
     }
     mutating func updateContext(_ progress:SpeechDecision.Progress, executing:Bool) {
+        if !executing || notice?.owner != progress { notice = nil }
         guard let next = rolling?.request, next.correctionStart != nil else { return }
         if (next.task != nil && !executing) || progress.task != next.task || progress.step != next.step {
             rolling = nil
@@ -105,6 +167,37 @@ struct SpeechTimeline {
     func hasContinuation(for task:UUID) -> Bool {
         guard let (next, _) = rolling else { return false }
         return next.task == task && next.explicitContinuation && next.purpose == .extend
+    }
+    mutating func expectNotice(_ id:String, owner:SpeechDecision.Progress,
+                               span:SpeechEnvelope, at now:ContinuousClock.Instant) -> Bool {
+        guard !invalid, !veto, let prior, prior.turn == turn, owner.task != nil,
+              prior.task == nil || prior.task == owner.task, prior.revision > closedThrough,
+              span.intact, span.turn == turn, let end = span.contentEnd, end.revision > lastClaim,
+              end.arrived.duration(to:now) < LiveOperator.chatterLifetime else { return false }
+        if notice?.spoken != true {
+            notice = Notice(id:id,owner:owner,revision:span.revision,until:now + LiveOperator.handoffWait)
+        }
+        return true
+    }
+    mutating func receiveNotice(_ verdict:LiveDecision, at now:ContinuousClock.Instant) -> Bool {
+        guard var current = notice, current.id == verdict.delegation_id else { return false }
+        guard !current.spoken, now < current.until else { return true }
+        switch verdict.delegation {
+        case .target(.spokenStep), .target(.spokenGoal):
+            current.spoken = true
+            notice = current
+        default: notice = nil
+        }
+        return true
+    }
+    func canPrepare(_ owner:SpeechDecision.Progress, span:SpeechEnvelope, at now:ContinuousClock.Instant) -> Bool {
+        guard let notice, notice.spoken, now < notice.until, notice.owner == owner,
+              notice.revision == span.revision, !span.awaitingCoverage, let prior,
+              let (next,signal) = coveredAmendment(turn:turn,span:span,now:now),
+              next.task == owner.task, next.step == owner.step, next.extendsCoverage(of:prior),
+              next.correctionStart == nil, !next.checksPause, !next.scansList,
+              signal.stage == .ready, signal.revision == nil else { return false }
+        return true
     }
     private var prefixEnd = 0
     private var closedThrough = 0
@@ -147,6 +240,8 @@ struct SpeechTimeline {
 
     mutating func advance(_ span: SpeechEnvelope, at now: ContinuousClock.Instant, task:UUID? = nil) {
         continuity = nil
+        notice = nil
+        if turn != span.turn || span.fragments.last?.formatting != true { deliveredTail = nil }
         if turn != span.turn {
             turn = span.turn
             initialTask = task
@@ -178,6 +273,7 @@ struct SpeechTimeline {
     }
     mutating func close(through revision: Int = 0) {
         continuity = nil
+        notice = nil
         closedThrough = max(closedThrough,revision)
         pending.removeAll(keepingCapacity:true)
         matched = nil
@@ -202,11 +298,12 @@ struct SpeechTimeline {
                          progress: SpeechDecision.Progress, floor: Double, at now: ContinuousClock.Instant,
                          canPlan: Bool, pendingArgument: Bool, provisional: Bool = false, paused: Bool = false,
                          executing:Bool = false, completed:Bool = false,
-                         repair:Bool = false, correctionStart:Int? = nil) -> Verdict {
+                         repair:Bool = false, correctionStart:Int? = nil, checksPause:Bool = false) -> Verdict {
         guard !invalid, turn == span.turn, let item = span.fragment(source),
               item.revision > closedThrough, item.revision > lastDecision, item.revision > lastClaim,
               let began else { reason = "superseded"; return .ignore }
-        if item.formatting, signal?.stage == .background || signal == nil {
+        if item.formatting, signal?.stage == .background || signal == nil ||
+            (span.contentEnd?.revision ?? 0) <= lastClaim {
             reason = "separator"
             return .ignore
         }
@@ -218,6 +315,8 @@ struct SpeechTimeline {
         request = nil
         rolling = nil
         continuity = nil
+        deliveredTail = nil
+        let uninterrupted = lastClaim > max(closedThrough, interruptedThrough)
         if repair || !canPlan || signal == nil || signal?.revision == .refining || signal?.stage == .background ||
             signal?.revision == .unchanged || signal?.revision == .observation ||
             signal?.firstIntact.map({ $0 < floor }) == true ||
@@ -232,7 +331,23 @@ struct SpeechTimeline {
             reason = canPlan ? "missingEvidence" : "closed"
             return .decline
         }
-        guard signal.stage != .background, signal.revision != .unchanged else {
+        // An idle, unissued first step can have conflicting stage and
+        // confidence evidence. Freeze its proposal. Only a new, complete
+        // dual-score verdict may resolve a low-confidence ready signal.
+        let unissued = signal.scores.addressed >= floor &&
+            !pendingArgument && !repair && correctionStart == nil && !checksPause &&
+            uninterrupted && executing && progress.task != nil && progress.step == 0 &&
+            prior?.id == identity && prior?.step == 0 && prior?.purpose == .plan &&
+            (prior?.task == nil || prior?.task == progress.task) &&
+            !item.formatting && end.bytes.upperBound > prefixEnd
+        let completion: SpeechRequest.Completion?
+        if unissued, signal.revision == .unchanged, signal.stage == .unfinished, signal.scores.actionable >= floor {
+            completion = .unchanged
+        } else if unissued, !provisional, signal.stage == .ready, signal.revision == nil,
+                  signal.scores.actionable < floor, item.revision > interruptedThrough {
+            completion = .reassess(floor:floor)
+        } else { completion = nil }
+        guard signal.stage != .background, signal.revision != .unchanged || completion != nil else {
             reason = signal.revision?.rawValue ?? "background"
             veto = true
             return .decline
@@ -247,10 +362,19 @@ struct SpeechTimeline {
         let newTurn = prior == nil && lastClaim == 0 && closedThrough == 0 && initialTask == progress.task
         let responding = newTurn && executing && progress.task != nil
         let independent = newTurn && progress.task == nil
-        let disputed = correctionStart != nil && signal.stage == .unfinished &&
+        let disputed = completion != nil || correctionStart != nil && signal.stage == .unfinished &&
             !veto && signal.scores.actionable >= floor && (attached || independent || responding) &&
             end.bytes.upperBound > prefixEnd && !pendingArgument && !provisional
         guard signal.ready(at:floor) || disputed else {
+            if !veto, signal.stage == .ready, signal.revision == nil, signal.scores.actionable < floor,
+               !provisional, !repair, !checksPause, !pendingArgument, correctionStart == nil,
+               executing, progress.task != nil, !item.formatting, end.bytes.upperBound > prefixEnd,
+               let prior, prior.id == identity, prior.turn == turn, prior.step + 1 == progress.step,
+               prior.task == nil || prior.task == progress.task,
+               prior.purpose == .plan || prior.purpose == .extend,
+               prior.revision > max(closedThrough,interruptedThrough) {
+                deliveredTail = (end.revision,progress)
+            }
             if !veto, !repair, !provisional, !pendingArgument, correctionStart == nil,
                !paused, executing, signal.stage == .unfinished, signal.revision == nil,
                signal.scores.actionable >= floor, (signal.firstIntact ?? 0) >= floor,
@@ -290,7 +414,16 @@ struct SpeechTimeline {
         }
         guard end.revision > lastClaim else { reason = "covered"; return .ignore }
         let purpose: SpeechRequest.Purpose
-        if disputed && independent {
+        if checksPause {
+            guard independent, !repair, prior == nil, !pendingArgument, !provisional,
+                  signal.stage == .ready, signal.revision == nil, signal.ready(at:floor),
+                  (signal.firstIntact ?? 0) >= floor else {
+                reason = "interruption"
+                veto = true
+                return .decline
+            }
+            purpose = .resolve
+        } else if disputed && independent {
             purpose = .resolve
         } else if repair || disputed {
             purpose = .repair
@@ -309,6 +442,12 @@ struct SpeechTimeline {
         // task or even one recorded effect ends this reuse opportunity.
         claim.anchoredFirst = (signal.firstIntact ?? 0) >= floor && signal.stage == .ready &&
             signal.revision == nil && !repair
+        if let prior, purpose == .extend, executing, progress.step == 0, prior.step == 0,
+           prior.id == identity, prior.turn == turn, prior.task == nil || prior.task == progress.task,
+           prior.revision > closedThrough, signal.stage == .ready, signal.revision == nil {
+            claim.revisedOpening = prior.revisedOpening ||
+                (prior.anchoredFirst && prior.revision <= interruptedThrough)
+        }
         if let prior, claim.anchoredFirst, prior.anchoredFirst, prior.revision > interruptedThrough,
            prior.revision > closedThrough, prior.id == identity, prior.turn == turn,
            prior.purpose == .plan || prior.purpose == .extend, claim.amendment, executing,
@@ -320,7 +459,17 @@ struct SpeechTimeline {
         }
         claim.explicitContinuation = signal.revision == .supplement || claim.preservesFirst
         claim.scansList = signal.revision == .scan
-        if disputed { claim.correctionStart = prior?.correctionStart ?? correctionStart }
+        if let completion {
+            claim.completion = completion
+            claim.anchoredFirst = false
+            claim.preservesFirst = false
+            claim.explicitContinuation = false
+            claim.correctionStart = 0
+        } else if checksPause {
+            claim.checksPause = true
+            claim.correctionStart = 0
+            claim.anchoredFirst = false
+        } else if disputed { claim.correctionStart = prior?.correctionStart ?? correctionStart }
         claim.decisionSource = source
         claim.interruptedThrough = interruptedThrough
         if !claim.amendment, purpose == .plan { claim.measuredSelection = signal.selection }
@@ -331,11 +480,13 @@ struct SpeechTimeline {
         let cumulative = (signal.revision == nil && signal.stage == .ready &&
             (signal.route == prior?.route || (executing && prior?.purpose != .observe))) ||
             (claim.scansList && prior?.scansList == true)
-        // If a veto has retired the old first step, the next independently
-        // positive decision needs a fresh proposal. Never carry the old
-        // target across that gap or force the new proposal to wait for quiet.
+        // The first interruption can replace the old proposal immediately.
+        // Further fluctuations in the same unissued opening only replace
+        // the covered amendment. An interrupted proposal can never win
+        // across the gap, including when the verdict later turns positive.
         let restart = claim.anchoredFirst && executing && claim.step == 0 &&
-            prior?.anchoredFirst == true && lastClaim <= interruptedThrough &&
+            prior?.anchoredFirst == true && prior?.revisedOpening != true &&
+            lastClaim <= interruptedThrough &&
             interruptedThrough < item.revision
         // A posted step increments progress. It does not, by itself,
         // request a new plan for every subsequent word. The worker pulls
@@ -352,9 +503,11 @@ struct SpeechTimeline {
         let incremental = claim.amendment && !repair && !restart && (cumulative || sameTask || claim.preservesFirst)
         // A correction of another turn must recheck the live owner at
         // the pause boundary, including when the verdict arrives late.
-        if (!paused && (disputed || incremental)) || (disputed && responding) {
+        // A pause inside an unfinished utterance can still be superseded by
+        // a later, unambiguous verdict. Do not start a competing review yet.
+        if (!paused && (disputed || incremental || checksPause)) || (disputed && responding) {
             rolling = (claim,signal)
-            reason = disputed ? "correctionPending" : "amendmentBuffered"
+            reason = disputed || checksPause ? "correctionPending" : "amendmentBuffered"
             return .updated
         }
         publish(claim)
@@ -363,6 +516,7 @@ struct SpeechTimeline {
     }
 
     private mutating func publish(_ next:SpeechRequest) {
+        notice = nil
         lastClaim = next.revision
         prior = next
         prefixEnd = next.coverage.upperBound

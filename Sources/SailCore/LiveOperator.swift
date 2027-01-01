@@ -20,12 +20,12 @@ public struct LiveOperator {
     public static let advisor = "gpt-6-luna"
     public static let handoffWait: Duration = .milliseconds(500)
     static var decisionDelegation: [String: Any] {
-        let route = LiveDecision.Question.target.definition
+        let route = LiveDecision.Question.target.definition(planning:true)
         return ["type": "decisions", "decisions": ["model": advisor, "questions": [route]] as [String: Any]]
     }
     static func trigger(planning: Bool, measuringSelection:Bool = false, continuity:Bool = false) -> [String: Any] {
         let keys: [LiveDecision.Question] = planning ? [.userRequest, .firstStep, .stage] : [.userRequest, .firstStep]
-        var questions = keys.map(\.definition)
+        var questions = keys.map { $0.definition(planning:planning) }
         if planning, measuringSelection { questions.append(FirstToolSelection.question) }
         else if planning, continuity { questions.append(LiveDecision.continuityQuestion) }
         return LiveDecision.trigger(questions)
@@ -73,12 +73,25 @@ public struct LiveOperator {
     private var timeline = SpeechTimeline()
     private var modelStream = false
     package var request: SpeechRequest? { modelStream ? timeline.request : nil }
+    package func coversWholeTurn(_ evidence:SpeechRequest, spoken:String) -> Bool {
+        modelStream && !timeline.invalid && request == evidence && evidence.coverage.lowerBound == 0 &&
+            envelope.coversCurrentSpelling(evidence,spoken:spoken)
+    }
+    package func matchesDiscardedPrefix(_ prefix:String, for evidence:SpeechRequest, spoken:String) -> Bool {
+        modelStream && !timeline.invalid && request == evidence &&
+            envelope.matchesDiscardedPrefix(prefix,for:evidence,spoken:spoken)
+    }
     package var usesModelStream: Bool { modelStream }
+    package var trailingSeparator: Bool {
+        modelStream && !timeline.invalid && envelope.intact && envelope.fragments.last?.formatting == true &&
+            SpeechEnvelope.displayTail(words,after:committed)
+    }
     package enum Refusal { case background, repeated, interrupted, unverified }
     package private(set) var refusal:Refusal?
     package var pendingAmendment: Bool { modelStream && timeline.hasAmendment }
     package var preservingFirst:Bool { modelStream && timeline.preservingFirst }
     package var pendingFirst:SpeechRequest? { modelStream ? timeline.pendingFirst : nil }
+    package var pendingProgress:SpeechRequest? { modelStream ? timeline.pendingProgress : nil }
     /// A task control may arrive in several deltas after an admitted
     /// clause. Only the complete, delimited suffix can withdraw that job.
     /// Never interpret a quoted value or part of an application label.
@@ -133,7 +146,7 @@ public struct LiveOperator {
         speech.receive(.context(.init(task: task, step: step, phase: phase,
                                       automatic: automatic, reviewing: reviewing, selecting: selecting,
                                       applicationNames:applicationNames)))
-        timeline.updateContext(speech.progress,executing:speech.executing && speech.permitsModelRequest)
+        timeline.updateContext(speech.progress,executing:speech.executing && !speech.answering && speech.permitsModelRequest)
         if let anchor = pending?.anchor, (anchor.owner != speech.progress || !automatic || reviewing) {
             cancelHandoff()
         } else if previous.task != task || (previous.step != step && pending?.relation != .request) {
@@ -573,27 +586,44 @@ public struct LiveOperator {
     }
 
     package var openReview:OpenSpeech? {
+        // A local continuity vote carries no planning or handoff rights.
+        // It can only attest an existing, independently verified target.
+        let retaining = modelStream && !quiet && scores != nil
+        let vote = retaining ? timeline.continuity : nil
+        // A withheld decision still belongs to the last spoken fragment.
+        // Formatting can follow it without another vote. The public claim
+        // below keeps the full revision so a late answer cannot cross it.
+        let source = modelStream ? envelope.contentEnd?.revision : revision
         guard ready, !closed, vocabulary == .current, handback == nil, !openVeto,
-              !timeline.invalid, !timeline.hasAmendment,
+              !timeline.invalid, !timeline.hasAmendment, !trailingSeparator,
               let owner = speech.progress.task, pendingScope == nil, !envelope.missingSource,
               !envelope.awaitingCoverage, !words.isEmpty, words != committed,
               envelope.coversActive(words),
               committed.isEmpty || words.utf8.starts(with:committed.utf8),
               envelope.turn == turn, envelope.revision == revision,
-              let key = speech.openKey(words,revision:revision,readOnly:modelStream), key.turn == turn else { return nil }
+              let source, let key = speech.openKey(words,revision:source,readOnly:modelStream,continuityOnly:vote != nil),
+              key.turn == turn else { return nil }
         // One unscored spelling may use a read-only review if Live is
         // delayed. When Live is responding, an incomplete argument can
         // prepare the picture without buying a new request per syllable.
         return OpenSpeech(task:owner,step:speech.progress.step,turn:turn,revision:revision,
                           words:words,prefix:committed,quiet:quiet,awaitingVerdict:modelStream && scores == nil,
-                          retainOnly:modelStream && !quiet && scores != nil,
-                          continuity:modelStream && !quiet ? timeline.continuity : nil)
+                          retainOnly:retaining,checksDelivery:modelStream && quiet && scores != nil &&
+                            timeline.checksDelivery(of:source,progress:speech.progress),continuity:vote)
+    }
+
+    package func reviewedDelivery(_ reading:OpenTaskReading, for claim:OpenSpeech) -> Bool? {
+        guard claim.checksDelivery, claim.quiet, unresolvedSpeech, openSpeech == claim,
+              reading.gesture == nil, !reading.planFirst, reading.relation == .incomplete,
+              let effect = reading.reviewedEffect else { return nil }
+        return effect == .result
     }
 
     package mutating func acceptOpen(_ reading:OpenTaskReading, for claim:OpenSpeech) -> Effect {
         // A speculative reading may supply a verified location after
         // admission. It never grants scope to a new unscored argument.
-        guard let current = openSpeech, current.sameSource(claim),
+        guard !claim.checksDelivery, reading.reviewedEffect == nil,
+              let current = openSpeech, current.sameSource(claim),
               reading.relation == .extend || reading.relation == .correct,
               let lastInput, lastInput.duration(to:.now) < Self.chatterLifetime else { return .none }
         if modelStream {
@@ -789,20 +819,47 @@ public struct LiveOperator {
     /// A worker that has consumed its input may pull the most recent
     /// *explicit* continuation. Repeated ready scores for a growing
     /// argument cannot use this path, even with a waiting worker.
-    package mutating func takeContinuation(for task:UUID, turn number:Int) -> Effect {
+    package mutating func takeContinuation(for task:UUID, turn number:Int, planningOnly:Bool = false) -> Effect {
         guard modelStream, number == turn, speech.progress.task == task,
               timeline.hasContinuation(for:task) else { return .none }
-        return releaseAmendment()
+        return releaseAmendment(planningOnly:planningOnly)
+    }
+
+    @MainActor package mutating func resumeWorker(for task:UUID, turn number:Int, model:ModelPlanner) -> Effect {
+        let replacement = model.plans.boundaryRevision
+        model.plans.boundaryRevision = nil
+        if let replacement {
+            let pending = speech.progress.step == 0 ? pendingFirst : pendingProgress
+            guard replacement == pending, replacement.task == task, turn == number,
+                  !quiet, !speech.answering, speech.executing, speech.progress.task == task,
+                  speech.progress.step == replacement.step, model.isPrivateSession, !envelope.awaitingCoverage,
+                  let (_, signal) = timeline.coveredAmendment(turn:turn,span:envelope,now:.now),
+                  signal.stage == .ready, signal.revision == nil,
+                  signal.ready(at:speech.planningFloor) else { return .none }
+            return releaseAmendment(planningOnly:true)
+        }
+        return takeContinuation(for:task,turn:number)
     }
 
     /// Advance one scored revision in the foreground queue. This only
     /// starts planning. The input boundary must still attest this turn.
-    @MainActor package mutating func planAmendment(for task:UUID,model:ModelPlanner) -> Effect {
+    @MainActor package mutating func planAmendment(for task:UUID,model:ModelPlanner,planning:Bool,
+                                                  reviewCorrection:Bool = false) -> Effect {
         guard ready, !closed, !quiet, modelStream, !openVeto, handback == nil,
               speech.permitsModelRequest, speech.executing, !speech.answering,
               speech.progress.task == task, speech.progress.step == 0, model.isPrivateSession,
               let (next,signal) = timeline.coveredAmendment(turn:turn,span:envelope,now:.now),
-              signal.stage == .ready, signal.revision == nil, next.task == task,
+              next.task == task else { return .none }
+        // A decision conflict can be reviewed during the pause. Do not
+        // release its action until the same voice boundary is confirmed.
+        if next.checksCompletion, signal.revision == .unchanged {
+            return releaseAmendment(planningOnly:true)
+        }
+        if reviewCorrection, !planning, signal.revision == .refining,
+           timeline.canReviewCorrection(next,for:task) {
+            return releaseAmendment(planningOnly:true)
+        }
+        guard planning, signal.stage == .ready, signal.revision == nil,
               let scope = model.plans.foreground, scope.task == task,
               model.plans.flights?.canRevise(words,evidence:next,scope:scope) == true else { return .none }
         return releaseAmendment(planningOnly:true)
@@ -1054,7 +1111,18 @@ public struct LiveOperator {
         return speech.corroboratedRequest(referencingTopic:referencedTopic != nil,liveHandoff:true)
     }
 
+    private mutating func prepareNotifiedStep(at now:ContinuousClock.Instant) -> Effect {
+        guard modelStream, !quiet, speech.executing, !speech.answering,
+              timeline.canPrepare(speech.progress,span:envelope,at:now) else { return .none }
+        // Planning still uses the keyed verdict. Never treat a delegation
+        // as the end of speech or approval to send the stored action.
+        return releaseAmendment(planningOnly:true)
+    }
+
     private mutating func resolve(_ verdict: LiveDecision, now: ContinuousClock.Instant) -> Effect {
+        if modelStream, timeline.receiveNotice(verdict,at:now) {
+            return prepareNotifiedStep(at:now)
+        }
         guard let id = verdict.delegation_id, verdict.source_event_id == nil, verdict.source_event_type == nil,
               let started = pending?.unanswered.removeValue(forKey:id), let handoff = pending else { return .none }
         if handoff.unanswered.isEmpty { pending = nil }
@@ -1205,7 +1273,8 @@ public struct LiveOperator {
         versions[source] = nil
         let control = SpeechLexicon.controlSpelling(words)
         let syntax = SpeechSyntax(control)
-        let explicitRefusal = syntax.reported || syntax.negative || LocalIntent.explicitRefusal(words)
+        let refused = LocalIntent.explicitRefusal(words)
+        let explicitRefusal = syntax.reported || syntax.negative || refused
         let brake = !speech.answering && (explicitRefusal || syntax.brake != nil) && !ConversationCue.hasReplacement(words)
         // A brake with a new clause can refer to a prior task in terms
         // the local grammar does not know. Require an addressed, ready
@@ -1221,8 +1290,22 @@ public struct LiveOperator {
             !explicitRefusal && words.utf8.starts(with:committed.utf8) &&
             words.utf8.count > committed.utf8.count ? committed.utf8.count : nil
         let withdrawn = (brake && !repair && correctionStart == nil) || ConversationCue.recognize(words) == .stop
-        let allowed = automatic && speech.permitsModelRequest && !withdrawn && handback == nil &&
-            !words.trimmed.isEmpty && !ConversationCue.requestsPause(words)
+        // A complete pause must stop delivery. In a new, unbound turn
+        // the same token may later be part of a longer sentence. Only a
+        // current, explicit first-step vote can request clarification of
+        // that conflict. Never apply the vote to an active or paused task.
+        let pause = ConversationCue.requestsPause(words)
+        let checksPause = withdrawn && !pause && !refused && !syntax.reported && !speech.answering &&
+            committed.isEmpty && speech.progress.task == nil && signal?.stage == .ready &&
+            signal?.revision == nil && signal?.ready(at:speech.planningFloor) == true &&
+            (signal?.firstIntact ?? 0) >= speech.planningFloor && !syntax.incompleteQuote &&
+            syntax.brake.map { span in
+                ConversationCue.recognize(String(control[span])) == .pause &&
+                control[..<span.lowerBound].contains { !$0.isWhitespace && !$0.isPunctuation } &&
+                control[span.upperBound...].contains { !$0.isWhitespace && !$0.isPunctuation }
+            } == true
+        let allowed = automatic && speech.permitsModelRequest && (!withdrawn || checksPause) && handback == nil &&
+            !words.trimmed.isEmpty && !pause
         // Acknowledgements alone never stand in for a user confirmation.
         // The model may consider the whole phrase once the object arrives.
         let emptyResponse = !speech.answering && (SpokenContinuation.preamble(words) ||
@@ -1236,8 +1319,8 @@ public struct LiveOperator {
         let outcome = timeline.assess(signal,source:source,span:envelope,progress:speech.progress,
                                       floor:speech.planningFloor,at:now,canPlan:allowed,
                                       pendingArgument:pendingArgument,provisional:provisional,paused:quiet,
-                                      executing:speech.executing,completed:speech.completed,
-                                      repair:repair,correctionStart:correctionStart)
+                                      executing:speech.executing && !speech.answering,completed:speech.completed,
+                                      repair:repair,correctionStart:correctionStart,checksPause:checksPause)
         routingReason = timeline.reason
         if case .ignore = outcome { return .none }
         scores = signal?.scores
@@ -1246,12 +1329,15 @@ public struct LiveOperator {
         switch outcome {
         case .ignore: return .none
         case .decline:
-            if withdrawn || ConversationCue.requestsPause(words) {
+            if withdrawn || pause {
                 refusal = .interrupted
             } else if allowed, signal?.revision == .unchanged, (signal?.scores.addressed ?? 0) >= speech.planningFloor {
                 refusal = .repeated
-            } else if allowed, signal?.stage == .background {
-                refusal = .background
+            } else if allowed, let signal, signal.stage == .background {
+                // This stage covers both withdrawals and unrelated speech.
+                // A positively addressed veto cannot release a prior worker.
+                // Keep its receipts available for a later, explicit revision.
+                refusal = signal.scores.addressed >= speech.planningFloor ? .interrupted : .background
             } else {
                 refusal = .unverified
             }
@@ -1278,7 +1364,7 @@ public struct LiveOperator {
             planningSignal = signal
             addressedDraft = true
             speech.withholdSpelling()
-            return .none
+            return prepareNotifiedStep(at:now)
         case .offer(let request):
             return publishRequest(request,signal:signal)
         }
@@ -1336,7 +1422,7 @@ public struct LiveOperator {
         words = envelope.activeSpelling
         timeline.advance(envelope,at:now,task:speech.progress.task)
         cadence.append(start:event.start_ms,end:event.end_ms,at:now,boundary:boundary,punctuation:punctuation)
-        quiet = false
+        if !trailingSeparator { quiet = false }
         end = event.end_ms
         if let end { lastTimedEnd = end }
         lastInput = now
@@ -2013,11 +2099,14 @@ public struct LiveOperator {
             if verdict.delegation_id != nil { return resolve(verdict, now: now) }
             return route(verdict, now: now, automaticAfterPause: automaticAfterPause)
         case "session.delegation.created":
-            guard handback == nil, !envelope.awaitingCoverage, !envelope.missingSource || speech.id == nil,
+            guard handback == nil, !envelope.missingSource || speech.id == nil,
                   let d = e.delegation, d.target == (decisions ? "decisions" : "client"),
                 (1...300).contains(d.id.count),
                 seen.insert("delegation/" + d.id).inserted
             else { return .none }
+            if decisions, modelStream, !quiet, speech.executing, !speech.answering,
+               timeline.expectNotice(d.id,owner:speech.progress,span:envelope,at:now) { return .none }
+            guard !envelope.awaitingCoverage else { return .none }
             guard decisions else { return .delegation(d.id) }
             let scope = pendingScope?.key
             let key = scope ?? speech.id

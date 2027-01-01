@@ -433,7 +433,8 @@ public struct PlanningContext: Sendable {
     var returnView: Data?
     var markReview: MarkReview.Reason?
     var verifyReceiptOnly = false
-    var submissionReview = false
+    var receipt:ReceiptReading.Inquiry?
+    var readsEffect:Bool { receipt != nil }
     var scanReview: ScanReview?
     var missedAt: Spot?
     var avoidMarks: [Patch] = []

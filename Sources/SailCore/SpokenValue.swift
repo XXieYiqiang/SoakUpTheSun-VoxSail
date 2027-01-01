@@ -128,11 +128,17 @@ struct SpokenValue: Sendable {
 
     static let schemaName = "spoken_value"
     func request() throws -> Data {
+        guard !ConversationHistory.privateContent(value) else { throw CancellationError() }
+        return try Self.reading(spoken,answering:answering)
+    }
+
+    // No candidate, action or screen can influence the independent read.
+    static func reading(_ spoken:String, answering:Bool = false) throws -> Data {
         // This request cannot propose an action. Words referring to a
         // subsequent submission do not grant or deny a read-only check.
         // The actual submission still goes through the input boundary.
         guard !spoken.trimmed.isEmpty, spoken.utf8.count <= 48_000,
-              !ConversationHistory.privateContent(spoken), !ConversationHistory.privateContent(value)
+              !ConversationHistory.privateContent(spoken)
         else { throw CancellationError() }
         typealias Map = [String:Any]
         let guide = answering ? """
@@ -153,7 +159,22 @@ struct SpokenValue: Sendable {
         return try JSONSerialization.data(withJSONObject:body,options:.sortedKeys)
     }
 
+    // A complete, independently derived but different spelling is a
+    // question for the user. Missing or malformed evidence is not a vote.
+    enum Reading: Equatable, Sendable {
+        case confirmed(Source)
+        case disagreement
+        var source:Source? {
+            if case .confirmed(let source) = self { return source }
+            return nil
+        }
+    }
+
     func check(_ reply:String, in scene:Snapshot) throws -> Source? {
+        try reading(reply,in:scene)?.source
+    }
+
+    func reading(_ reply:String, in scene:Snapshot) throws -> Reading? {
         let bytes = Data(reply.utf8)
         guard bytes.count <= 8192 else { return nil }
         try PlanSyntax.check(bytes)
@@ -165,7 +186,8 @@ struct SpokenValue: Sendable {
               !quote.trimmed.isEmpty, Data(spoken.utf8).range(of:Data(quote.utf8)) != nil else { return nil }
         switch source {
         case .derive:
-            guard !other.isEmpty, other.utf8.elementsEqual(value.utf8) else { return nil }
+            guard !other.trimmed.isEmpty else { return nil }
+            guard other.utf8.elementsEqual(value.utf8) else { return .disagreement }
         case .compose:
             guard mayCompose, other.isEmpty, scene.focus.textFocus == true, !scene.focus.secure,
                   !Boundary.sensitive(spoken), !BrowserNavigation.supports(scene.focus.bundle) else { return nil }
@@ -174,6 +196,6 @@ struct SpokenValue: Sendable {
                   scene.words.contains(where:{ $0.text.utf8.elementsEqual(value.utf8) }) else { return nil }
         case .missing: return nil
         }
-        return source
+        return .confirmed(source)
     }
 }

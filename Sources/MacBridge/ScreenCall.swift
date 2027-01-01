@@ -64,6 +64,23 @@ public enum DuplexStatus: Sendable {
               conversation?.acceptsUpdates == true, localReview == nil, routeWait == nil,
               !failedPeer, speech.task == lastTask?.0, speech.step == lastTask?.1 else { return }
         syncSpeechContext()
+        if speech.checksDelivery {
+            // Retire only this exact microphone spelling. The navigator
+            // still owns its receipt and may publish only its final answer.
+            guard !hearing, !voiceContinues, awaitingDecision,
+                  let confirmed = stream?.reviewedDelivery(reading,for:speech),
+                  let localSpeechReviewed else { return }
+            stream?.invalidate()
+            openTaskInput?(nil)
+            if confirmed {
+                conversation?.closeTurn()
+                localSpeechReviewed(speech.turn)
+            } else {
+                serviceHint = "上一步已发出，未确认是否满足补充要求。没有重复操作。"
+                forward(.expireRevision(speech.turn))
+            }
+            return
+        }
         guard let effect = stream?.acceptOpen(reading,for:speech) else { return }
         switch effect {
         case .admit,.prepare: handle(effect,run:session)
@@ -72,10 +89,23 @@ public enum DuplexStatus: Sendable {
     }
     package var repeatedRequest: ((UUID,Int) -> Void)?
     package var waitingForContinuation: ((UUID,Int) -> Bool)?
+    package var inputBoundaryChanged: ((UUID,Int) -> Void)?
     package var preservingFirst:Bool { stream?.preservingFirst == true }
-    package var pendingFirst:SpeechRequest? { stream?.pendingFirst }
+    package var pendingFirst:SpeechRequest? {
+        if let first = stream?.pendingFirst { return first }
+        // Silence near the source span can justify a read, never a write.
+        // Only matchesSpeech or the normal boundary can release input.
+        guard mayRefreshLocation, heardQuietInterval else { return nil }
+        return stream?.pendingProgress
+    }
     package var mayRefreshLocation:Bool {
         !voiceContinues && lastWords.duration(to:.now) >= SpeechRechecks.continuation
+    }
+    private var heardQuietInterval:Bool {
+        // A full quiet interval measured in microphone samples can
+        // overlap a pending review even when its caption arrived late.
+        guard let pause = localPause else { return false }
+        return Duration.seconds(pause.lastSample - pause.time) >= SpeechRechecks.quiet
     }
 
     /// The worker and the decision can become ready in either order.
@@ -86,13 +116,17 @@ public enum DuplexStatus: Sendable {
               stream?.pendingAmendment == true, conversation?.acceptsUpdates == true,
               let (task, _, phase) = lastTask, phase.active else { return }
         syncSpeechContext()
-        if phase == .planning, mayRefreshLocation, let model = sessionPlanner,
-           let effect = stream?.planAmendment(for:task,model:model), effect != .none {
+        let refresh = mayRefreshLocation
+        let review = phase == .waiting && refresh && heardQuietInterval
+        if (phase == .planning || phase == .waiting), refresh, let model = sessionPlanner,
+           let effect = stream?.planAmendment(for:task,model:model,planning:phase == .planning,
+                                              reviewCorrection:review),
+           effect != .none {
             handle(effect,run:generation)
             return
         }
-        guard waitingForContinuation?(task,speechTurn) == true else { return }
-        if let next = stream?.takeContinuation(for:task,turn:speechTurn), next != .none {
+        guard let model = sessionPlanner, waitingForContinuation?(task,speechTurn) == true else { return }
+        if let next = stream?.resumeWorker(for:task,turn:speechTurn,model:model), next != .none {
             handle(next,run:generation)
         }
     }
@@ -165,13 +199,28 @@ public enum DuplexStatus: Sendable {
     public var responsePrompt: String? { feedback.prompt() }
     public var conversationText: String { feedback.line }
     package func commandState(for words: String, turn: Int) -> LiveCommand.State {
-        guard operating, state == .sharing, speechTurn == turn,
-              !draft.isEmpty, draft.trimmed.utf8.elementsEqual(words.utf8) else { return .unavailable }
+        guard operating, state == .sharing, speechTurn == turn else { return .unavailable }
+        // A fresh microphone run may precede the next transcript by an
+        // entire network round trip. It can suspend an old permission,
+        // never supply an instruction, cancel a task or approve input.
+        if !hearing, sessionReady, capture != nil, routeWait == nil, !failedPeer,
+           let caption = lastCaptionUptime, let onset = latestOnset, onset > caption {
+            return .awaitingTranscript
+        }
+        guard !draft.isEmpty, draft.trimmed.utf8.elementsEqual(words.utf8) else { return .unavailable }
         let state = conversation?.commandState(for:words) ?? .unavailable
         guard state == .listening, !awaitingDecision,
-              lastWords.duration(to:.now) >= .milliseconds(250),
+              lastWords.duration(to:.now) >= SpeechRechecks.continuation,
               localPause?.matchesSpeech == true else { return state }
         return .ready
+    }
+    // A worker may already be asleep when commandState becomes ready.
+    // Reuse the two existing checks. This is not an end-of-turn event.
+    private func checkInputBoundary(_ turn: Int) {
+        guard let inputBoundaryChanged, operating, linkedTasks, quietOperation?() == true,
+              let (task, _, phase) = lastTask, phase == .waiting, hearing,
+              !awaitingDecision, !voiceContinues, localPause?.matchesSpeech == true else { return }
+        inputBoundaryChanged(task, turn)
     }
     // Local voice can defer a false end-of-turn. It cannot approve input,
     // invalidate a stop, or delay an admitted independent first step.
@@ -264,9 +313,42 @@ public enum DuplexStatus: Sendable {
     package func disputesSpelling(_ evidence:SpeechRequest, words:String, value:String) -> Bool {
         guard operating, state == .sharing, sessionReady, capture != nil, !failedPeer,
               routeWait == nil, quietOperation?() == true, lastTask?.2 != .question,
-              speechTurn == evidence.turn, let onset = speechOnset, let pause = localPause,
+              speechTurn == evidence.turn, let span = stream?.heardSpan,
               NameWitness.enabled, let nameWitness else { return false }
-        return nameWitness.disputes(value,in:words,onset:onset,pause:pause)
+        let now = ProcessInfo.processInfo.systemUptime
+        if let onset = speechOnset, let pause = spellingPause(onset:onset,span:span,now:now),
+           pause.matchesSpeech {
+            return spellingDisagreement(nameWitness,evidence,words:words,value:value,onset:onset,pause:pause)
+        }
+        return disputedTail(nameWitness,evidence,words:words,value:value,span:span,now:now)
+    }
+    // When the clocks diverge, do not assign an onset. Only the same
+    // measured run between consecutive captions may support a veto.
+    func disputedTail(_ witness:NameWitness, _ evidence:SpeechRequest, words:String, value:String,
+                      span:TimeInterval, now:TimeInterval) -> Bool {
+        guard let interval = captionBoundary, let lastCaptionUptime,
+              let run = settledRun(now:now), speechOnset == nil || speechOnset == run,
+              stream?.coversWholeTurn(evidence,spoken:words) == true else { return false }
+        return witness.disputedTail(value,in:words,boundary:interval,run:run,span:span,
+                                    lastCaption:lastCaptionUptime,now:now)
+    }
+    private func settledRun(now:TimeInterval) -> TimeInterval? {
+        #if VOX_RTC && canImport(VoxRTC)
+        if let nativePump { return nativePump.timing.settledRun(now:now) }
+        #endif
+        return inputTiming.settledRun(now:now)
+    }
+    func spellingDisagreement(_ witness:NameWitness, _ evidence:SpeechRequest, words:String, value:String,
+                              onset:TimeInterval, pause:LiveInputTiming.Pause) -> Bool {
+        witness.disputes(value,in:words,onset:onset,pause:pause) { [stream] prefix in
+            stream?.matchesDiscardedPrefix(prefix,for:evidence,spoken:words) == true
+        }
+    }
+    private func spellingPause(onset:TimeInterval,span:TimeInterval,now:TimeInterval) -> LiveInputTiming.Pause? {
+        #if VOX_RTC && canImport(VoxRTC)
+        if let nativePump { return nativePump.timing.spellingPause(onset:onset,span:span,now:now) }
+        #endif
+        return inputTiming.spellingPause(onset:onset,span:span,now:now)
     }
     private var failedPeer = false
     private enum MediaDrop: Error { case peer }
@@ -665,6 +747,10 @@ public enum DuplexStatus: Sendable {
     private var lastProgress = ""
     private var lastReceipt = ""
     private var lastWords = ContinuousClock.now
+    // Same monotonic clock as the microphone. Never compare capture
+    // timestamps to provider media offsets or a wall clock.
+    private var lastCaptionUptime: TimeInterval?
+    private var captionBoundary: Range<TimeInterval>?
     private var lastPreview: ContinuousClock.Instant?
     private var lastQuick: String?
     private var lastLook: String?
@@ -813,9 +899,22 @@ public enum DuplexStatus: Sendable {
             return
         case .words(let turn, let text):
             if serviceHint != nil { serviceHint = nil }
+            // Preserve the original quiet deadline and foreground request.
+            // The raw bytes stay in the stream for the next real delta.
+            if turn == speechTurn, stream?.trailingSeparator == true,
+               conversation?.hasAdmission == true, conversation?.awaitingDecision == false {
+                receivedWords()
+                feedback.heard(turn,text:text,fromMac:false,final:false)
+                forward(.heard(turn,text,final:false),notify:false)
+                return
+            }
             clearVisualDraft()
             let opensTurn = turn != speechTurn
             let firstWordAt = ProcessInfo.processInfo.systemUptime
+            if opensTurn {
+                captionBoundary = lastCaptionUptime.flatMap { $0 < firstWordAt ? $0..<firstWordAt : nil }
+            }
+            lastCaptionUptime = firstWordAt
             if opensTurn {
                 speechOnset = stream?.turnOnset
                 sessionPlanner?.prepareSpeechTransport()
@@ -901,6 +1000,7 @@ public enum DuplexStatus: Sendable {
                     catch { return }
                     guard let self, !Task.isCancelled, generation == run, speechTurn == turn, state == .sharing else { return }
                     if stream?.pendingAmendment == true { offerContinuation() }
+                    checkInputBoundary(turn)
                 }
                 if let valueInterval {
                     do { try await Task.sleep(until:start.advanced(by:valueInterval),clock:.continuous) }
@@ -928,7 +1028,9 @@ public enum DuplexStatus: Sendable {
                 do { try await Task.sleep(until: start.advanced(by: SpeechRechecks.first), clock:.continuous) }
                 catch { return }
                 guard let self, generation == run, speechTurn == turn else { return }
+                if checkContinuation, stream?.preservingFirst == true { offerContinuation() }
                 if !voiceContinues { revisit(turn,paused:true,run:run) }
+                if checkContinuation { checkInputBoundary(turn) }
                 // A fresh, matching end on the local audio clock can
                 // remove the jitter allowance, never the ordinary pause.
                 let matched = payloadInterval != nil && localPause?.matchesSpeech == true
@@ -1149,7 +1251,14 @@ public enum DuplexStatus: Sendable {
                     if lastTask?.2.active == true { localInputStatus?(.collecting,n) }
                 case .background,nil:
                     conversation?.dismissReview(turn:n)
-                    localDeclined?()
+                    // A background verdict can dismiss an unrelated turn.
+                    // It cannot clear a new, unaccepted suffix of an active
+                    // admission. In particular a veto has no resume right.
+                    if stream?.usesModelStream == true, awaitingDecision {
+                        if lastTask?.2.active == true { localEffect?(.hold) }
+                    } else {
+                        localDeclined?()
+                    }
                 }
                 clearVisualDraft()
             }
@@ -1546,6 +1655,8 @@ public enum DuplexStatus: Sendable {
         stream?.handBack(stopping: stopping, uptime: now)
         omni?.invalidate()
         speechOnset = nil
+        captionBoundary = nil
+        lastCaptionUptime = nil
         hearing = false
     }
 
@@ -1731,6 +1842,8 @@ public enum DuplexStatus: Sendable {
         inputLevel = 0
         inputTiming = LiveInputTiming()
         speechOnset = nil
+        captionBoundary = nil
+        lastCaptionUptime = nil
     }
 
     private func reopenMicrophone(_ link:MediaPeer, id:String?, run:UUID, epoch:UUID) {

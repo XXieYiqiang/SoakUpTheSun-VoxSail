@@ -422,7 +422,7 @@ struct SpeechDecision {
 
     // Collecting retains the microphone key even when Live has no ready
     // verdict. A different owner, review or explicit veto cannot borrow it.
-    func openKey(_ text:String, revision:Int, readOnly:Bool = false) -> Key? {
+    func openKey(_ text:String, revision:Int, readOnly:Bool = false, continuityOnly:Bool = false) -> Key? {
         let item:Source
         switch state {
         case .empty: return nil
@@ -434,7 +434,8 @@ struct SpeechDecision {
               !context.selecting, !item.context.selecting,
               [.preparing,.reading,.planning,.performing,.verifying,.waiting,.finished,.failed].contains(context.phase),
               [.preparing,.reading,.planning,.performing,.verifying,.waiting,.finished,.failed].contains(item.context.phase),
-              !text.trimmed.isEmpty, !Boundary.sensitive(text), !ConversationHistory.privateContent(text),
+              !text.trimmed.isEmpty, (readOnly && continuityOnly) || !Boundary.sensitive(text),
+              !ConversationHistory.privateContent(text),
               ConversationCue.recognize(text) == nil, !LocalIntent.isAsideOrRefusal(text) else { return nil }
         let syntax = SpeechSyntax(text)
         if readOnly {

@@ -43,6 +43,7 @@ import Foundation
     private(set) var previousTask = [UUID:UUID]()
     private var revoked = Set<UUID>()
     private var latestTurn = 0
+    private var lostTargetTurn:Int?
     private var owner: UUID?
     // Only the active revision owns this read-only microphone check.
     // A model-directed route may deliberately disable native shortcuts.
@@ -51,7 +52,7 @@ import Foundation
     private var closedQuestion:(task:UUID,at:ContinuousClock.Instant)?
     private(set) var active: UUID?
     private(set) var epoch = UUID()
-    static let lifetime: TimeInterval = 30
+    nonisolated static let lifetime: TimeInterval = 30
     static let limit = 3
 
     func reset() {
@@ -65,6 +66,7 @@ import Foundation
         intents.removeAll()
         revoked.removeAll()
         latestTurn = 0
+        lostTargetTurn = nil
     }
 
     func keep(_ trip: Trip, display: UInt32?, now: TimeInterval, detail: String, unresolved: Bool = false) {
@@ -112,6 +114,15 @@ import Foundation
         guard owner == task, let active else { return }
         closedQuestion = (task,.now)
         intents[active]?.state = .needsUser("原问题已关闭，请重新说明完整操作。")
+    }
+
+    // A new worker for the same audio is not a new instruction. If the
+    // verified recipient disappeared immediately before a key, keep the
+    // context but require a new turn before restoring input authority.
+    func lostTarget(_ request:SpeechRequest, task:UUID) {
+        guard owns(request,task:task), intents[request.id]?.request == request else { return }
+        lostTargetTurn = request.turn
+        block(request,"输入目标已变化，未提交。请确认当前目标。")
     }
 
     func candidates(display:UInt32?, now:TimeInterval) -> [Fact] {
@@ -200,6 +211,9 @@ import Foundation
         let previous = intents[request.id]
         guard request.turn >= latestTurn, request.revision > (previous?.request.revision ?? 0),
               request.turn > latestTurn || active == request.id || previous != nil else { return .ignored }
+        if request.turn == lostTargetTurn {
+            return .blocked("输入目标已变化，未提交。请确认当前目标。")
+        }
         sequence &+= 1
         latestTurn = request.turn
         intents[request.id] = Intent(request:request,revision:previous?.revision,state:.assigning,sequence:sequence)
@@ -252,7 +266,25 @@ import Foundation
         let review = request.purpose == .resolve || request.purpose == .extend || request.purpose == .repair ||
                      (phase.active && request.purpose == .plan) || request.amendment
         if review {
-            let selected = candidateFacts(display:display,now:now)
+            var selected = candidateFacts(display:display,now:now)
+            if request.checksCompletion {
+                guard request.amendment, request.correctionStart == 0, request.step == 0,
+                      active == request.id, previous?.request.turn == request.turn,
+                      previous?.request.purpose == .plan, previous?.request.step == 0,
+                      let source = previous?.revision?.spoken.trimmed, !source.isEmpty,
+                      words.trimmed.utf8.starts(with:source.utf8),
+                      words.trimmed.utf8.count > source.utf8.count,
+                      previous?.request.coverage.lowerBound == request.coverage.lowerBound,
+                      previous?.request.coverage.upperBound == request.prefixBytes,
+                      request.coverage.upperBound > request.prefixBytes,
+                      let target = request.task, case .planning(target)? = previous?.state,
+                      let fact = selected.first(where:{ $0.id == target }),
+                      !fact.uncertain, fact.entry.count == 0, fact.entry.steps.isEmpty,
+                      fact.entry.request.trimmed.utf8.elementsEqual(source.utf8) else {
+                    return block(request,"原操作已有进展或状态变化，未重复执行。")
+                }
+                selected = [fact]
+            }
             return .evaluate(Assessment(request:request,words:words,candidates:selected,
                                         deadline:now + Self.lifetime))
         }

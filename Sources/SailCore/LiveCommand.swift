@@ -4,7 +4,7 @@ import Foundation
 /// The recognizer can only choose an existing capability. It cannot construct
 /// arbitrary keys, URLs or text to paste into a window.
 package struct LiveCommand {
-    package enum State { case unavailable, listening, revising, separated, ready }
+    package enum State { case unavailable, listening, awaitingTranscript, revising, separated, ready }
     let instruction: Instruction
     let requiredBrowser: BrowserSearch.Browser?
     private(set) var completedSearchClause: String? = nil
@@ -78,7 +78,7 @@ package struct LiveCommand {
     // Ask this both when reserving a step and immediately before sending it.
     func canDispatch(_ state: State, unresolved: Bool) -> Bool {
         switch state {
-        case .unavailable, .revising: return false
+        case .unavailable, .revising, .awaitingTranscript: return false
         case .ready: return !unresolved
         case .listening where unresolved: return false
         case .listening, .separated:

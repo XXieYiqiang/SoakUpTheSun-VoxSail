@@ -379,13 +379,26 @@ extension Proposal {
         let think: Bool
         var turn: Int? = nil
         var evidence: SpeechRequest?
+        // The initial task title is trimmed for display. Only the bound
+        // microphone spelling may restore those bytes for a later prefix
+        // check. Never normalize an incoming amendment or a literal value.
+        private(set) var sourcePrefix:String?
+
+        mutating func bindSource(_ words:String) {
+            guard sourcePrefix == nil, let evidence, evidence.purpose == .plan,
+                  evidence.turn == turn, !evidence.amendment, evidence.decisionSource != nil,
+                  words.utf8.count == evidence.coverage.count, !goal.isEmpty,
+                  words.utf8.count != goal.utf8.count, words.trimmed.utf8.elementsEqual(goal.utf8)
+            else { return }
+            sourcePrefix = words
+        }
 
         /// A cumulative suffix can preserve an independently verified
         /// prefix, never its literal arguments, answer or pending submit.
         func follows(_ earlier:Request) -> Bool {
             guard let before = earlier.evidence, let after = evidence,
                   after.extendsCoverage(of:before),
-                  goal.utf8.starts(with:earlier.goal.utf8) else { return false }
+                  goal.utf8.starts(with:(earlier.sourcePrefix ?? earlier.goal).utf8) else { return false }
             return true
         }
 
@@ -413,6 +426,9 @@ extension Proposal {
     private var jobs = [UUID:Task<Void,Never>]()
     private var streams = [UUID:StepStream]()
     private var order = [(id:UUID, request:Request, started:ContinuousClock.Instant)]()
+    // Only a launched replacement can retire the two-version proposal.
+    // Two attempts at the same wording (including a hedge) stay capped.
+    private var replacement: UUID?
     private let template:StepStream?
     private var reply: CheckedContinuation<Winner, Error>?
     private let revisions = RevisionBuffer<Request>()
@@ -427,6 +443,7 @@ extension Proposal {
     private var started = false
     private(set) var latest: Request
     var checkTarget: (@MainActor (Instruction,SpeechRequest,SpeechRequest) -> RetainedTarget?)?
+    var prepareReplacementReading: (@MainActor (SpeechRequest) -> Void)?
     private(set) var verifiedTarget: RetainedTarget?
 
     init(_ initial:Request, stream:StepStream?, task:UUID? = nil,
@@ -454,8 +471,18 @@ extension Proposal {
         } onCancel: { Task { @MainActor in self.cancel() } }
     }
 
+    private func canReplaceProposal(_ active:PlanCoordinator.Scope) -> Bool {
+        guard active.canValidate, active.attempts.count == 2, active.attempts.last?.lane == .visual,
+              let replacement, order.count == 1, let current = order.first, current.id == replacement,
+              current.request.evidence == latest.evidence, jobs[replacement] != nil,
+              streams[replacement]?.claimedAction != true, streams[replacement]?.superseded != true
+        else { return false }
+        return true
+    }
+
     func canRevise(_ words:String,evidence:SpeechRequest,scope active:PlanCoordinator.Scope) -> Bool {
-        guard reply != nil, scope === active, active.available, active.attempts.count == 1,
+        guard reply != nil, scope === active,
+              (active.available && active.attempts.count == 1) || canReplaceProposal(active),
               active.attempts.first?.lane == .visual, active.step == 1, active.turn == evidence.turn,
               active.task == evidence.task, batchTask == active.task, evidence.step == 0,
               evidence.decisionSource != nil, evidence.correctionStart == nil,
@@ -476,6 +503,12 @@ extension Proposal {
         if latest.matches(request) { return true }
         let sameTurn = turn != nil && turn == latest.turn
         let sourced = request.follows(latest)
+        // Return control to the ordinary planning boundary instead of
+        // spending a third attempt on the old proposal. It re-observes,
+        // charges the task budget and still requires input authorization.
+        if sourced, let scope, evidence?.waitsForBoundary == true, canReplaceProposal(scope) {
+            return false
+        }
         let legacy = evidence == nil && latest.evidence == nil
         let extending = sourced || (legacy && sameTurn && SpeechRevision.grows(goal,after:latest.goal))
         guard extending || (legacy && LiveRevision.continues(goal,after:latest.goal)),
@@ -612,6 +645,7 @@ extension Proposal {
         let stream = original != nil ? seed : template?.sibling()
         if original == nil {
             do { try reserve() } catch { cancel(); return }
+            if scope?.attempts.count == 1 { replacement = id }
         }
         order.append((id,request,.now))
         streams[id] = stream
@@ -657,6 +691,17 @@ extension Proposal {
             guard let first = proposal, case .direct(let step) = first,
                   !step.needsPermission, step.replyPin == nil, step.destinationWindow == nil else { return nil }
             guard let old = prior.evidence, let new = latest.evidence, new.continues(old) else { return nil }
+            if case .text = step.action {
+                // A losing text proposal is never reusable. The one
+                // settled revision can verify its own spoken value while
+                // the replacement planner starts from the same picture.
+                if revisions.phase == .joining, case .visual = choice, new.preservesFirst,
+                   new.step == 0, !latest.think, let entry = SpokenValue(step.action,spoken:latest.goal),
+                   !entry.literal, !ConversationHistory.privateContent(entry.value) {
+                    prepareReplacementReading?(new)
+                }
+                return nil
+            }
             if case .launch = step.action {
                 guard new.preservesFirst else { return nil }
                 return .tool(first)
