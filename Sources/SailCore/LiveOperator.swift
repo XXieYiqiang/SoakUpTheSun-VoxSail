@@ -618,12 +618,34 @@ public struct LiveOperator {
         // One unscored spelling may use a read-only review if Live is
         // delayed. When Live is responding, an incomplete argument can
         // prepare the picture without buying a new request per syllable.
+        let checksTail = modelStream && speech.executing && !speech.answering &&
+            timeline.canCheckTail(in:envelope,progress:speech.progress)
+        let allowance:Duration
+        if checksTail, !quiet, let deadline = continuationAt {
+            // Count the time already spent obtaining the keyed verdict.
+            // The ordinary input boundary remains independent of this read.
+            allowance = max(.zero,ContinuousClock.now.duration(to:deadline))
+        } else if modelStream, !quiet, scores == nil, !committed.isEmpty,
+                  envelope.intact, envelope.contentEnd?.source != nil {
+            allowance = cadence.argumentInterval
+        } else { allowance = .zero }
         return OpenSpeech(task:owner,step:speech.progress.step,turn:turn,revision:revision,
                           words:words,prefix:committed,quiet:quiet,awaitingVerdict:modelStream && scores == nil,
-                          reviewAllowance:modelStream && !quiet && scores == nil && !committed.isEmpty &&
-                            envelope.intact && envelope.contentEnd?.source != nil ? cadence.argumentInterval : .zero,
-                          retainOnly:retaining,checksDelivery:modelStream && quiet && scores != nil &&
+                          reviewAllowance:allowance,retainOnly:retaining,checksTail:checksTail,
+                          checksDelivery:modelStream && quiet && scores != nil &&
                             timeline.checksDelivery(of:source,progress:speech.progress),continuity:vote)
+    }
+
+    // Navigator has matched a completed, idle desktop step. Retire only
+    // the quiet source it reviewed. Keep later speech eligible for Live.
+    package mutating func retireRepetition(_ reading:OpenTaskReading, for claim:OpenSpeech) -> Bool {
+        guard modelStream, claim.quiet, !claim.checksDelivery, !claim.awaitingVerdict,
+              claim.step > 0, !claim.prefix.isEmpty, unresolvedSpeech, openSpeech == claim,
+              reading.relation == .duplicate, !reading.planFirst, reading.gesture == nil,
+              reading.candidate == nil, reading.selection == nil, reading.complete != true,
+              !reading.submitEntry, reading.reviewedEffect == nil else { return false }
+        invalidate()
+        return true
     }
 
     package func reviewedDelivery(_ reading:OpenTaskReading, for claim:OpenSpeech) -> Bool? {
@@ -638,9 +660,31 @@ public struct LiveOperator {
         // admission. It never grants scope to a new unscored argument.
         guard !claim.checksDelivery, reading.reviewedEffect == nil,
               let current = openSpeech, current.sameSource(claim),
-              reading.relation == .extend || reading.relation == .correct,
               let lastInput, lastInput.duration(to:.now) < Self.chatterLifetime else { return .none }
+        if modelStream, current.checksTail, current.quiet, claim.quiet, !claim.awaitingVerdict,
+           reading.relation == .aside, reading.complete == false, reading.gesture == nil,
+           speech.permitsModelRequest, speech.executing, !speech.answering {
+            // A withdrawn or incidental suffix cannot release a proposal
+            // for the prefix. Use the normal hold and keep its receipts.
+            timeline.close(through:revision)
+            openVeto = true
+            planningSignal = nil
+            addressedDraft = false
+            refusal = .interrupted
+            routingReason = "tailDeclined"
+            speech.receive(.clear)
+            return .declined(turn)
+        }
+        guard reading.relation == .extend || reading.relation == .correct else { return .none }
         if modelStream {
+            if current.checksTail, current.quiet, claim.quiet, !claim.awaitingVerdict,
+               !withdrawsActiveTask, speech.permitsModelRequest, speech.executing, !speech.answering,
+               let (request,signal) = timeline.confirmTail(in:envelope,progress:speech.progress,
+                                                           reading:reading,at:.now) {
+                routingReason = timeline.reason
+                openRoute = reading.route
+                return publishRequest(request,signal:signal,planFirst:reading.planFirst)
+            }
             // Navigator has staged the matching read-only locator. The
             // transcript token stays available for a late keyed verdict.
             routingReason = "contextPrepared"
@@ -1391,7 +1435,7 @@ public struct LiveOperator {
         }
     }
 
-    private mutating func publishRequest(_ request:SpeechRequest, signal:LiveDecision.Speech?) -> Effect {
+    private mutating func publishRequest(_ request:SpeechRequest, signal:LiveDecision.Speech?, planFirst:Bool = false) -> Effect {
         planningSignal = signal
         addressedDraft = true
         let prefix = committed
@@ -1405,7 +1449,7 @@ public struct LiveOperator {
         envelope.admit(words,owner:speech.progress.task)
         speech.receive(.clear)
         if request.purpose == .resolve || request.correctionStart != nil { return .review(turn,revision,words,true) }
-        return .admit(turn,revision,words,signal?.planFirst == true)
+        return .admit(turn,revision,words,planFirst || signal?.planFirst == true)
     }
 
     // Live may timestamp only the last slice of a multi-syllable delta.

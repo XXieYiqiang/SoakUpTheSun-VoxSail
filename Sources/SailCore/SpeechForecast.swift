@@ -49,7 +49,7 @@ public enum SpeechPreparation: Sendable {
             current(for: key) && compatible(revision:revision,policy:policy) &&
             (route != .automatic || planning == policy.visualIntent)
         }
-        var quick: Task<LocalIntent?, Never>?
+        var quick: Task<LocalIntent.Draft?, Never>?
         var visual: Task<Proposal?, Never>?
         var progress: PreparedSteps?
         var whileSpeaking = false
@@ -75,7 +75,7 @@ public enum SpeechPreparation: Sendable {
     // A worker moves out of selected while its consumer is awaiting it.
     // Cancellation still belongs to that selection, never a later preview.
     private var selection: UInt64 = 0
-    private var readingText: Task<LocalIntent?, Never>?
+    private var readingText: Task<LocalIntent.Draft?, Never>?
     private var readingScreen: Task<Proposal?, Never>?
     var visualOnly: Bool { selected?.visual != nil && selected?.quick == nil }
 
@@ -340,7 +340,7 @@ public enum SpeechPreparation: Sendable {
             row.quick = Task { [weak planner] in
                 guard !Task.isCancelled else { return nil }
                 return try? await PlanCoordinator.$current.withValue(preparationScope) {
-                    try await planner?.inferIntent(words,preferred:policy.searchProvider,launchOnly:false)
+                    try await planner?.requestIntent(words,liveStep:policy.continuousLive && policy.planningRoute.text)
                 }
             }
         }
@@ -495,12 +495,21 @@ public enum SpeechPreparation: Sendable {
         readingText = job
         selected?.quick = nil
         if selected?.visual == nil { selected = nil }
-        let value = await withTaskCancellationHandler { await job.value } onCancel: { job.cancel() }
+        let draft = await withTaskCancellationHandler { await job.value } onCancel: { job.cancel() }
         guard owner == selection else { throw CancellationError() }
         readingText = nil
         try Task.checkCancellation()
         guard planner == nil || admittedRevision == planner?.memory.revision else { return nil }
-        guard let value, value != .clarify else { return paired ? .screen : nil }
+        guard let draft else { return paired ? .screen : nil }
+        let directed = planner?.isPrivateSession == true && current?.voiceView != nil
+        let value = LocalIntent.decode(draft.content,source:words,preferred:provider,modelDirected:directed,
+                                       applicationSpelling:current?.applicationSpelling)
+        if value == .clarify {
+            if paired { return .screen }
+            // A model's explicit question for the exact admitted prefix
+            // is already a result. Do not send the same words a second time.
+            return directed && draft.words.utf8.elementsEqual(words.utf8) ? .clarify : nil
+        }
         // A caller can still reject the shortcut (e.g. a partial app name).
         // Its visual peer belongs to the same race until actually claimed.
         reuse.quick &+= 1

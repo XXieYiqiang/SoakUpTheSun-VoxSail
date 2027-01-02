@@ -53,8 +53,11 @@ public enum DuplexStatus: Sendable {
         guard openTaskInput != nil else { return }
         guard state == .sharing, operating, linkedTasks, quietOperation?() == true,
               conversation?.acceptsUpdates == true, localReview == nil, routeWait == nil,
-              !failedPeer, let speech = stream?.openReview, speech.turn == speechTurn,
+              !failedPeer, var speech = stream?.openReview, speech.turn == speechTurn,
               speech.task == lastTask?.0, speech.step == lastTask?.1 else { openTaskInput?(nil); return }
+        // A positive, keyed vote can overlap its text-only review with
+        // the pause interval. Never publish a new input from this hint.
+        if speech.checksTail && !voiceContinues { speech.retainOnly = false }
         openTaskInput?(speech)
     }
 
@@ -81,9 +84,16 @@ public enum DuplexStatus: Sendable {
             }
             return
         }
+        if !hearing, !voiceContinues, awaitingDecision,
+           stream?.retireRepetition(reading,for:speech) == true {
+            conversation?.closeTurn()
+            openTaskInput?(nil)
+            return
+        }
+        if speech.checksTail && (hearing || voiceContinues || !awaitingDecision) { return }
         guard let effect = stream?.acceptOpen(reading,for:speech) else { return }
         switch effect {
-        case .admit,.prepare: handle(effect,run:session)
+        case .admit,.prepare,.declined: handle(effect,run:session)
         default: break
         }
     }
@@ -432,6 +442,7 @@ public enum DuplexStatus: Sendable {
                     // Overlap local SDP and codec preparation with Keychain.
                     // The child cannot start a remote session or capture media.
                     async let local = self.localOffer(options,run:run,adapter:initial)
+                    self.notice = "正在读取通话凭据。如有钥匙串提示，请确认。"
                     let key = try await self.measureLink(.callCredentials, run:run) { try await credential() }
                     try SpeechChannel.validateKey(key)
                     try self.check(run)
@@ -448,6 +459,7 @@ public enum DuplexStatus: Sendable {
                     try await prepare()
                     try self.check(run)
                     if !self.operating { try self.validateTarget(screen) }
+                    self.notice = "正在建立实时连接…"
                     self.sessionPlanner?.prepareSpeechTransport()
                     return try await (key, local)
                 }

@@ -150,11 +150,17 @@ public struct Snapshot: @unchecked Sendable {
     public let words: [WordBox]
     public let mouse: Spot?
     public let taken: Date
+    // Wall time can be identical for two distinct metadata reads. Only
+    // a fresh capture gets a monotonic stamp. A supplied date, a copy or
+    // an OCR pass must not manufacture a newer observation.
+    private var captureTime: ContinuousClock.Instant?
 
     public init(
         monitor: Monitor, monitors: [Monitor] = [], focus: Focus, image: CGImage? = nil, sample: Luma? = nil,
-        words: [WordBox] = [], mouse: Spot? = nil, taken: Date = Date(), windowBounds: CGRect? = nil
+        words: [WordBox] = [], mouse: Spot? = nil, taken: Date? = nil, windowBounds: CGRect? = nil
     ) {
+        self.taken = taken ?? Date()
+        captureTime = taken == nil ? .now : nil
         self.monitor = monitor
         self.monitors = monitors.isEmpty ? [monitor] : monitors
         self.focus = focus
@@ -163,7 +169,12 @@ public struct Snapshot: @unchecked Sendable {
         self.words = words
         self.mouse = mouse
         self.sample = sample ?? image.flatMap { Luma(image: $0) }
-        self.taken = taken
+    }
+
+    func capturedAfter(_ old:Snapshot) -> Bool {
+        guard taken == old.taken else { return taken > old.taken }
+        guard let captureTime, let earlier = old.captureTime else { return false }
+        return captureTime > earlier
     }
 
     /// OCR may finish after the planner. Attach it to the exact same frame
@@ -171,6 +182,7 @@ public struct Snapshot: @unchecked Sendable {
     func withLabels(_ labels: [WordBox]) -> Snapshot {
         var frame = Snapshot(monitor: monitor, monitors: monitors, focus: focus, image: image, sample: sample,
                              words: labels, mouse: mouse, taken: taken, windowBounds: windowBounds)
+        frame.captureTime = captureTime
         frame.otherWindow = otherWindow
         frame.browserTitleID = browserTitleID
         // Labelling the same capture does not change its AX identity.
@@ -202,7 +214,7 @@ public struct Snapshot: @unchecked Sendable {
     /// A first post-write sample can contain a new layout. Match it to
     /// the pre-write frame through the very write that just finished.
     func witnessedWrite(_ version:UUID, since before:Snapshot) -> Bool {
-        taken > before.taken && monitor == before.monitor && monitors == before.monitors &&
+        capturedAfter(before) && monitor == before.monitor && monitors == before.monitors &&
             browserTitleID == before.browserTitleID && confirmsWrite(version,from:before.focus)
     }
 

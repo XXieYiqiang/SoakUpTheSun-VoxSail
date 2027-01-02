@@ -308,16 +308,19 @@ import Foundation
         var openTurn: UUID?
         var unresolvedSpeech: UUID?
         var continuity: SpeechTimeline.Continuity?
+        var tailQuestion: OpenSpeech?
         var unreviewedTurn: Int?
         var reviewedOutput = false
 
         func admit(_ turn:Int?, task:UUID, worker:UUID) {
+            tailQuestion = nil
             continuity = nil
             revision &+= 1
             speechAdmission = turn.map { (task,worker,$0) }
         }
 
         func hearing(task:UUID, turn:Int) {
+            tailQuestion = nil
             continuity = nil
             plans.valuePreparation = nil
             plans.foreground?.discardReading()
@@ -328,6 +331,7 @@ import Foundation
         }
 
         func resolve() {
+            tailQuestion = nil
             continuity = nil
             unresolvedSpeech = nil
             unreviewedTurn = nil
@@ -609,7 +613,12 @@ import Foundation
         if evidence.amendment, !refresh, preservingFirst, waitingForMoreWords, phase == .waiting,
            let next, next.step == 0, next.preservesFirst,
            next.extendsCoverage(of:evidence), next.correctionStart == nil { return false }
+        // After a desktop step we can still locate a visual target at
+        // once. A text-only preview of a growing argument has no target
+        // to locate and no reusable payload. Share the existing merge
+        // window with capture. Explicit continuations do not wait here.
         if let next, next.step > evidence.step, !next.explicitContinuation,
+           next.route != .tools || refresh,
            next.task == task, next.extendsCoverage(of:evidence),
            phase == .waiting, waitingForMoreWords, addition == nil, !policy.needsAssignment,
            policy.liveCommand != nil, !surface.inputIsHeld, !awaitingScreenAfterInput,
@@ -866,7 +875,7 @@ import Foundation
         try check(token)
         if unresolvedSpeech != nil, !tail.isCancelled { requestContinuation?() }
         try check(token)
-        if canConsumeAddition(token) { tail.cancel() }
+        if canConsumeAddition(token) || session.tailQuestion != nil { tail.cancel() }
         _ = await tail.result
         try check(token)
         return tail.isCancelled
@@ -2390,14 +2399,27 @@ extension Navigator {
                 concurrentIntent = local
             } else {
                 transition(.planning, local.isPrivateSession ? "正在判断任务" : "本机千问正在理解任务，不读取屏幕")
-                self.trip?.requests += 1
                 let intent: LocalIntent
                 let opening = policy.evidence
                 do {
                     let activation = routed && afterLaunch ?
                         LocalIntent.Activation(prefix:trip.speechCoverage.acted,request:trip.goal) : nil
-                    intent = try await local.interpret(trip.goal,preferred:policy.searchProvider,current:trip,
-                                                       activation:activation)
+                    if liveTool, routed, local.isPrivateSession, let opening,
+                       let selection = opening.selection {
+                        // The text review already did the tool lookup. Resolve
+                        // the pointer once against this bound microphone turn.
+                        guard opening.task == trip.id, opening.step == trip.steps.count,
+                              opening.route == .tools, opening.purpose == .extend,
+                              !afterLaunch || activation != nil,
+                              let source = session.conversation.inputSource(opening,task:trip.id),
+                              source.trimmed.utf8.elementsEqual(trip.goal.trimmed.utf8)
+                        else { throw CancellationError() }
+                        intent = selection.resolve(in:source,preferred:policy.searchProvider,activation:activation)
+                    } else {
+                        self.trip?.requests += 1
+                        intent = try await local.interpret(trip.goal,preferred:policy.searchProvider,current:trip,
+                                                           activation:activation)
+                    }
                     if liveTool, routed, intent == .screen, let opening {
                         PlanCoordinator.current?.requestedScreen(opening)
                     }
@@ -3557,6 +3579,27 @@ extension Navigator {
                 finalMessage = ""
             }
             guard let current = trip else { return }
+            if let question = session.tailQuestion {
+                session.tailQuestion = nil
+                if question.quiet, question.checksTail, question.task == current.id,
+                   question.step == current.steps.count, question.turn == unreviewedTurn,
+                   unresolvedSpeech == current.id, openTask.latest == question,
+                   addition == nil, !session.actions.pending(current.id),
+                   let model = planner as? ModelPlanner, ownsOpenSpeech(question,model:model) {
+                    // The old proposal belongs to a shorter utterance.
+                    // Discard it before asking. Nothing in the stale plan
+                    // may run when the user answers or stops the task.
+                    releaseStream()
+                    pending = []
+                    pendingInspection = nil
+                    finalMessage = ""
+                    resolveSpeech()
+                    try await waitForAnswer("没有确认补充的目标。请再说一次要操作的对象或内容。",token:token)
+                    fromModel = true
+                    next = .observe
+                    continue
+                }
+            }
             if pending.isEmpty {
                 if fromModel && next == .guide {
                     guard let scene = basis else { throw SailError("教学缺少参考画面。") }
@@ -6714,10 +6757,10 @@ extension Navigator {
                 }
                 if !checkedWrite, dependency == .submit || dependency == .observe,
                    case .text(let text) = action, !text.isEmpty, text.count == delivered,
-                   (dependency == .submit || last.taken > before.taken), newer.taken > last.taken,
-                   (newer.sameEditor(as:before) && newer.sameEditor(as:last)) ||
+                   (dependency == .submit || last.taken > before.taken),
+                   (newer.taken > last.taken && newer.sameEditor(as:before) && newer.sameEditor(as:last)) ||
                         privateDispatch.map({ $0.worker == token && $0.issued != nil &&
-                            newer.witnessedWrite($0.id,since:before) }) == true,
+                            newer.capturedAfter(last) && newer.witnessedWrite($0.id,since:before) }) == true,
                    previousFields.onlyCompleteEntry(in:newer.focus) == text,
                    !Boundary.sensitive(trip?.goal ?? ""), let reader = surface as? any OwnEntryChecking {
                     let entry = reader.checkOwnEntry(text,in:newer.focus)
@@ -9005,6 +9048,7 @@ extension Navigator {
     }
 
     package func closeOpenTask() {
+        session.tailQuestion = nil
         session.continuity = nil
         openTask.reset()
         openLocator?.review?.cancel()
@@ -9012,6 +9056,7 @@ extension Navigator {
     }
 
     package func withdrawOpenSpeech() {
+        session.tailQuestion = nil
         session.continuity = nil
         openTask.withdraw()
         if openLocator?.admitted != true { openLocator = nil }
@@ -9032,13 +9077,28 @@ extension Navigator {
               unresolvedSpeech == speech.task, unreviewedTurn == speech.turn,
               let prior = policy.evidence, prior.turn == speech.turn,
               prior.revision < speech.revision, prior.step + 1 == speech.step,
-              session.conversation.owns(prior,task:speech.task),
-              let sent = privateDispatch, sent.task == speech.task, sent.worker == run,
+              session.conversation.owns(prior,task:speech.task) else { return false }
+        return hasAcknowledgedStep(speech)
+    }
+
+    private func hasAcknowledgedStep(_ speech:OpenSpeech) -> Bool {
+        guard let sent = privateDispatch, sent.task == speech.task, sent.worker == run,
               sent.turn == speech.turn, sent.step == speech.step, sent.issued != nil,
               !session.actions.pending(speech.task), !session.actions.submitted(sent.id),
               session.actions.state(sent.id) == .acknowledged || session.actions.state(sent.id) == .observed
         else { return false }
         return true
+    }
+
+    // A repeat can close a delivered turn but never release queued work.
+    // Use the same desktop receipt for spoken and screen-backed reviews.
+    private func settledRepeat(_ speech:OpenSpeech, _ reading:OpenTaskReading) -> Bool {
+        guard reading.relation == .duplicate, !reading.planFirst, reading.gesture == nil,
+              speech.quiet, !speech.awaitingVerdict, !speech.prefix.isEmpty,
+              phase == .waiting, pending.isEmpty, stepStream == nil, planTicket == nil,
+              !fromModel || next == .complete, waitingInput == nil, pendingInspection == nil,
+              speech.step > 0, trip?.steps.last?.delivery == .desktop else { return false }
+        return hasAcknowledgedStep(speech)
     }
 
     private func ownsOpenSpeech(_ speech:OpenSpeech, model:ModelPlanner) -> Bool {
@@ -9051,6 +9111,7 @@ extension Navigator {
               !current.checkingPosition || speech.checksDelivery,
               localVote || (!Boundary.sensitive(current.goal) && !LiveRevision.literal(current.goal)),
               !ConversationHistory.privateContent(current.goal),
+              !speech.checksTail || (!Boundary.sensitive(speech.words) && !ConversationHistory.privateContent(speech.words)),
               checkpoint == nil, returning == nil, verifyAfterReturn == nil,
               interruptedAction == nil, typing == nil, draftCompletion == nil, spokenForm == nil,
               held == nil, !surface.inputIsHeld, !awaitingSpeechRevision,
@@ -9081,6 +9142,15 @@ extension Navigator {
             old.review?.cancel()
             openLocator = nil
         }
+        // While an admitted tool owns this prefix, an unscored suffix
+        // cannot supply a location for it. A new route or the pause will
+        // republish the latest source through the same queue.
+        if speech.awaitingVerdict, !speech.quiet, !speech.prefix.isEmpty,
+           policy.evidence?.route == .tools, policy.evidence?.turn == speech.turn,
+           phase == .planning || phase == .waiting {
+            openTask.withdraw()
+            return
+        }
         if !speech.retainOnly, running, unresolvedSpeech == nil, !holdingForSpeech {
             // A new microphone turn may have no prior admission yet.
             // Protect the existing task before the next input check.
@@ -9088,7 +9158,7 @@ extension Navigator {
         }
         let priorVote = session.continuity
         session.continuity = nil
-        if speech.retainOnly, !speech.quiet, let vote = speech.continuity,
+        if !speech.quiet, let vote = speech.continuity,
            vote.task == speech.task, vote.head.turn == speech.turn, vote.revision == speech.revision,
            speech.step == 0, !speech.prefix.isEmpty, vote.head == policy.evidence,
            unresolvedSpeech == speech.task, unreviewedTurn == speech.turn {
@@ -9124,8 +9194,23 @@ extension Navigator {
                 current.requests + 2 < policy.requests && !planRecovery.isRecovering &&
                 stepStream?.claimedAction != true && model.canReviewAlongsidePlan
             guard !awaitingPartial, !awaitingScreenAfterInput, phase != .performing, phase != .verifying,
-                  !issuedLastControl, reviewWork == nil, addition == nil, !busy || settled,
-                  let frame = model.privateAnchor(on:policy.displayID), frame.image != nil else { return .busy }
+                  !issuedLastControl, reviewWork == nil, addition == nil, !busy || settled else { return .busy }
+            if pending.checksTail {
+                // This lane supplies no locator. A missing, rotating or
+                // resized screen must not block a microphone-only review.
+                guard !pending.checksDelivery, !pending.awaitingVerdict,
+                      current.mode == .automatic, !AutomaticInquiry.explicitlyRequested(in:current.goal),
+                      let evidence = policy.evidence, evidence.turn == pending.turn,
+                      evidence.revision < pending.revision, session.conversation.owns(evidence,task:current.id)
+                else { return .closed }
+                self.trip?.requests += 1
+                self.trip?.speechReviews += 1
+                return .transcript { [weak model] in
+                    guard let model else { throw CancellationError() }
+                    return try await model.reviewTail(pending)
+                }
+            }
+            guard let frame = model.privateAnchor(on:policy.displayID), frame.image != nil else { return .busy }
             if policy.evidence == nil {
                 guard !SpokenContinuation.preamble(pending.words),
                       !LiveRevision.trailingOnly(pending.words,after:pending.prefix),
@@ -9159,9 +9244,28 @@ extension Navigator {
         },deliver:{ [weak self,weak model] current,reading,scene in
             guard let self, let model, run == worker, ownsOpenSpeech(current,model:model),
                   !awaitingPartial, !awaitingScreenAfterInput, !issuedLastControl,
-                  phase != .performing, phase != .verifying, addition == nil,
-                  let live = model.privateAnchor(on:policy.displayID),
-                  live.matchesForecast(from:scene,completed:nil), let trip else { return }
+                  phase != .performing, phase != .verifying, addition == nil, let trip else { return }
+            if current.checksTail {
+                guard current.quiet, !current.awaitingVerdict, !current.checksDelivery,
+                      running, !holdingForSpeech, !awaitingSpeechRevision,
+                      current.turn == unreviewedTurn, unresolvedSpeech == current.task,
+                      !session.actions.pending(current.task), let evidence = policy.evidence,
+                      evidence.turn == current.turn, evidence.revision < current.revision,
+                      session.conversation.owns(evidence,task:current.task),
+                      reading.gesture == nil, reading.candidate == nil else { return }
+                if reading.relation == .extend && reading.complete == true || reading.relation == .aside {
+                    deliver(current,reading)
+                } else if reading.complete == false, settledRepeat(current,reading) {
+                    deliver(current,reading)
+                    finishSpeaking()
+                } else if reading.relation == .incomplete || reading.relation == .extend || reading.relation == .duplicate {
+                    session.tailQuestion = current
+                    listeningAfterLaunch?.cancel()
+                }
+                return
+            }
+            guard let scene, let live = model.privateAnchor(on:policy.displayID),
+                  live.matchesForecast(from:scene,completed:nil) else { return }
             if current.checksDelivery {
                 guard canReviewDelivery(current), reading.reviewedEffect != nil else { return }
                 deliver(current,reading)
@@ -9173,6 +9277,11 @@ extension Navigator {
                 if let evidence = policy.evidence {
                     guard session.conversation.owns(evidence,task:trip.id),
                           evidence.turn <= current.turn, !current.prefix.isEmpty || evidence.turn < current.turn else { return }
+                }
+                if settledRepeat(current,reading) {
+                    deliver(current,reading)
+                    finishSpeaking()
+                    return
                 }
                 // Release only the already authorized proposal. No new
                 // words, parameters, gestures or intent enter the plan.
@@ -9197,8 +9306,9 @@ extension Navigator {
             speech.task == trip?.id && speech.step == trip?.steps.count && speech.turn == turn &&
                 speech.revision == revision && speech.words.utf8.elementsEqual(words.utf8)
         }
-        if let current = openTask.latest, matches(current), let trip, let review = openTask.claim(current) {
-            openLocator = OpenLocator(current,worker:run,basis:review.scene,previous:trip.goal,review:review)
+        if let current = openTask.latest, matches(current), let trip, let review = openTask.claim(current),
+           let scene = review.scene {
+            openLocator = OpenLocator(current,worker:run,basis:scene,previous:trip.goal,review:review)
         }
         if let draft = openLocator, draft.worker == run, matches(draft.speech) {
             openLocator?.admitted = true

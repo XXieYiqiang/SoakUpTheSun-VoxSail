@@ -1420,6 +1420,30 @@ extension ModelPlanner {
 
     struct UnconfirmedCorrection: Error {}
 
+    /// Reuse the open review lane for a contradiction about a spoken
+    /// argument. Pixels and tool calls cannot attest microphone content.
+    func reviewTail(_ speech:OpenSpeech) async throws -> OpenTaskReading {
+        guard speech.checksTail, !speech.checksDelivery, !speech.awaitingVerdict,
+              isPrivateSession, settings.enabled, settings.controlledTransport,
+              !speech.prefix.isEmpty, speech.words.utf8.starts(with:speech.prefix.utf8),
+              speech.words.utf8.count > speech.prefix.utf8.count else { throw CancellationError() }
+        let content = try JSONSerialization.data(withJSONObject:["openSpeech":speech.payload],options:.sortedKeys)
+        let body:[String:Any] = [
+            "model":"vl","temperature":0,"stream":false,"max_tokens":100,
+            "response_format":OpenTaskReading.tailFormat,
+            "messages":[["role":"system","content":OpenTaskReading.tailGuide],
+                        ["role":"user","content":String(decoding:content,as:UTF8.self)]]
+        ]
+        var request = URLRequest(url:try settings.endpoint())
+        request.httpMethod = "POST"
+        request.httpBody = try JSONSerialization.data(withJSONObject:body)
+        request.setValue("application/json",forHTTPHeaderField:"Content-Type")
+        try Task.checkCancellation()
+        let reply = try await requestTool(request,lane:.evaluation)
+        try Task.checkCancellation()
+        return try OpenTaskReading.decodeTail(reply.content,for:speech)
+    }
+
     /// Read only the two microphone spans. A same-turn target completion
     /// has no output slot for a retained value or an executable action.
     func assessCorrection(_ prior:PriorUtterance, current:OpenSpeech) async throws -> OpenTaskReading {
@@ -1520,6 +1544,17 @@ extension ModelPlanner {
 
     func inferIntent(_ words: String, preferred: BrowserSearch.Provider, launchOnly: Bool = false, current: Trip? = nil,
                      activation:LocalIntent.Activation? = nil) async throws -> LocalIntent {
+        let directed = isPrivateSession && current?.voiceView != nil
+        let draft = try await requestIntent(words,launchOnly:launchOnly,current:current,activation:activation,
+                                            liveStep:directed)
+        let proposed = LocalIntent.decode(draft.content,source:words,preferred:preferred,
+                                          modelDirected:directed,activation:activation,
+                                          applicationSpelling:current?.applicationSpelling)
+        return launchOnly && proposed.isSearch ? .screen : proposed
+    }
+
+    func requestIntent(_ words:String, launchOnly:Bool = false, current:Trip? = nil,
+                       activation:LocalIntent.Activation? = nil, liveStep:Bool) async throws -> LocalIntent.Draft {
         guard settings.enabled, settings.controlledTransport else {
             throw SailError("请先启用规划会话来理解指令。")
         }
@@ -1533,13 +1568,12 @@ extension ModelPlanner {
             if let current, !current.steps.isEmpty { recent.record(current,status:"执行中") }
             history = recent.snapshot(focusing:words).forPlanning(goal:words)
         } else { history = nil }
-        request.httpBody = try LocalIntent.request(words,history:history,launchOnly:launchOnly,activation:activation)
+        request.httpBody = try LocalIntent.request(words,history:history,launchOnly:launchOnly,activation:activation,
+                                                   liveStep:isPrivateSession && liveStep)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         try Task.checkCancellation()
         let answer = try await requestTool(request)
         try Task.checkCancellation()
-        let proposed = LocalIntent.decode(answer.content,source:words,preferred:preferred,
-                                          modelDirected:isPrivateSession && current?.voiceView != nil,activation:activation)
-        return launchOnly && proposed.isSearch ? .screen : proposed
+        return LocalIntent.Draft(words:words,content:answer.content.utf8.count <= 1800 ? answer.content : "")
     }
 }

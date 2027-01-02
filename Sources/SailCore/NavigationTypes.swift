@@ -118,6 +118,7 @@ public struct Trip: Identifiable, Sendable {
     private(set) var voiceView: VoiceView?
     private(set) var effect: SpeechRequest.Effect = .unspecified
     private var effectTurn: Int?
+    private(set) var applicationSpelling: SpeechEnvelope.ApplicationSpelling?
     var replyOutcome: ReplyOutcome?
     mutating func adoptScope(_ evidence: SpeechRequest?) {
         guard let evidence else { return }
@@ -129,6 +130,7 @@ public struct Trip: Identifiable, Sendable {
         }
         replyOutcome = nil
         effectTurn = evidence.turn
+        applicationSpelling = evidence.applicationSpelling
         if evidence.purpose == .observe { voiceView = .current }
         else if evidence.scansList { voiceView = .list }
         else if voiceView == nil || !evidence.amendment { voiceView = .directed }
@@ -673,10 +675,12 @@ public struct NavigationPolicy: Sendable {
     }
 
     func recognizesApplication(_ name:String,in source:String) -> Bool {
-        guard Boundary.permitsAppName(name), liveApplicationNames.contains(name.normalized),
-              let match = source.range(of:name,options:[.literal,.caseInsensitive]) else { return false }
+        guard Boundary.permitsAppName(name), liveApplicationNames.contains(name.normalized) else { return false }
+        let text = source.localizedCaseInsensitiveContains(name) ? source :
+            (evidence?.applicationSpelling?.lookup(in:source) ?? source)
+        guard let match = text.range(of:name,options:[.literal,.caseInsensitive]) else { return false }
         // Do not let a shorter app claim the beginning of another name.
-        let tail = String(source[match.lowerBound...]).normalized
+        let tail = String(text[match.lowerBound...]).normalized
         let key = name.normalized
         return !liveApplicationNames.contains { $0.count > key.count && $0.hasPrefix(key) && tail.hasPrefix($0) }
     }

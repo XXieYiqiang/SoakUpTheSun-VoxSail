@@ -47,6 +47,8 @@ package struct SpeechRequest: Sendable, Equatable {
               !waitsForBoundary, correctionStart == nil else { return }
         inferredEnd = now
     }
+    var applicationSpelling: SpeechEnvelope.ApplicationSpelling?
+    var selection: LocalIntent.Selection?
     var preservesFirst = false
     var anchoredFirst = false
     enum Effect: String, Sendable { case unspecified, operation, fresh }
@@ -123,6 +125,10 @@ struct SpeechTimeline {
     }
     private var pending = [String: Held]()
     private var matched: LiveDecision?
+    // A keyed, positive vote on the opening can still say that the
+    // argument is unfinished. Keep only that source for one independent
+    // completeness check. It is never an admission or a dispatch permit.
+    private var unsettled: (source:String, signal:LiveDecision.Speech, task:UUID)?
     private var lastDecision = 0
     private var lastClaim = 0
     private var prior: SpeechRequest?
@@ -239,6 +245,7 @@ struct SpeechTimeline {
             self.answeredOpening = progress
         }
         if !executing || notice?.owner != progress { notice = nil }
+        if !executing || unsettled?.task != progress.task { unsettled = nil }
         guard let (next,signal) = rolling else { return }
         if signal.revision == .independent, next.step > 0 || next.revisedOpening,
            (!executing && self.answeredOpening != progress) || progress.task != next.task || progress.step != next.step {
@@ -348,7 +355,7 @@ struct SpeechTimeline {
             pending = pending.filter { $0.value.turn == turn && now < $0.value.expires }
         }
         request = nil
-        if span.fragments.last?.formatting != true { rolling = nil }
+        if span.fragments.last?.formatting != true { rolling = nil; unsettled = nil }
         reason = nil
         veto = false
         matched = nil
@@ -366,6 +373,7 @@ struct SpeechTimeline {
         reconsiderOpening = nil
         continuity = nil
         notice = nil
+        unsettled = nil
         closedThrough = max(closedThrough,revision)
         pending.removeAll(keepingCapacity:true)
         matched = nil
@@ -405,6 +413,7 @@ struct SpeechTimeline {
             return .ignore
         }
         lastDecision = item.revision
+        unsettled = nil
         request = nil
         rolling = nil
         continuity = nil
@@ -507,6 +516,20 @@ struct SpeechTimeline {
                 continuity = Continuity(head:prior,task:task,revision:span.revision,
                                         until:item.arrived + SpeechCadence.associationLimit)
             }
+            // A tool prefix can be completed by the transcript alone.
+            // A screen plan still needs its scene and delivery evidence,
+            // including when the user just repeats the delivered step.
+            if !veto, !repair, !provisional, !pendingArgument, !openQuote, !checksPause,
+               correctionStart == nil, executing, signal.stage == .unfinished, signal.revision == nil,
+               signal.scores.actionable >= floor, !item.formatting, !signal.requiresFreshEffect,
+               lastClaim > max(closedThrough,interruptedThrough), end.bytes.upperBound > prefixEnd,
+               let owner = progress.task, owner == span.admittedOwner, let prior,
+               prior.route == .tools, prior.id == identity, prior.task == nil || prior.task == owner,
+               prior.purpose == .plan || prior.purpose == .extend,
+               prior.correctionStart == nil, !prior.checksPause, !prior.editorOnly,
+               !prior.scansList, !prior.checksCompletion {
+                unsettled = (source,signal,owner)
+            }
             reason = signal.revision?.rawValue ?? (signal.stage == .unfinished ? "incomplete" : "belowThreshold")
             return .collect
         }
@@ -606,6 +629,10 @@ struct SpeechTimeline {
                 if prior.effect == .fresh || claim.effect == .unspecified { claim.effect = prior.effect }
             }
         }
+        if claim.anchoredFirst, claim.step == 0, !claim.revisedOpening, !openQuote, !disputed,
+           !checksPause, !signal.requiresFreshEffect {
+            claim.applicationSpelling = span.applicationSpelling
+        }
         claim.scansList = signal.revision == .scan
         claim.editorOnly = editorOnly
         if replan { claim.revisedOpening = true }
@@ -677,7 +704,46 @@ struct SpeechTimeline {
         return .offer(claim)
     }
 
+    func canCheckTail(in span:SpeechEnvelope, progress:SpeechDecision.Progress) -> Bool {
+        guard !invalid, !veto, rolling == nil, request == nil, let unsettled, let prior,
+              prior.id == identity, prior.turn == turn, prior.revision == lastClaim,
+              lastClaim > max(closedThrough,interruptedThrough), prior.step <= progress.step,
+              span.intact, span.turn == turn, let owner = progress.task, owner == span.admittedOwner,
+              unsettled.task == owner, prior.task == nil || prior.task == owner,
+              let end = span.contentEnd, end.source == unsettled.source,
+              end.revision == lastDecision, end.bytes.upperBound > prefixEnd,
+              prior.coverage.lowerBound == span.effectiveBytes.lowerBound else { return false }
+        return true
+    }
+
+    /// The reviewer supplies a relation and completeness, never speech
+    /// bytes, task identity or a desktop action. Bind to the latest exact
+    /// spelling. A superseding packet or ownership change wins the race.
+    mutating func confirmTail(in span:SpeechEnvelope, progress:SpeechDecision.Progress,
+                              reading:OpenTaskReading, at now:ContinuousClock.Instant)
+        -> (SpeechRequest, LiveDecision.Speech)? {
+        guard reading.relation == .extend, reading.complete == true, reading.gesture == nil,
+              reading.candidate == nil, !reading.submitEntry, reading.reviewedEffect == nil,
+              !reading.planFirst || reading.route == .automatic, reading.route != .parallel,
+              (reading.selection != nil) == (reading.route == .tools),
+              canCheckTail(in:span,progress:progress), let unsettled, let prior,
+              let began, let end = span.contentEnd,
+              end.arrived.duration(to:now) < LiveOperator.chatterLifetime else { return nil }
+        var next = SpeechRequest(id:identity,turn:turn,revision:span.revision,purpose:.extend,
+            route:reading.route,coverage:span.effectiveBytes,prefixBytes:prefixEnd,
+            task:progress.task,step:progress.step,issuedAt:began,receivedAt:now)
+        next.decisionSource = unsettled.source
+        next.selection = reading.selection
+        next.effect = prior.effect == .fresh ? .fresh : (reading.route.text ? .operation : prior.effect)
+        next.interruptedThrough = interruptedThrough
+        next.inferBoundary(at:now)
+        publish(next)
+        reason = "confirmedTail"
+        return (next,unsettled.signal)
+    }
+
     private mutating func publish(_ next:SpeechRequest) {
+        unsettled = nil
         answeredOpening = nil
         reconsiderOpening = nil
         notice = nil

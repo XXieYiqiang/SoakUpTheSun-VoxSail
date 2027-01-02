@@ -54,6 +54,46 @@ struct SpeechEnvelope {
 
     var effectiveBytes:Range<Int> { startByte..<totalBytes }
 
+    /// An alternative lookup for application names only. Keep the exact
+    /// microphone spelling for ownership, prompts, searches and text entry.
+    struct ApplicationSpelling: Equatable, Sendable {
+        fileprivate let original: String
+        fileprivate let joined: String
+
+        func lookup(in words: String) -> String? {
+            let source = words.trimmed
+            guard source.utf8.starts(with: original.utf8),
+                  let rest = String(bytes: source.utf8.dropFirst(original.utf8.count), encoding: .utf8)
+            else { return nil }
+            return joined + rest
+        }
+    }
+
+    var applicationSpelling: ApplicationSpelling? {
+        guard intact, gap == nil, fragments.count >= 3 else { return nil }
+        // A salutation split across deltas can leave a zero-length join.
+        // Use the same active prefix as the transcript, never retired bytes.
+        var offset = addressJoin?.upperBound ?? startByte
+        let limit = addressJoin?.lowerBound ?? startByte
+        guard startByte <= limit, limit <= offset, offset <= totalBytes,
+              let prefix = bytes(startByte..<limit) else { return nil }
+        var joined = prefix
+        var changed = false
+        for part in fragments where part.formatting && part.source != nil &&
+            part.bytes.lowerBound > offset && part.bytes.upperBound < totalBytes {
+            guard let space = bytes(part.bytes), !space.isEmpty,
+                  space.allSatisfy({ $0.isWhitespace && !$0.isNewline }),
+                  let left = bytes(offset..<part.bytes.lowerBound), left.last?.isLetter == true,
+                  let next = raw.utf8.index(raw.utf8.startIndex,offsetBy:part.bytes.upperBound).samePosition(in:raw),
+                  raw[next].isLetter else { continue }
+            joined += left
+            offset = part.bytes.upperBound
+            changed = true
+        }
+        guard changed, let rest = bytes(offset..<totalBytes) else { return nil }
+        return ApplicationSpelling(original:activeSpelling.trimmed,joined:(joined + rest).trimmed)
+    }
+
     func coversCurrentSpelling(_ evidence:SpeechRequest, spoken:String) -> Bool {
         guard intact, addressJoin == nil, gap == nil, turn == evidence.turn,
               evidence.coverage.lowerBound == startByte, let end = contentEnd,
