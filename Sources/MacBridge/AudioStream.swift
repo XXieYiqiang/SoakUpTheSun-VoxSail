@@ -8,6 +8,9 @@ import SailCore
 final class MonoConverter: @unchecked Sendable {
     private let converter: AVAudioConverter
     private let output: AVAudioFormat
+    // Time still buffered in the sample-rate converter. A tap timestamp
+    // describes its input, not the last sample handed to the media bridge.
+    private(set) var outputLag:TimeInterval = 0
     struct Block: Sendable {
         var data: Data
         var rms: Double
@@ -26,23 +29,42 @@ final class MonoConverter: @unchecked Sendable {
     func convert(_ buffer: AVAudioPCMBuffer) -> Block? {
         guard buffer.frameLength > 0, buffer.format == converter.inputFormat else { return nil }
         let inputLength = Double(buffer.frameLength)
-        let expectedFrames = ceil(inputLength * output.sampleRate / buffer.format.sampleRate) + 4096
-        guard expectedFrames <= 96000,
-            let result = AVAudioPCMBuffer(pcmFormat: output, frameCapacity: AVAudioFrameCount(expectedFrames))
-        else { return nil }
-        var problem: NSError?
+        // Pull one tap duration. Asking AVAudioConverter for a much larger
+        // block makes it hold partial input quanta and alternate short and
+        // double-length sends even on a perfectly regular capture clock.
+        let duration = inputLength / buffer.format.sampleRate
+        let expected = ceil(duration * output.sampleRate)
+        guard expected > 0, expected <= 96000 else { return nil }
         var provided = false
-        let status = converter.convert(to: result, error: &problem) { _, flags in
-            guard !provided else {
-                flags.pointee = .noDataNow
-                return nil
+        func pull(_ capacity:AVAudioFrameCount) -> Block? {
+            guard let result = AVAudioPCMBuffer(pcmFormat:output,frameCapacity:capacity) else { return nil }
+            var problem:NSError?
+            let state = converter.convert(to:result,error:&problem) { _, flags in
+                guard !provided else {
+                    flags.pointee = .noDataNow
+                    return nil
+                }
+                provided = true
+                flags.pointee = .haveData
+                return buffer
             }
-            provided = true
-            flags.pointee = .haveData
-            return buffer
+            guard state != .error, problem == nil else { return nil }
+            return block(result)
         }
-        guard status != .error, problem == nil else { return nil }
-        return block(result)
+        guard var packet = pull(AVAudioFrameCount(expected)) else { return nil }
+        if !provided {
+            // A shorter callback can be filled entirely by buffered data.
+            // Flush those samples in order and consume this tap exactly once.
+            let backlog = ceil(outputLag * output.sampleRate)
+            guard !packet.data.isEmpty, backlog + expected <= 96000,
+                  let tail = pull(AVAudioFrameCount(backlog + expected)), provided else { return nil }
+            let a = Double(packet.data.count), b = Double(tail.data.count)
+            packet.rms = sqrt((a*packet.rms*packet.rms + b*tail.rms*tail.rms) / (a+b))
+            packet.data.append(tail.data)
+            packet.time = tail.time
+        }
+        outputLag = max(0,outputLag + duration - Double(packet.data.count / 2) / output.sampleRate)
+        return packet
     }
     func drain() -> Block? {
         guard let tail = AVAudioPCMBuffer(pcmFormat: output, frameCapacity: 16384) else { return nil }
@@ -162,7 +184,7 @@ final class VoiceSampleQueue: @unchecked Sendable {
             let end = AVAudioTime.seconds(forHostTime:stamp.hostTime)
                 + Double(raw.frameLength) / raw.format.sampleRate
             if end.isFinite, end > 0, abs(end - packet.time) <= 2 {
-                packet.time = min(packet.time, end)
+                packet.time = min(packet.time, end - converter.outputLag)
             }
         }
         if !packet.data.isEmpty { pending.append(packet) }

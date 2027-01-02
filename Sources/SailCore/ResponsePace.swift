@@ -98,12 +98,17 @@ struct SocketHealth {
     }
     func usable(at time:Instant = .now) -> Bool { retryAt.map { time >= $0 } ?? true }
     func shouldOpen(lastFailure:Instant?, at time:Instant = .now) -> Bool {
-        guard usable(at:time) else { return false }
-        guard let failure = lastFailure else { return true }
+        reopeningDelay(lastFailure:lastFailure,at:time) == .zero
+    }
+    /// Both an idle reconnect and an arriving request observe the same
+    /// deadline. A circuit breaker never schedules another idle attempt.
+    func reopeningDelay(lastFailure:Instant?, at time:Instant = .now) -> Duration? {
+        guard usable(at:time) else { return nil }
+        guard let failure = lastFailure else { return .zero }
         // Only the socket is suspended. An authorized new request can
         // proceed over standalone HTTP without waiting for the next probe.
         let initial = min(.seconds(1), max(.milliseconds(200), (roundTrip ?? .milliseconds(500)) * 2))
         let wait = strikes > 1 ? .seconds(1) + initial * 4 : initial
-        return failure.duration(to:time) >= wait
+        return max(.zero,time.duration(to:failure + wait))
     }
 }

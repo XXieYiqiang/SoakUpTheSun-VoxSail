@@ -12,16 +12,16 @@ import SailCore
     let bounds:CGRect
     let page:Int
     let count:Int
-    private let insertion:@MainActor () -> Resolution
+    private let inspect:@MainActor (Focus,CGRect) -> Resolution
 
     enum Resolution:String {
         case host, suggestion, display, application, field, protectedInput, geometry, window, page
-        case missingField, missingWindow, missingPage, inaccessible, modal, textLength, selection
+        case missingField, missingWindow, missingPage, inaccessible, layoutPending, modal, textLength, selection
 
         var verified:Bool { self == .host || self == .suggestion }
         var transient:Bool {
             switch self {
-            case .missingField, .missingWindow, .missingPage, .inaccessible: return true
+            case .missingField, .missingWindow, .missingPage, .inaccessible, .layoutPending: return true
             default: return false
             }
         }
@@ -29,7 +29,7 @@ import SailCore
 
     // A completion list may already be visible when typing starts.
     // Bind the keyboard window before recording the write. The list may
-    // change height or disappear after Return, the host must not move.
+    // change height or disappear. The keyboard owner must stay the same.
     private static func parent(of front:Focus, in windows:[SystemView.VisibleWindow]) -> SystemView.VisibleWindow? {
         guard front.process > 0, front.window != 0, front.launched != nil, front.textFocus == true,
               !front.secure, !front.isDesktop, front.field?.isEmpty == false,
@@ -70,6 +70,16 @@ import SailCore
 
     init?(write:UUID, in scene:Snapshot, overlay:UInt32?, units:Int,
           insertion:@escaping @MainActor () -> Resolution) {
+        // An identity-free cursor callback cannot vouch for a relocated field.
+        let original = scene.focus, bounds = scene.windowBounds
+        self.init(write:write,in:scene,overlay:overlay,units:units,inspect:{ focus,rect in
+            guard focus == original, rect == bounds else { return .geometry }
+            return insertion()
+        })
+    }
+
+    init?(write:UUID, in scene:Snapshot, overlay:UInt32?, units:Int,
+          inspect:@escaping @MainActor (Focus,CGRect) -> Resolution) {
         let f = scene.focus
         guard f.process > 0, f.launched != nil, f.window != 0, overlay != 0, overlay != f.window,
               !f.isDesktop, !f.secure, f.textFocus == true, f.field?.isEmpty == false,
@@ -83,10 +93,17 @@ import SailCore
         bounds = window
         page = title
         count = units
-        self.insertion = insertion
+        self.inspect = inspect
     }
 
-    func resolve(_ front:Focus, windows:[SystemView.VisibleWindow], display:UInt32?) -> Resolution {
+    func covers(_ focus:Focus) -> Bool {
+        focus.sameWindow(as:owner) && !focus.secure && focus.field == owner.field && focus.textFocus == true
+    }
+
+    /// Report the current measured frame. The original rectangle must not be
+    /// substituted for a new one in visual, pointer or OCR checks.
+    func resolve(_ front:Focus, windows:[SystemView.VisibleWindow], display:UInt32?,
+                 measured:((Focus,CGRect) -> Void)? = nil) -> Resolution {
         guard display == monitor.id else { return .display }
         guard !front.secure else { return .protectedInput }
         guard front.process == owner.process, front.bundle == owner.bundle,
@@ -94,10 +111,9 @@ import SailCore
         guard front.window != 0 else { return .missingWindow }
         guard front.field != nil, front.textFocus != nil else { return .missingField }
         guard front.field == owner.field, front.textFocus == true else { return .field }
-        guard case .bounds = front.editorArea else { return .missingField }
+        guard case .bounds(let field) = front.editorArea, !field.isEmpty else { return .missingField }
         var candidate = front
         candidate.window = owner.window
-        guard candidate == owner else { return .geometry }
         let same = front.window == owner.window
         let host: SystemView.VisibleWindow
         if same {
@@ -109,11 +125,12 @@ import SailCore
             host = parent
         }
         guard host.id == owner.window else { return .window }
-        guard host.bounds == bounds else { return .geometry }
+        guard host.bounds.contains(field), monitor.bounds.contains(field) else { return .geometry }
         guard let title = SystemView.browserTitleID(of:owner,in:windows) else { return .missingPage }
         guard title == page else { return .page }
-        let result = insertion()
+        let result = inspect(candidate,host.bounds)
         guard result == .host else { return result }
+        measured?(candidate,host.bounds)
         return same ? .host : .suggestion
     }
 
@@ -124,14 +141,16 @@ import SailCore
     func permits(_ action:SailAction, in frame:Snapshot, moment:InputMoment?,
                  read: (String) -> EntryEvidence) -> Bool {
         guard case .key(let key) = action, key.key == "return", key.modifiers.isEmpty,
-              frame.monitor == monitor, frame.windowBounds == bounds, frame.focus == owner,
+              frame.monitor == monitor, covers(frame.focus),
+              frame.editorWrite == nil || frame.editorWrite == version,
+              (frame.windowBounds == bounds && frame.focus == owner) || frame.confirmsWrite(version,from:owner),
               frame.browserTitleID == page, moment?.entryVersion == version,
               let value = moment?.submittingEntry, value.utf16.count == count else { return false }
         switch read(value) {
         case .exact: return true
         case .unavailable:
             // Only the mandatory, fresh preflight can supply an OCR fallback.
-            return owner.editorArea.containsDraft(value,on:monitor,words:frame.words)
+            return frame.focus.editorArea.containsDraft(value,on:monitor,words:frame.words)
         default: return false
         }
     }

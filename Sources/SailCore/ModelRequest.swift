@@ -14,6 +14,7 @@ struct ModelPacket: Sendable {
     var candidates: Int?
     var verifyingPrior = false
     var verifyingCorrection = false
+    var pendingEntry:Int?
     var workspace: WorkspaceTools = []
     var otherWindow: UInt32?
     var preparedID: UUID?
@@ -31,7 +32,7 @@ struct ModelPacket: Sendable {
         if openTask {
             var result = Proposal([])
             result.openReading = try OpenTaskReading.decode(text,candidates:candidates,verifying:verifyingPrior,
-                                                            correcting:verifyingCorrection)
+                                                            correcting:verifyingCorrection,pendingEntry:pendingEntry)
             return result
         }
         if let controls { return try controls.decode(text) }
@@ -58,6 +59,25 @@ extension Proposal {
             }
         }
     }
+    // Only determines whether page-wide OCR is an input to this plan.
+    // The typed value, admission, empty editor and any following Return
+    // are verified at dispatch just as for a fully labelled frame.
+    func literalEntry(in source:String) -> Bool {
+        guard instructions.count == 1 || (sequence && instructions.count == 2),
+              case .direct(let first) = instructions.first, case .text(let value) = first.action,
+              !value.isEmpty, !value.contains(where:{ $0.isNewline || $0 == "\t" }),
+              !Boundary.sensitive(value), Data(source.utf8).range(of:Data(value.utf8)) != nil,
+              instructions.allSatisfy({ instruction in
+                  guard case .direct(let item) = instruction else { return false }
+                  return item.target == nil && !item.needsPermission && item.replyPin == nil &&
+                      !item.requiresMenuPress && !item.requiresNativePress && item.destinationWindow == nil &&
+                      item.browserNavigation == nil && !item.reuseLinkTab
+              }) else { return false }
+        if instructions.count == 1 { return true }
+        guard case .direct(let last) = instructions.last, case .key(let key) = last.action else { return false }
+        return key.description == "return"
+    }
+
     var isPlainCoordinateClick: Bool {
         guard !sequence, instructions.count == 1, case .direct(let item) = instructions.first,
               case .click(_, let kind) = item.action, kind == .single || kind == .double else { return false }
@@ -80,6 +100,7 @@ enum ModelRequest {
         let checking = context?.markReview
         let inspecting = context?.verifyReceiptOnly == true || context?.trip.inspectionOnly == true || checking != nil
         let review = context?.openSpeech
+        let pendingEntry = context.flatMap { $0.assignment?.pendingEntry(in:$0.scene) }
         if let review {
             guard let context, settings.privateSession, context.directOperation, context.duringSpeech,
                   !inspecting, context.stepStream == nil, context.preparedSteps == nil,
@@ -461,6 +482,10 @@ enum ModelRequest {
             if let assignment = context?.assignment {
                 data["candidates"] = assignment.candidates.map(\.payload)
                 instruction += "\n" + OpenTaskReading.assignmentGuide
+                if let pendingEntry {
+                    data["activeEntry"] = pendingEntry
+                    instruction += "\nactiveEntry 是原窗口仍有输入焦点且未提交的候选编号。仅当本轮明确要求执行当前可见的普通检索、查询词和归属完全一致时，可直接提议 gesture=submit_entry，candidate 必须为该编号，relation=extend，complete=true，route=automatic，planFirst=false，x、y、lines 为 0。不得重输或修改内容。发送、付款、账号、隐私、表单、存在歧义或改口时禁用。"
+                }
                 if assignment.request.purpose == .repair {
                     instruction += "\n原动作已中断。只有明确更正了一个已有任务且新要求完整时选 correct，否则选 incomplete 或 aside。gesture 必须为 none。"
                 }
@@ -616,7 +641,8 @@ enum ModelRequest {
                 body["max_tokens"] = 64
             } else if review != nil {
                 body["response_format"] = OpenTaskReading.format(assignment:context.assignment != nil,
-                    verifying:context.assignment?.requiresReview == true,correcting:context.assignment?.request.correctionStart != nil)
+                    verifying:context.assignment?.requiresReview == true,correcting:context.assignment?.request.correctionStart != nil,
+                    pendingEntry:pendingEntry != nil)
                 body["max_tokens"] = 192
             } else if context.trip.planFirst, position == nil, !images.isEmpty { body["plan_first"] = true }
         }
@@ -631,7 +657,8 @@ enum ModelRequest {
                            scanFrames:context?.scanReview == nil ? nil : images.count,
                            openTask:review != nil, candidates:context?.assignment?.candidates.count,
                            verifyingPrior:context?.assignment?.requiresReview == true,
-                           verifyingCorrection:context?.assignment?.request.correctionStart != nil, workspace:workspace,
+                           verifyingCorrection:context?.assignment?.request.correctionStart != nil,
+                           pendingEntry:pendingEntry, workspace:workspace,
                            otherWindow:workspace.contains(.sibling) ? context?.scene.otherWindow : nil, preparedID:preparedID)
     }
 
@@ -1351,14 +1378,18 @@ extension ModelPlanner {
 extension ModelPlanner {
     /// Identify capabilities that need no screenshots or cross-app key events.
     public func interpret(_ words: String, preferred: BrowserSearch.Provider = .bing, launchOnly: Bool = false, current: Trip? = nil) async throws -> LocalIntent {
+        try await interpret(words,preferred:preferred,launchOnly:launchOnly,current:current,activation:nil)
+    }
+    func interpret(_ words:String, preferred:BrowserSearch.Provider, launchOnly:Bool = false, current:Trip?,
+                   activation:LocalIntent.Activation?) async throws -> LocalIntent {
         guard isPrivateSession else { return try await inferIntent(words,preferred:preferred,launchOnly:launchOnly) }
         let id = UUID()
         let work = Task { @MainActor in
-            let early = try await forecast.takeIntent(words,provider:preferred,current:current,
-                                                      launchOnly:launchOnly,planner:self)
+            let early = activation == nil ? try await forecast.takeIntent(words,provider:preferred,current:current,
+                                                                           launchOnly:launchOnly,planner:self) : nil
             try Task.checkCancellation()
             if let early { return launchOnly && early.isSearch ? .screen : early }
-            return try await inferIntent(words,preferred:preferred,launchOnly:launchOnly,current:current)
+            return try await inferIntent(words,preferred:preferred,launchOnly:launchOnly,current:current,activation:activation)
         }
         quickPlans[id] = work
         defer { quickPlans.removeValue(forKey:id) }
@@ -1487,7 +1518,8 @@ extension ModelPlanner {
         return try await service.fetch(request,api:.chat) { _ in }
     }
 
-    func inferIntent(_ words: String, preferred: BrowserSearch.Provider, launchOnly: Bool = false, current: Trip? = nil) async throws -> LocalIntent {
+    func inferIntent(_ words: String, preferred: BrowserSearch.Provider, launchOnly: Bool = false, current: Trip? = nil,
+                     activation:LocalIntent.Activation? = nil) async throws -> LocalIntent {
         guard settings.enabled, settings.controlledTransport else {
             throw SailError("请先启用规划会话来理解指令。")
         }
@@ -1501,13 +1533,13 @@ extension ModelPlanner {
             if let current, !current.steps.isEmpty { recent.record(current,status:"执行中") }
             history = recent.snapshot(focusing:words).forPlanning(goal:words)
         } else { history = nil }
-        request.httpBody = try LocalIntent.request(words, history:history, launchOnly:launchOnly)
+        request.httpBody = try LocalIntent.request(words,history:history,launchOnly:launchOnly,activation:activation)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         try Task.checkCancellation()
         let answer = try await requestTool(request)
         try Task.checkCancellation()
         let proposed = LocalIntent.decode(answer.content,source:words,preferred:preferred,
-                                          modelDirected:isPrivateSession && current?.voiceView != nil)
+                                          modelDirected:isPrivateSession && current?.voiceView != nil,activation:activation)
         return launchOnly && proposed.isSearch ? .screen : proposed
     }
 }

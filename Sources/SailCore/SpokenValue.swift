@@ -77,7 +77,9 @@ struct PriorUtterance:Equatable, Sendable {
     let words:String
     let correction:String
 
-    func contains(_ value:String) -> Bool {
+    func contains(_ value:String) -> Bool { Self.contains(value,in:words) }
+
+    static func contains(_ value:String, in words:String) -> Bool {
         !value.trimmed.isEmpty && value.utf8.count <= 1024 &&
             value.rangeOfCharacter(from:.controlCharacters.union(.newlines)) == nil &&
             !Boundary.sensitive(value) && !ConversationHistory.privateContent(value) &&

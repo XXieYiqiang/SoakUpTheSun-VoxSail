@@ -3,10 +3,10 @@ import Foundation
 /// Keep the recording clock separate from packet arrival. A punctuation-only
 /// packet can acknowledge silence already spent on the same spelling, but a
 /// burst of delayed packets cannot manufacture that silence.
-struct SpeechCadence {
+package struct SpeechCadence {
     // Upper bound for unkeyed speech. A late keyed score retains its own
     // source and is governed separately by the conversation lifetime.
-    static let associationLimit = Duration.milliseconds(2500)
+    package static let associationLimit = Duration.milliseconds(2500)
     private var intervals = [Int]()
     private var voice: (end: Int, arrival: ContinuousClock.Instant)?
     private var silence = Duration.zero

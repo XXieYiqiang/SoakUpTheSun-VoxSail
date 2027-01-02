@@ -593,8 +593,10 @@ extension AccessibilityProbe {
         private let original: AXUIElement
         private let application: NSRunningApplication
         private let identity: Focus
+        private let initialBounds: CGRect
+        private let editor: AXUIElement?
 
-        init?(focus: Focus, bounds: CGRect, owner: NSRunningApplication) {
+        init?(focus: Focus, bounds: CGRect, owner: NSRunningApplication, trackEditor:Bool = false) {
             guard !owner.isTerminated, owner.processIdentifier == focus.process,
                 owner.launchDate == focus.launched, owner.bundleIdentifier == focus.bundle,
                 let front = Self.frontWindow(focus.process), Self.belongs(front, to: focus.process, bounds: bounds)
@@ -602,6 +604,27 @@ extension AccessibilityProbe {
             original = front
             application = owner
             identity = focus
+            initialBounds = bounds
+            editor = trackEditor ? Self.focusedEditor(focus,window:front) : nil
+        }
+        // Retain the actual object before typing. Its geometry can change as
+        // the browser lays out completions. Neither geometry nor a hash alone
+        // is evidence that a different object may receive the pending key.
+        private static func focusedEditor(_ focus:Focus, window:AXUIElement) -> AXUIElement? {
+            guard !focus.secure, !IsSecureEventInputEnabled(), focus.textFocus == true,
+                  !Boundary.restricted(focus.bundle), BrowserNavigation.supports(focus.bundle)
+            else { return nil }
+            let app = AXUIElementCreateApplication(focus.process)
+            AXUIElementSetMessagingTimeout(app,0.055)
+            guard let value = attribute(app,kAXFocusedUIElementAttribute),
+                  CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+            let element = value as! AXUIElement
+            AXUIElementSetMessagingTimeout(element,0.055)
+            guard let role = attribute(element,kAXRoleAttribute) as? String,
+                  focus.field == "\(role)-\(CFHash(element))",
+                  let parent = attribute(element,kAXWindowAttribute),
+                  CFGetTypeID(parent) == AXUIElementGetTypeID(), CFEqual(parent,window) else { return nil }
+            return element
         }
         static func focusedBounds(_ pid: pid_t) -> CGRect? {
             guard let window = frontWindow(pid) else { return nil }
@@ -648,7 +671,13 @@ extension AccessibilityProbe {
         func ownsInsertionPoint(in bounds:CGRect, units:Int) -> Bool {
             insertionPoint(in:bounds,units:units) == .host
         }
-        func insertionPoint(in bounds:CGRect, units:Int) -> EditorOverlay.Resolution {
+        func insertionPoint(in bounds:CGRect, units:Int, observed:Focus? = nil) -> EditorOverlay.Resolution {
+            let current = observed ?? identity
+            guard current.sameWindow(as:identity), current.field == identity.field,
+                  !current.secure, current.textFocus == true else { return .field }
+            if editor == nil && (current.editorArea != identity.editorArea || initialBounds != bounds) {
+                return .geometry
+            }
             guard units >= 0, !IsSecureEventInputEnabled() else { return .protectedInput }
             guard SystemView.external == application else { return .application }
             guard verifies(identity,bounds:bounds), isFront() else { return .missingWindow }
@@ -660,6 +689,7 @@ extension AccessibilityProbe {
                   CFGetTypeID(raw) == AXUIElementGetTypeID() else { return .missingField }
             let field = raw as! AXUIElement
             AXUIElementSetMessagingTimeout(field,0.055)
+            if let editor, !CFEqual(field,editor) { return .field }
             let keys = [kAXRoleAttribute,kAXSubroleAttribute,"AXProtectedContent",kAXPositionAttribute,
                         kAXSizeAttribute,kAXEnabledAttribute,kAXWindowAttribute,
                         kAXNumberOfCharactersAttribute,kAXSelectedTextRangeAttribute]
@@ -670,8 +700,9 @@ extension AccessibilityProbe {
                   let row = values as? [AnyObject], row.count == keys.count,
                   let p = decodeProfile(Array(row.prefix(5))) else { return .inaccessible }
             guard !p.secure else { return .protectedInput }
-            guard p.area == identity.editorArea, [kAXTextFieldRole,kAXComboBoxRole].contains(p.role),
+            guard [kAXTextFieldRole,kAXComboBoxRole].contains(p.role),
                   identity.field == "\(p.role)-\(CFHash(field))", row[5] as? Bool == true else { return .field }
+            guard p.area == current.editorArea else { return .layoutPending }
             guard CFGetTypeID(row[6]) == AXUIElementGetTypeID(), CFEqual(row[6],original) else { return .window }
             guard let size = row[7] as? NSNumber, CFGetTypeID(size) == CFNumberGetTypeID(),
                   CFGetTypeID(row[8]) == AXValueGetTypeID() else { return .inaccessible }

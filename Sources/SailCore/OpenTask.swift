@@ -49,8 +49,10 @@ package struct OpenTaskReading: Sendable, Equatable {
     }
     var replacementQuote: String?
     var unchangedText:String?
+    var submitEntry = false
     static let assignmentGuide = """
-    本轮新增要求只有 openSpeech.transcript 来自用户。candidates 仅为本次通话的短期事实，顺序从 1 开始。若是可独立成立的新要求，选 separate 且 candidate 为 0。extend、correct、duplicate 必须选择唯一匹配的候选。不得猜测指代，无法确认归属选 incomplete，旁白和撤回选 aside，这两项 candidate 为 0。没有候选时也可根据当前画面理解完整、独立的命令。complete 只表示首步的对象和参数已经完整。仅在 separate 或 extend、complete 为真、没有未决操作且无需推理时可同时提出一个明确可见目标的单击或滚动。严格禁止重复操作、提交、支付、删除和授权。其余 gesture 为 none。不得执行旧任务中的待办。
+    本轮新增要求只有 openSpeech.transcript 来自用户。candidates 是本通话的短期事实，顺序从 1 开始。能独立成立的新要求选 separate，candidate 为 0。extend、correct、duplicate 必须选择唯一匹配的候选。无法确认归属选 incomplete，旁白和撤回选 aside，这两项 candidate 为 0。没有候选时也可根据画面理解完整独立的命令。complete 只表示首步的对象和参数完整。
+    结合执行事实理解省略。entryState 为 written 表示只写入、未提交。若本轮明确要求完成该步，选 extend。submitted 已确认提交，unconfirmed 为已发待查。对已发动作的复述或催促选 duplicate，绝不重发。任务失败不代表每一步都没做。仅 separate 或 extend、complete 为真、没有未决操作且无需推理时可同时提出一个可见目标的单击或滚动。禁止用点击或滚动提交、支付、删除或授权。不得自行执行旧待办。
     """
 
     static let guide = """
@@ -105,13 +107,14 @@ package struct OpenTaskReading: Sendable, Equatable {
     }
     static var format: [String:Any] { format(assignment:false) }
     static func format(assignment:Bool, verifying:Bool = false, correcting:Bool = false,
-                       checkingInput:Bool = false) -> [String:Any] {
+                       checkingInput:Bool = false, pendingEntry:Bool = false) -> [String:Any] {
         typealias Map = [String:Any]
         var fields: Map = [
             "relation":["type":"string","enum":Relation.allCases.filter { !assignment || $0 != .unaffected }.map(\.rawValue)] as Map,
             "planFirst":["type":"boolean"],
             "route":["type":"string","enum":PlanningRoute.allCases.map(\.rawValue)] as Map,
-            "gesture":["type":"string","enum":["none","click",PlannerCapabilities.wheelUp.name,PlannerCapabilities.wheelDown.name]] as Map,
+            "gesture":["type":"string","enum":["none","click",PlannerCapabilities.wheelUp.name,PlannerCapabilities.wheelDown.name] +
+                (assignment && pendingEntry && !verifying && !correcting ? ["submit_entry"] : [])] as Map,
             "x":["type":"integer"], "y":["type":"integer"], "lines":["type":"integer","minimum":0,"maximum":12] as Map
         ]
         if assignment {
@@ -131,7 +134,7 @@ package struct OpenTaskReading: Sendable, Equatable {
     }
 
     static func decode(_ text:String, candidates:Int? = nil, verifying:Bool = false, correcting:Bool = false,
-                       checkingInput:Bool = false) throws -> Self {
+                       checkingInput:Bool = false, pendingEntry:Int? = nil) throws -> Self {
         let data = Data(text.utf8)
         let invalid = ProposalError("未获得可用的任务补充判断。")
         guard data.count <= 2048 else { throw invalid }
@@ -169,7 +172,12 @@ package struct OpenTaskReading: Sendable, Equatable {
         let x = try row.number("x"), y = try row.number("y"), lines = try row.number("lines")
         guard (0...1000).contains(x), (0...1000).contains(y), (0...12).contains(lines) else { throw invalid }
         var gesture:Instruction?
-        if op == "none" {
+        if op == "submit_entry" {
+            guard let pendingEntry, candidate == pendingEntry, pendingEntry > 0,
+                  !verifying, !correcting, !checkingInput, relation == .extend, complete == true,
+                  !think, x == 0, y == 0, lines == 0,
+                  try row.string("route") == PlanningRoute.automatic.rawValue else { throw invalid }
+        } else if op == "none" {
             guard x == 0, y == 0, lines == 0 else { throw invalid }
         } else {
             let wheel = op == PlannerCapabilities.wheelUp.name || op == PlannerCapabilities.wheelDown.name
@@ -207,7 +215,8 @@ package struct OpenTaskReading: Sendable, Equatable {
             }
         }
         return Self(relation:relation,planFirst:think,gesture:gesture,route:route,candidate:candidate,
-                    complete:complete,confirmsPriorResult:confirms,replacementQuote:quote,unchangedText:unchanged)
+                    complete:complete,confirmsPriorResult:confirms,replacementQuote:quote,unchangedText:unchanged,
+                    submitEntry:op == "submit_entry")
     }
 }
 

@@ -192,6 +192,19 @@ public enum DuplexStatus: Sendable {
     public var localInputStatus: ((VoiceLog.InputStatus, Int) -> Void)?
     @Published public private(set) var microphoneHint: String?
     @Published public private(set) var captionsOnly = false
+    private func refreshMicrophoneHint() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let missing:LiveInputTiming.Uncaptioned?
+        #if VOX_RTC && canImport(VoxRTC)
+        if let nativePump { missing = nativePump.timing.uncaptioned(since:lastCaptionUptime,now:now) }
+        else { missing = inputTiming.uncaptioned(since:lastCaptionUptime,now:now) }
+        #else
+        missing = inputTiming.uncaptioned(since:lastCaptionUptime,now:now)
+        #endif
+        let hint = microphoneCheck.hint?.rawValue ??
+            (missing == nil ? nil : "检测到声音，暂未收到转写。可以继续说或重复刚才的要求。")
+        if microphoneHint != hint { microphoneHint = hint }
+    }
     private func receivedWords() {
         microphoneCheck.wordsArrived()
         if microphoneHint != nil { microphoneHint = nil }
@@ -405,9 +418,10 @@ public enum DuplexStatus: Sendable {
             do {
                 try check(run)
                 let initial = MediaPeer()
-                peer = initial
                 let selected = transport.selected(operating: operating, video: screen != nil, omni: api.wire == .omni)
-                let key = try await measureLink(.callPreparation, run:run) {
+                let options = ChannelOptions(screen:screen,policy:policy,microphone:microphoneID,classify:classify,
+                                             api:api,transport:selected,credential:credential)
+                let (key, offer) = try await measureLink(.callPreparation, run:run) {
                     guard LocalCallClock.valid(duration) else { throw SailError("通话时长无效。") }
                     try await self.measureLink(.callPermissions, run:run) {
                         guard screen == nil || SystemView.canReadScreen() else { throw SailError("请先开启屏幕录制权限。") }
@@ -415,7 +429,9 @@ public enum DuplexStatus: Sendable {
                         _ = try Microphone.selection(microphoneID)
                     }
                     try self.check(run)
-                    if selected == .system { initial.prepareSystemPage() }
+                    // Overlap local SDP and codec preparation with Keychain.
+                    // The child cannot start a remote session or capture media.
+                    async let local = self.localOffer(options,run:run,adapter:initial)
                     let key = try await self.measureLink(.callCredentials, run:run) { try await credential() }
                     try SpeechChannel.validateKey(key)
                     try self.check(run)
@@ -432,15 +448,13 @@ public enum DuplexStatus: Sendable {
                     try await prepare()
                     try self.check(run)
                     if !self.operating { try self.validateTarget(screen) }
-                    return key
+                    self.sessionPlanner?.prepareSpeechTransport()
+                    return try await (key, local)
                 }
                 try check(run)
-                let options = ChannelOptions(screen:screen,policy:policy,microphone:microphoneID,classify:classify,
-                                             api:api,transport:selected,credential:credential)
                 recovery = LiveRecovery()
                 if operating && api.wire == .live { channel = options }
-                sessionPlanner?.prepareSpeechTransport()
-                try await join(options,key:key,run:run,reconnecting:false,adapter:initial)
+                try await join(options,key:key,offer:offer,run:run,reconnecting:false,adapter:initial)
                 try check(run)
                 guard let adapter = peer else { throw MediaDrop.peer }
                 try beginMicrophone(adapter,id:microphoneID,run:run)
@@ -483,8 +497,8 @@ public enum DuplexStatus: Sendable {
         return result
     }
 
-    private func join(_ options:ChannelOptions,key:String,run:UUID,reconnecting:Bool,adapter:MediaPeer) async throws {
-        let screen = options.screen, api = options.api
+    private func localOffer(_ options:ChannelOptions,run:UUID,adapter:MediaPeer) async throws -> String {
+        try check(run)
         peer = adapter
         failedPeer = false
         adapter.event = { [weak self,weak adapter] packet in
@@ -496,20 +510,25 @@ public enum DuplexStatus: Sendable {
             if state == .connecting { failedPeer = true; return }
             lostMedia(adapter,run:run,reason:reason)
         }
+        return try await measureLink(.liveOffer, run:run) {
+            try await adapter.offer(testOnly:false,withVideo:options.screen != nil,operating:operating,
+                                    omni:options.api.wire == .omni,preferred:options.transport,request:run)
+        }
+    }
+
+    private func join(_ options:ChannelOptions,key:String,offer:String,run:UUID,reconnecting:Bool,
+                      adapter:MediaPeer) async throws {
+        let screen = options.screen, api = options.api
         func valid() throws {
             try check(run)
             guard peer === adapter, !failedPeer else { throw MediaDrop.peer }
         }
-        // Negotiate without a microphone source. A capture lease belongs
-        // only to the acknowledged peer, even when reconnecting.
-        notice = reconnecting ? "连接中断，正在恢复…" : "建立加密媒体通道，尚未收音…"
-        onChange?()
+        // Permission and peer ownership may have changed during either
+        // branch of preparation. Only this generation can send its SDP.
         try valid()
-        let offer = try await measureLink(.liveOffer, run: run) {
-            try await adapter.offer(testOnly:false,withVideo:screen != nil,operating:operating,omni:api.wire == .omni,
-                                    preferred:options.transport, request:run)
+        guard VoiceInput.micStatus == .authorized, screen == nil || SystemView.canReadScreen() else {
+            throw SailError("共享权限已变更。")
         }
-        try valid()
         LatencyTrace.record(.mediaPath, outcome:.started, request:run, kind:adapter.path.kind)
         if !operating { try validateTarget(screen) }
         _ = try Microphone.selection(options.microphone)
@@ -672,11 +691,13 @@ public enum DuplexStatus: Sendable {
                     try check(run)
                     try validateTarget(display)
                     _ = try Microphone.selection(channel.microphone)
+                    let next = MediaPeer()
+                    async let offer = localOffer(channel,run:run,adapter:next)
                     let key = try await channel.credential()
                     try check(run)
                     try SpeechChannel.validateKey(key)
                     sessionPlanner?.prepareSpeechTransport()
-                    try await join(channel,key:key,run:run,reconnecting:true,adapter:MediaPeer())
+                    try await join(channel,key:key,offer:offer,run:run,reconnecting:true,adapter:next)
                     try check(run)
                     guard let adapter = peer else { throw MediaDrop.peer }
                     try beginMicrophone(adapter,id:channel.microphone,run:run)
@@ -889,7 +910,6 @@ public enum DuplexStatus: Sendable {
             // The raw bytes stay in the stream for the next real delta.
             if turn == speechTurn, stream?.trailingSeparator == true,
                conversation?.hasAdmission == true, conversation?.awaitingDecision == false {
-                receivedWords()
                 feedback.heard(turn,text:text,fromMac:false,final:false)
                 forward(.heard(turn,text,final:false),notify:false)
                 return
@@ -1937,8 +1957,7 @@ public enum DuplexStatus: Sendable {
                         if stable { recovery.deviceStable() }
                         prepareAtOnset()
                         microphoneCheck.record(peak:peak,frames:frames)
-                        let hint = microphoneCheck.hint?.rawValue
-                        if microphoneHint != hint { microphoneHint = hint }
+                        refreshMicrophoneHint()
                         let level = min(1,Double(peak)/10000)
                         if level != inputLevel { inputLevel = level }
                     case .failure(let error):
@@ -2013,8 +2032,7 @@ public enum DuplexStatus: Sendable {
                         if operating {
                             let peak = DuplexInputCheck.peak(packet)
                             microphoneCheck.record(peak:peak,frames:packet.count / MemoryLayout<Int16>.size)
-                            let hint = microphoneCheck.hint?.rawValue
-                            if microphoneHint != hint { microphoneHint = hint }
+                            refreshMicrophoneHint()
                             if now >= nextMeter {
                                 nextMeter = now + 0.06
                                 let level = min(1,Double(peak)/10000)
@@ -2037,7 +2055,7 @@ public enum DuplexStatus: Sendable {
                             if queue.count > 0 { wake.yield(()); break }
                         } catch {
                             guard !Task.isCancelled, micEpoch == epoch else { return }
-                            lostMedia(link,run:run,reason:"麦克风通道已断开。")
+                            lostMedia(link,run:run,reason:"麦克风通道已断开。",interruptedAudio:true)
                             return
                         }
                     }

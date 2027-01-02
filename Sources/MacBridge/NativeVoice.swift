@@ -90,6 +90,9 @@ final class NativeVoiceTiming: @unchecked Sendable {
         lock.withLock { measure.ongoing(at:now) }
     }
     var latestOnset:TimeInterval? { lock.withLock { measure.latestOnset } }
+    func uncaptioned(since caption:TimeInterval?, now:TimeInterval) -> LiveInputTiming.Uncaptioned? {
+        lock.withLock { measure.uncaptioned(since:caption,now:now) }
+    }
     func settledRun(now:TimeInterval) -> TimeInterval? {
         lock.withLock { measure.settledRun(now:now) }
     }

@@ -104,7 +104,7 @@ import SailCore
         return app
     }
 
-    static func browse(_ url: URL, with preferred: BrowserSearch.Browser) async throws {
+    static func browse(_ url: URL, with preferred: BrowserSearch.Browser) async throws -> NSRunningApplication {
         let browser = try resolve(preferred.name)
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
@@ -116,6 +116,7 @@ import SailCore
         // Once handed to the browser, never retry this request on a focus timeout.
         try Task.checkCancellation()
         try await waitForFront(app)
+        return app
     }
 
     static func waitForFront(_ app: NSRunningApplication) async throws {
@@ -386,7 +387,22 @@ import SailCore
         }
     }
     public var inputIsHeld: Bool { driver.sustained }
-    public func releaseInputs() {
+    public func releaseInputs() { releaseDriver(keepingWrite:nil) }
+
+    package func releaseInputs(keepingWrite version:UUID) {
+        // At handoff the previous worker can already be inactive. Only the
+        // same operating call can retain evidence. Sending a key still
+        // requires a live worker and a new target check.
+        guard let call = mediaSource, call.state == .sharing, call.operating,
+              let screen = sharedDisplay, screen == call.monitor, screen == reader.editorOverlay?.monitor,
+              hardwareIsIdle, !IsSecureEventInputEnabled() else {
+            releaseDriver(keepingWrite:nil)
+            return
+        }
+        releaseDriver(keepingWrite:version)
+    }
+
+    private func releaseDriver(keepingWrite version:UUID?) {
         idleSample = nil
         lastOpening = nil
         let wasHeld = driver.sustained
@@ -394,7 +410,7 @@ import SailCore
         beforeValidation = nil
         // Cancel outstanding reads and discard all local caches even if no
         // key was pressed. Only a release changes the separate media feed.
-        reader.clear(physicalChange:wasHeld)
+        reader.clear(physicalChange:wasHeld,keepingWrite:version)
     }
 
     package func supportsWorkspace(_ command: WorkspaceCommand) -> Bool {
@@ -447,7 +463,20 @@ import SailCore
     public func perform(_ item: PlanItem, verified: Snapshot, progress: @escaping @MainActor (Int) -> Void) async throws
     {
         let previousEditor = reader.editorOverlay
-        reader.editorOverlay = nil
+        let moment = InputMoment.current
+        // A final preflight can fail before key-down. The receipt can
+        // still be rechecked on an explicit follow-up. Never restore a
+        // witness invalidated by a concurrent takeover, stop or new write.
+        let protectedWrite:UUID?
+        if case .key(let key) = item.action, key.description == "return" {
+            protectedWrite = moment?.entryVersion
+        } else { protectedWrite = nil }
+        if protectedWrite != previousEditor?.version { reader.editorOverlay = nil }
+        defer {
+            if let protectedWrite, moment?.first != nil, reader.editorOverlay?.version == protectedWrite {
+                reader.editorOverlay = nil
+            }
+        }
         idleSample = nil
         defer { reader.invalidatePlanningFrames() }
         lastOpening = nil
@@ -455,13 +484,13 @@ import SailCore
         try Boundary(reserved: reserved).validate(item.action)
         if case .visit(let site) = item.action {
             guard let page = BrowserDestination(page:site.url) else { throw SailError("无法核对指定的网址。") }
-            try await browse(page,with:.system,in:verified)
+            _ = try await browse(page,with:.system,in:verified)
             return
         }
         if case .webSearch(let query) = item.action {
             let destination = try BrowserDestination(search:query,locale:.current)
-            try await browse(destination,with:query.browser,in:verified)
-            if let browser = SystemView.external, let bundle = browser.bundleIdentifier,
+            let browser = try await browse(destination,with:query.browser,in:verified)
+            if let bundle = browser.bundleIdentifier,
                BrowserNavigation.supports(bundle), let moment = InputMoment.current {
                 let pid = browser.processIdentifier
                 moment.searchLanding = { [weak self] in
@@ -633,7 +662,7 @@ import SailCore
         if case .text(let value) = effective, automaticOperation(), sharedDisplay == monitor,
            expected.field != nil, expected.textFocus == true, expected.window != 0,
            let rect = verified.windowBounds, let owner = SystemView.foreground {
-            editorWindow = AccessibilityProbe.WindowWitness(focus:expected,bounds:rect,owner:owner)
+            editorWindow = AccessibilityProbe.WindowWitness(focus:expected,bounds:rect,owner:owner,trackEditor:true)
             if editorWindow != nil { typedUnits = value.map { String($0).utf16.count } }
         } else { editorWindow = nil }
         let native: InputDriver.NativeInput?
@@ -865,11 +894,11 @@ import SailCore
                 progress(count)
             })
         if case .text(let value) = effective, let editorWindow,
-           let rect = verified.windowBounds, let version = InputMoment.current?.entryVersion,
+           let version = InputMoment.current?.entryVersion,
            prefixUnits == value.utf16.count, sharedDisplay == monitor, automaticOperation(), hardwareIsIdle {
             let count = prefixUnits
             reader.editorOverlay = EditorOverlay(write:version,in:verified,overlay:typingOverlay,units:count,
-                insertion:{ editorWindow.insertionPoint(in:rect,units:count) })
+                inspect:{ current,rect in editorWindow.insertionPoint(in:rect,units:count,observed:current) })
         }
         if let opening {
             let start = ContinuousClock.now
@@ -987,24 +1016,24 @@ extension MacSurface: BrowserTabRouting {
     }
 
     private func browse(_ destination:BrowserDestination, with browser:BrowserSearch.Browser,
-                        in scene:Snapshot) async throws {
+                        in scene:Snapshot) async throws -> NSRunningApplication {
         let focus = scene.focus
         if automaticOperation(), readyForInput(), !driver.sustained,
            sharedDisplay == nil || sharedDisplay == scene.monitor,
            let bounds = scene.windowBounds, bounds.intersects(scene.monitor.bounds),
            BrowserNavigation.supports(focus.bundle), (browserIsFrontmost(browser) || destination.isDirectVisit),
-           SystemView.foreground?.processIdentifier == focus.process {
+           let owner = SystemView.foreground, owner.processIdentifier == focus.process {
             func current() -> Bool {
                 InputMoment.current?.currentAdmission != false && tabWindowIsCurrent(scene,bounds:bounds)
             }
             if try await BrowserTabs.reuse(destination,focus:focus,bounds:bounds,ready:current) {
-                return
+                return owner
             }
             try Task.checkCancellation()
             guard current() else { throw SailError("浏览器窗口已切换，未打开新页面。") }
         }
         // Hand off a destination, never type a query into an occupied tab.
-        try await Applications.browse(destination.url,with:browser)
+        return try await Applications.browse(destination.url,with:browser)
     }
 }
 

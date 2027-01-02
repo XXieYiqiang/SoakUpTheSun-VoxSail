@@ -210,7 +210,7 @@ public struct Boundary: Sendable {
         } else if current.focus.field != proposed.focus.field {
             throw refusal("focus","输入焦点已经改变，本步已取消。")
         } else if !current.acceptsInput(item, since: proposed, automaticEntry: automaticEntry) {
-            if exactEntry, current.sameEditor(as:proposed), case .key(let key) = item.action,
+            if exactEntry, current.sameWrittenEditor(as:proposed), case .key(let key) = item.action,
                key.description == "return", reviewedEntry != nil { return }
             if let reviewedEntry, reviewedEntry.fields.confirmsReturn(
                 item, after: reviewedEntry.input, from: proposed, in: current) { return }

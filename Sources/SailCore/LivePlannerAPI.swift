@@ -70,17 +70,23 @@ import Foundation
     private var failedAt: ContinuousClock.Instant?
     private var reconnect: Task<Void,Never>?
 
-    private func recoverTransport() {
+    private func recoverTransport(idle:Bool = false) {
         guard channel.keepForCall else { return }
-        failedAt = .now
-        guard reconnect == nil, prices.tuning.warmQuick == true else { return }
+        if !idle { failedAt = .now }
+        guard reconnect == nil, prices.tuning.warmQuick == true,
+              let delay = channel.health.reopeningDelay(lastFailure:channel.lastFailure) else { return }
+        // An idle replacement has no caller to drain. It only needs
+        // one wakeup after the transport's own backoff. No replay or
+        // generation request accompanies this handshake.
+        let waits:[Duration] = idle ? [delay] :
+            [max(delay,.milliseconds(250)),.milliseconds(750),.seconds(2)]
         reconnect = Task { @MainActor [weak self] in
             defer { if !Task.isCancelled { self?.reconnect = nil } }
             // Wait for cancellation to release the affected lane. Never
             // reset a connection in use or replay an earlier request.
-            for delay in [250,750,2000] {
-                do { try await Task.sleep(for:.milliseconds(delay)) } catch { return }
-                guard let self, channel.keepForCall, !channel.ready else { return }
+            for wait in waits {
+                do { try await Task.sleep(for:wait) } catch { return }
+                guard !Task.isCancelled, let self, channel.keepForCall, !channel.ready else { return }
                 prepareSpeechTransport()
                 if channel.ready { return }
             }
@@ -174,6 +180,7 @@ import Foundation
         channel.keepForCall = true
         guard prices.tuning.warmQuick == true, !channel.ready, channel.count == 0,
               activeVisual.isEmpty, meter.today.calls < prices.dailyLimit else { return }
+        channel.onIdleRetirement = { [weak self] in self?.recoverTransport(idle:true) }
         try? channel.open(ticket())
     }
 
@@ -185,6 +192,7 @@ import Foundation
         visualLatency = ResponsePace()
         activeVisual.removeAll()
         channel.keepForCall = false
+        channel.onIdleRetirement = nil
         channel.reset()
         branches.removeAll()
         planningRequests.cancelAll()

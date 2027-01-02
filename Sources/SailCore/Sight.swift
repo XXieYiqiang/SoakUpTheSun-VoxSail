@@ -116,6 +116,19 @@ public struct Snapshot: @unchecked Sendable {
     package var otherWindow: UInt32?
     /// Ephemeral equality witness for browser navigation. Never sent to a planner.
     package var browserTitleID: Int?
+    /// Present only when the same AX window, field and end-of-entry caret
+    /// were witnessed on both sides of this capture. Never sent to a model.
+    package var editorWrite: UUID?
+    package func confirmsWrite(_ version: UUID, from original: Focus) -> Bool {
+        guard editorWrite == version, browserTitleID != nil, focus.sameWindow(as:original),
+              focus.launched != nil, focus.window != 0, !focus.secure, !original.secure,
+              !focus.isDesktop, focus.textFocus == true, original.textFocus == true,
+              let field = focus.field, !field.isEmpty, original.field == field,
+              case .bounds(let area) = focus.editorArea, !area.isEmpty,
+              let windowBounds, windowBounds.contains(area), monitor.bounds.contains(area)
+        else { return false }
+        return true
+    }
     package var verifiedTabSet: BrowserTabRoster?
     // Per-observation proof. A plain OCR or metadata snapshot cannot carry
     // over a short-fragment decision from a previous capture.
@@ -160,6 +173,9 @@ public struct Snapshot: @unchecked Sendable {
                              words: labels, mouse: mouse, taken: taken, windowBounds: windowBounds)
         frame.otherWindow = otherWindow
         frame.browserTitleID = browserTitleID
+        // Labelling the same capture does not change its AX identity.
+        // This is not a value check: readback still runs before key-down.
+        frame.editorWrite = editorWrite
         return frame
     }
 
@@ -181,6 +197,21 @@ public struct Snapshot: @unchecked Sendable {
               focus.editorArea == old.focus.editorArea, !frame.isEmpty, monitor.bounds.contains(frame)
         else { return false }
         return true
+    }
+
+    /// A first post-write sample can contain a new layout. Match it to
+    /// the pre-write frame through the very write that just finished.
+    func witnessedWrite(_ version:UUID, since before:Snapshot) -> Bool {
+        taken > before.taken && monitor == before.monitor && monitors == before.monitors &&
+            browserTitleID == before.browserTitleID && confirmsWrite(version,from:before.focus)
+    }
+
+    /// Only for readback of a pending Return, never for reusing a pointer
+    /// position or typing into an editor after a change of layout.
+    func sameWrittenEditor(as old: Snapshot) -> Bool {
+        guard let version = editorWrite ?? old.editorWrite else { return sameEditor(as:old) }
+        return old.editorWrite == version && browserTitleID == old.browserTitleID &&
+            monitor == old.monitor && monitors == old.monitors && confirmsWrite(version,from:old.focus)
     }
 
     func stableEditor(for action: SailAction, since old: Snapshot) -> Bool {

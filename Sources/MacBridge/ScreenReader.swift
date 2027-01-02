@@ -271,35 +271,40 @@ struct ScreenScope:Equatable {
     private let media:Bool
     var editorOverlay:EditorOverlay?
     private func sample(display:UInt32?, browser:pid_t?) async throws
-        -> (focus:Focus,bounds:CGRect?,windows:[SystemView.VisibleWindow]) {
+        -> (focus:Focus,bounds:CGRect?,windows:[SystemView.VisibleWindow],write:UUID?) {
         let lease = editorOverlay?.version
         let raw = try await SystemView.sample(desktopOn:display,browser:browser)
-        guard !media, editorOverlay?.version == lease else { return raw }
+        let unbound = (raw.focus,raw.bounds,raw.windows,nil as UUID?)
+        guard !media, editorOverlay?.version == lease else { return unbound }
         guard let entry = editorOverlay else {
             guard let display, browser == raw.focus.process,
                   let target = EditorOverlay.initialTarget(raw.focus,windows:raw.windows,screen:CGDisplayBounds(display))
-            else { return raw }
-            return (target.focus,target.bounds,raw.windows)
+            else { return unbound }
+            return (target.focus,target.bounds,raw.windows,nil)
         }
         // A capture without a browser/display identity cannot authenticate
         // an editor. It also has no authority to discard another capture's write.
-        guard let browser, let display else { return raw }
+        guard let browser, let display else { return unbound }
         var current = raw
-        var result = entry.resolve(current.focus,windows:current.windows,display:display)
+        var measured:(Focus,CGRect)?
+        func inspect() -> EditorOverlay.Resolution {
+            entry.resolve(current.focus,windows:current.windows,display:display,measured:{ measured = ($0,$1) })
+        }
+        var result = inspect()
         if result.transient, browser == entry.owner.process {
             // Quartz and AX sample independently while a completion panel opens.
             // Retry only a missing observation, never a different target.
             try await Task.sleep(for:.milliseconds(32))
             try Task.checkCancellation()
             current = try await SystemView.sample(desktopOn:display,browser:browser)
-            guard editorOverlay?.version == lease else { return current }
-            result = entry.resolve(current.focus,windows:current.windows,display:display)
+            guard editorOverlay?.version == lease else { return (current.focus,current.bounds,current.windows,nil) }
+            result = inspect()
         }
-        guard browser == entry.owner.process, result.verified else {
+        guard browser == entry.owner.process, result.verified, let measured else {
             if !result.transient { editorOverlay = nil }
-            return current
+            return (current.focus,current.bounds,current.windows,nil)
         }
-        return (entry.owner,entry.bounds,current.windows)
+        return (measured.0,measured.1,current.windows,entry.version)
     }
     private var planningBoundary:TimeInterval = 0
     func invalidatePlanningFrames() {
@@ -439,9 +444,11 @@ struct ScreenScope:Equatable {
         return words
     }
 
-    func clear(physicalChange:Bool = true) {
+    func clear(physicalChange:Bool = true, keepingWrite:UUID? = nil) {
         epoch &+= 1
-        editorOverlay = nil
+        if physicalChange || keepingWrite == nil || editorOverlay?.version != keepingWrite {
+            editorOverlay = nil
+        }
         if physicalChange { invalidatePlanningFrames() }
         pump.clear()
         captureFocus = nil
@@ -565,10 +572,11 @@ struct ScreenScope:Equatable {
            BrowserNavigation.supports(app.bundleIdentifier ?? "") {
             browser = app.processIdentifier
         } else { browser = nil }
-        let front:Focus, rect:CGRect?, initialTitle:Int?
+        let front:Focus, rect:CGRect?, initialTitle:Int?, initialWrite:UUID?
         if need == .metadata {
             (front,rect) = SystemView.current(desktopOn:selected)
             initialTitle = nil
+            initialWrite = nil
         } else {
             // Consume only the lease present before we yield. A new input
             // check must not accidentally be satisfied by a previous frame.
@@ -576,6 +584,7 @@ struct ScreenScope:Equatable {
             let before = try await sample(display:selected,browser:browser)
             try verifyLifetime()
             (front, rect) = (before.focus, before.bounds)
+            initialWrite = before.write
             initialTitle = browser == front.process ? SystemView.browserTitleID(of:front,in:before.windows) : nil
         }
         if let retry, !front.sameWindow(as: retry) { throw SailError("窗口仍在切换，已放弃旧画面。") }
@@ -601,7 +610,7 @@ struct ScreenScope:Equatable {
         let speechBoundary = speechStarted
         if changedPage { invalidatePlanningFrames() }
         let earliestFrame = earliestPixels
-        if let planning, adaptive, !media, !liveCheck, !strict, need == .image, displayID == monitor.id,
+        if let planning, initialWrite == nil, adaptive, !media, !liveCheck, !strict, need == .image, displayID == monitor.id,
            let candidate = planning(),
            candidate.matches(boundary:earliestFrame ?? 0,started:requestedAt,
                              now:ProcessInfo.processInfo.systemUptime,display:monitor,screens:monitors,
@@ -663,7 +672,7 @@ struct ScreenScope:Equatable {
         try Task.checkCancellation()
         let sampled = try await self.sample(display:selected,browser:browser)
         try verifyLifetime()
-        let (after,newRect,windows) = sampled
+        let (after,newRect,windows,finalWrite) = sampled
         let sameDisplays = monitors == SystemView.monitors()
         let finalTitle = initialTitle != nil && front.sameWindow(as:after) && sameDisplays
             ? SystemView.browserTitleID(of:after,in:windows) : nil
@@ -689,6 +698,9 @@ struct ScreenScope:Equatable {
         if adaptive { result.otherWindow = SystemView.sibling(of: after, in: windows, on: monitor)?.id }
         if let initialTitle, initialTitle == finalTitle {
             result.browserTitleID = initialTitle
+            if initialWrite == finalWrite, initialWrite == editorOverlay?.version {
+                result.editorWrite = finalWrite
+            }
         }
         return result
     }

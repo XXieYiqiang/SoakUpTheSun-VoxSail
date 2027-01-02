@@ -212,7 +212,7 @@ extension MacSurface: SearchTargetChecking {
     }
 }
 
-extension MacSurface: OwnEntryChecking {
+extension MacSurface: EditorWitnessSurface {
     package func checkOwnEntry(_ expected: String, in focus: Focus) -> EntryEvidence {
         checkEntry(expected,in:focus,overlay:editorOverlay)
     }
@@ -259,7 +259,8 @@ extension MacSurface: OwnEntryChecking {
         let rows = overlay.map { _ in SystemView.windows(browser:focus.process) }
         let front = SystemView.current(measureEditor:true,visibleWindows:rows).0
         if let overlay, let rows {
-            guard overlay.owner == focus, overlay.resolve(front,windows:rows,display:overlay.monitor.id).verified
+            guard overlay.covers(focus), front.editorArea == focus.editorArea,
+                  overlay.resolve(front,windows:rows,display:overlay.monitor.id).verified
             else { return .changed }
         } else if front != focus { return .changed }
         return value.utf16.elementsEqual(expected.utf16) ? .exact : .different

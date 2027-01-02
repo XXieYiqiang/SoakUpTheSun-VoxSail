@@ -10,6 +10,13 @@ package enum EntryEvidence: String {
     func checkOwnEntry(_ expected: String, in focus: Focus) -> EntryEvidence
 }
 
+/// Retain only the AX witness for one acknowledged write across a worker
+/// handoff. The new owner still needs fresh speech, a new snapshot, exact
+/// readback and its own driver claim. Never retain held keys or images.
+@MainActor package protocol EditorWitnessSurface: OwnEntryChecking {
+    func releaseInputs(keepingWrite version:UUID)
+}
+
 /// Text written by this task to other controls of the same window. A final
 /// submit may include all of them even though only one has keyboard focus.
 /// No accessibility value or screen image is retained.

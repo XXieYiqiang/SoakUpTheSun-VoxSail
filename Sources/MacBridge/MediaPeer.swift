@@ -85,8 +85,8 @@ import WebKit
     }
     #endif
 
-    /// Load only the bundled, isolated page while the app reads its keychain.
-    /// No peer, media tracks or network offer are created until engine.open.
+    /// Load the isolated page for the local offer. Only the host may
+    /// send an offer or attach a microphone after the session is ready.
     func prepareSystemPage() {
         guard view == nil, !ended else { return }
         let cfg = WKWebViewConfiguration()
@@ -369,6 +369,8 @@ import WebKit
         return (stats?["audio"] as? Int ?? 0, stats?["video"] as? Int ?? 0)
     }
     private(set) var lastAudioGapMS = 0
+    private(set) var scheduledFrames = 0
+    private(set) var audioClockMS = 0
     /// Return the audio clock's actual queued duration, including this
     /// packet. A slow bridge must not introduce another fixed polling delay.
     @discardableResult
@@ -376,8 +378,14 @@ import WebKit
         let speed = LiveMediaPace.playbackRate(age:backlog)
         let result = try await run("return engine.play(bytes,rate,speed)",
             ["bytes":pcm.base64EncodedString(), "rate":rate, "speed":speed])
+        // A bridge invocation is not a submission. Detect a suspended,
+        // lost or out-of-order buffer before accepting the next one.
         guard let report = result as? [String:Any], let depth = report["depth"] as? Int,
-              (0...1400).contains(depth) else { throw SailError("通话音频时钟不可用。") }
+              let frames = report["frames"] as? Int, let clock = report["clock"] as? Int,
+              clock >= audioClockMS, frames == scheduledFrames + pcm.count / 2,
+              (1...1400).contains(depth) else { throw SailError("通话音频时钟或采样序号不连续。") }
+        scheduledFrames = frames
+        audioClockMS = clock
         lastAudioGapMS = min(60_000,max(0,report["gap"] as? Int ?? 0))
         return depth
     }
@@ -420,7 +428,7 @@ import WebKit
                 // Only pass fixed error tags across the bridge, never SDP or page exception text.
                 let guarded = """
                     try { \(code); } catch (e) {
-                        const known = ["AUDIO_CLOCK","NO_MEDIA","NO_VIDEO","AUDIO_DELAY","NO_OFFER","CLOSED"];
+                        const known = ["AUDIO_CLOCK","NO_MEDIA","NO_VIDEO","NO_AUDIO","AUDIO_DELAY","NO_OFFER","CLOSED"];
                         return {mediaFailure: known.includes(e?.message) ? e.message : "FAILED"};
                     }
                     """
@@ -501,7 +509,7 @@ import WebKit
         'use strict';
         const engine = (() => {
             let rtc, port, mixing, destination, screen, brush, stream, uplink, video, cursor = 0, stopped = false;
-            let monitorVideo = false, suspended = false, mediaEpoch = 0;
+            let monitorVideo = false, suspended = false, mediaEpoch = 0, scheduledFrames = 0;
             const scheduled = new Set();
             const maxSide = \#(LiveFilm.maximumSide);
             const options = {iceServers:[],bundlePolicy:"max-bundle"};
@@ -689,9 +697,10 @@ import WebKit
                 return monitorVideo && videoLimited();
             }
             function play(data,rate,speed) {
-                if (stopped) return;
-                if (suspended) return {depth:0,gap:0};
+                if (stopped || suspended || mixing.state !== "running" ||
+                    uplink.sender.track?.readyState !== "live" || !uplink.sender.track.enabled) throw Error("NO_AUDIO");
                 const raw = atob(data);
+                if (!raw.length || raw.length % 2) throw Error("NO_AUDIO");
                 const length = raw.length/2;
                 const packet = mixing.createBuffer(1,length,rate);
                 const mono = packet.getChannelData(0);
@@ -715,7 +724,9 @@ import WebKit
                 source.start(cursor);
                 scheduled.add(source);
                 cursor += packet.duration / speed;
-                return {depth:Math.round((cursor-now)*1000),gap:Math.round(gap*1000)};
+                scheduledFrames += length;
+                return {depth:Math.round((cursor-now)*1000),gap:Math.round(gap*1000),
+                        frames:scheduledFrames,clock:Math.round(now*1000)};
             }
             function send(message) {
                 if (port?.readyState === "open") port.send(message);

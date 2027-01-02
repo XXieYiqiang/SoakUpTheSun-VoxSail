@@ -127,6 +127,7 @@ import Foundation
     private var idleSince = Instant.now
     // A call owns one transport, not an extension of any response's lifetime.
     var keepForCall = false
+    var onIdleRetirement:(@MainActor () -> Void)?
     private static let idleHeartbeat: Duration = .seconds(22)
     private var keepingIdle: Bool {
         keepForCall && lanes.isEmpty && !retireWhenIdle && streamsRemaining > 0
@@ -233,7 +234,14 @@ import Foundation
         } else {
             safe = SailError("规划连接未返回有效回复，未执行不完整的步骤。")
         }
+        let idleLoss = keepForCall && lanes.isEmpty && safe is TemporaryTransportFailure
         reset(safe)
+        if idleLoss { onIdleRetirement?() }
+    }
+    private func retireIdleConnection() {
+        guard lanes.isEmpty else { return }
+        reset()
+        if keepForCall { onIdleRetirement?() }
     }
     func open(_ request:URLRequest) throws {
         let checked = try ResponseChannel.handshake(request)
@@ -349,7 +357,7 @@ import Foundation
             guard let due = slot.checkAt else { return false }
             return due <= now
         }
-        if retiring(at:now), lanes.isEmpty { reset(); return }
+        if retiring(at:now), lanes.isEmpty { retireIdleConnection(); return }
         if lanes.isEmpty && !keepingIdle {
             stopProbe()
         } else if let probeDeadline {
@@ -379,9 +387,9 @@ import Foundation
             }
         }
         if lanes.isEmpty {
-            if retireWhenIdle {
+            if retireWhenIdle || (keepForCall && streamsRemaining == 0) {
                 LatencyTrace.record(.socketRotation,outcome:.superseded,kind:.socket)
-                reset()
+                retireIdleConnection()
                 return
             }
             stopProbe()

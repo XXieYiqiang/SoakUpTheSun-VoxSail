@@ -344,6 +344,7 @@ struct LiveInputTiming {
     // The last slice belonging to a confirmed run. An isolated sound
     // still defers dispatch but cannot retime an older spelling check.
     private var runEnd:TimeInterval?
+    private var activeSlices = 0
     // Read only. A preparation hint must not consume Live's onset queue.
     var latestOnset:TimeInterval? { lastRun }
     private var accumulated = 0
@@ -411,6 +412,7 @@ struct LiveInputTiming {
             lastRun = nil
             lastActive = nil
             runEnd = nil
+            activeSlices = 0
         }
         lastSlice = start
         if !active {
@@ -422,6 +424,7 @@ struct LiveInputTiming {
         quiet = 0
         lastActive = start + 0.01
         if started {
+            activeSlices += 1
             runEnd = lastActive
             return
         }
@@ -432,6 +435,7 @@ struct LiveInputTiming {
         voiced += 1
         if voiced >= 8, let first = candidate, start - first >= 0.085 {
             lastRun = first
+            activeSlices = voiced
             runEnd = lastActive
             onsets.observed(at:first)
             if onset.map({ first - $0 > 12 }) ?? true { onset = first }
@@ -439,6 +443,22 @@ struct LiveInputTiming {
             started = true
         }
     }
+    struct Uncaptioned:Sendable {
+        let onset:TimeInterval
+        let end:TimeInterval
+        let sample:TimeInterval
+    }
+    // An acoustic observation only. The meter may invite the speaker to
+    // repeat a missed phrase. It cannot mint a turn, supply a word, renew
+    // an input permission or turn a quiet interval into an approval.
+    func uncaptioned(since caption:TimeInterval?, now:TimeInterval) -> Uncaptioned? {
+        guard let first = settledRun(now:now), let end = runEnd, let sample = lastSlice,
+              caption.map({ $0 < first }) ?? true, activeSlices >= 20,
+              Duration.seconds(now-first) >= SpeechCadence.associationLimit,
+              Duration.seconds(now-end) < SpeechCadence.associationLimit * 2 else { return nil }
+        return Uncaptioned(onset:first,end:end,sample:sample)
+    }
+
     // Never infer the end from elapsed wall time. A matched local pause
     // supports diagnostics, but only a tight match may shorten dispatch.
     struct Pause {
@@ -525,28 +545,15 @@ struct LiveMediaPace {
     private var scheduledUntil:TimeInterval = 0
     private var jitter:TimeInterval = 0
     private var lastReport:TimeInterval?
-    private var stableBuffers = 0
-    private var gapDebt:TimeInterval = 0
-
-    /// Predict how late the first sample will play. Submitting early moves
-    /// frames from the tap queue to Web Audio without making them younger.
-    /// Leave room for a device callback and a render quantum. Never use
-    /// the input timestamp alone to speed up a microphone with a fixed lag.
+    /// Keep a normal live stream at its recorded rate. A positive Web
+    /// Audio lead by itself is a jitter buffer, not a capture backlog.
     func recoveryAge(oldest:TimeInterval,at now:TimeInterval) -> TimeInterval {
         guard oldest.isFinite, now.isFinite, oldest <= now else { return 0 }
-        let packet = Double(LivePCMQueue.packetMilliseconds)/1000
-        let allowance = 2 * packet - 2 * Double(Self.minimumLeadMS)/1000
-        let excess = max(0,max(scheduledUntil,now)-oldest-allowance-jitter)
-        // Correct the queued lead separately from the timestamp of a
-        // device callback. After a gap, let a complete callback refill.
-        let buffered = scheduledUntil - now
-        guard buffered > 0, jitter < 0.01 else { return excess }
-        let reserve = stableBuffers >= 6 && gapDebt < 0.002 ? packet / 2 : packet
-        let beyondReserve = buffered - reserve
-        // Drain only measured excess. A real underrun gets a reserve
-        // immediately. Uninterrupted delivery recovers in small increments.
-        let correction = stableBuffers >= 6 ? min(0.10,beyondReserve * 1.4) : min(0.08,beyondReserve)
-        return max(excess,0.16 + max(0,correction - gapDebt))
+        let lead = max(0,scheduledUntil-now)
+        let reserve = Double(LivePCMQueue.packetMilliseconds)/1000
+        // Without a full packet in reserve, correct only a real capture
+        // stall. Never drain a newly recovered queue into another gap.
+        return max(0, now - oldest + lead - max(0,reserve - lead) - jitter)
     }
 
     /// A macOS tap often delivers ~85 ms in one callback. Ship the two
@@ -565,18 +572,11 @@ struct LiveMediaPace {
         // of the current packet. Never wait for new data to fill that pair.
         let period = LivePCMQueue.packetMilliseconds
         bridgeBehind = (liveBridgeMS ?? 0) >= period
-        if gapMS > 0 || bridgeBehind {
-            stableBuffers = 0
-            gapDebt = max(gapDebt,min(0.075,Double(max(0,gapMS))/1000))
-        } else if liveBridgeMS != nil {
-            stableBuffers = min(stableBuffers+1,12)
-            gapDebt *= 0.8
-        }
         let lead = liveBridgeMS.map { 3 * period + min(period/2,max(0,$0)/3) } ?? 105
         // A bridge call that took longer than an entire pair suggests a
         // transient stall. Keep part of that margin for the next callback
         // instead of speeding it up into another gap. It decays with time.
-        let overrun = max(0,Double(liveBridgeMS ?? 0)-Double(2*period))
+        let overrun = max(0,Double(gapMS),Double(liveBridgeMS ?? 0)-Double(2*period))
         let interval = max(0,now-(lastReport ?? now))
         jitter = max(jitter * exp(-interval/2),min(Double(period)/2,overrun/3)/1000)
         lastReport = now

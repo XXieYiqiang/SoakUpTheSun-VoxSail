@@ -13,6 +13,14 @@ import Foundation
         var state: Status
         let sequence: UInt64
         var retainedInput:Range<Int>?
+        var unfilled:Unfilled?
+    }
+    struct Unfilled {
+        let task:UUID
+        let focus:UUID
+        let intent:UUID
+        let editor:EmptyEditor
+        let range:Range<Int>
     }
     struct Fact: Sendable {
         let id: UUID
@@ -20,11 +28,19 @@ import Foundation
         let entry: ConversationHistory.Entry
         let touched: TimeInterval
         var uncertain: Bool
+        var editor:ActionLedger.EntryFact?
         var payload: [String:Any] {
-            ["goal":entry.request, "state":entry.phase, "steps":entry.count, "result":entry.result,
+            var result:[String:Any] = ["goal":entry.request, "state":entry.phase, "steps":entry.count, "result":entry.result,
              "issuedUnknown":uncertain, "recent":entry.steps.suffix(4).map {
                 ["action":$0.action, "result":$0.outcome]
              }]
+            switch editor {
+            case .unsubmitted: result["entryState"] = "written"
+            case .submitted: result["entryState"] = "submitted"
+            case .unconfirmed: result["entryState"] = "unconfirmed"
+            case nil: break
+            }
+            return result
         }
     }
     struct Assessment: Sendable {
@@ -33,6 +49,19 @@ import Foundation
         let candidates: [Fact]
         let deadline: TimeInterval
         var requiresReview: Bool { candidates.contains(where:\.uncertain) }
+        var unsubmittedEntry:(slot:Int,version:UUID)? {
+            guard !requiresReview, let id = request.task, request.effect != .fresh,
+                  request.correctionStart == nil, !request.checksPause, !request.checksCompletion,
+                  request.purpose == .plan || request.purpose == .extend || request.purpose == .resolve,
+                  let index = candidates.firstIndex(where:{ $0.id == id }),
+                  candidates[index].entry.count == request.step,
+                  case .unsubmitted(let version,_) = candidates[index].editor else { return nil }
+            return (index + 1,version)
+        }
+        func pendingEntry(in frame:Snapshot) -> Int? {
+            guard let entry = unsubmittedEntry, frame.editorWrite == entry.version else { return nil }
+            return entry.slot
+        }
     }
     enum Assignment {
         case start, append(LiveRevision), evaluate(Assessment), ignored, blocked(String)
@@ -69,7 +98,8 @@ import Foundation
         lostTargetTurn = nil
     }
 
-    func keep(_ trip: Trip, display: UInt32?, now: TimeInterval, detail: String, unresolved: Bool = false) {
+    func keep(_ trip: Trip, display: UInt32?, now: TimeInterval, detail: String, unresolved: Bool = false,
+              ledger:ActionLedger? = nil, fields:DraftFields = DraftFields()) {
         guard !revoked.contains(trip.id) else { return }
         recent.removeAll { $0.id == trip.id || (!($0.uncertain) && now - $0.touched > Self.lifetime) }
         if trip.phase == .stopped {
@@ -79,7 +109,9 @@ import Foundation
         let uncertain = unresolved || trip.steps.contains { $0.delivery == .unverified || $0.delivery == .partialInput }
         let entry = ConversationHistory.entry(trip,status:detail)
         if !Boundary.sensitive(trip.goal), !ConversationHistory.privateContent(trip.goal) {
-            recent.insert(Fact(id:trip.id,display:display,entry:entry,touched:now,uncertain:uncertain),at:0)
+            let editor = ledger?.entryFact(for:trip.id,fields:fields,request:entry.request)
+            recent.insert(Fact(id:trip.id,display:display,entry:entry,touched:now,
+                               uncertain:uncertain,editor:editor),at:0)
             var count = 0
             recent.removeAll { fact in
                 if fact.uncertain { return false }
@@ -140,12 +172,60 @@ import Foundation
         }
     }
 
-    func link(_ child:UUID, to fact:Fact, confirmed:Bool) {
+    func link(_ child:UUID, to fact:Fact, confirmed:Bool, extending:Bool = false) {
         if confirmed, let index = recent.firstIndex(where:{ $0.id == fact.id }) {
             recent[index].uncertain = false
+            if case .unconfirmed = recent[index].editor { recent[index].editor = .submitted }
         }
         if previousTask.count >= 128 { previousTask = previousTask.filter { key,_ in recent.contains { $0.id == key } } }
         if child != fact.id { previousTask[child] = fact.id }
+        // An association alone can also represent a correction or a
+        // duplicate. Only a model-confirmed extension can consult the
+        // unspent argument, and only on this precise revision.
+        guard extending, !fact.uncertain, fact.editor == nil, child != fact.id, owner == child,
+              let active, let request = intents[active]?.request, request.task == fact.id,
+              request.step == fact.entry.count, request.effect != .fresh, !request.editorOnly,
+              request.correctionStart == nil, !request.checksPause, !request.checksCompletion,
+              request.purpose == .plan || request.purpose == .resolve || request.purpose == .extend
+        else { return }
+        let parents = intents.values.filter { $0.unfilled?.task == fact.id && $0.revision?.trip == fact.id }
+        guard parents.count == 1, let parent = parents.first, case .needsUser = parent.state,
+              request.turn > parent.request.turn,
+              parent.revision?.spoken.trimmed.utf8.elementsEqual(fact.entry.request.trimmed.utf8) == true
+        else { return }
+        intents[parent.request.id]?.unfilled = nil
+        intents[active]?.unfilled = parent.unfilled
+    }
+
+    /// A microphone interruption overtook the plan after the field was
+    /// focused but before any text was issued. Preserve a source range
+    /// and the empty target only. No old plan or key is carried over.
+    func deferEntry(_ value:String, after sent:SpeechDispatch, editor:EmptyEditor,
+                    evidence:SpeechRequest, ledger:ActionLedger) {
+        guard let spoken = inputSource(evidence,task:sent.task)?.trimmed, sent.issued != nil,
+              evidence.turn == sent.turn, evidence.correctionStart == nil, !evidence.editorOnly,
+              !Boundary.sensitive(spoken), !ConversationHistory.privateContent(spoken),
+              PriorUtterance.contains(value,in:spoken),
+              let range = Data(spoken.utf8).range(of:Data(value.utf8)),
+              ledger.holdsFocus(sent.id,task:sent.task,step:sent.step,intent:evidence.id,in:editor) else { return }
+        intents[evidence.id]?.unfilled = Unfilled(task:sent.task,focus:sent.id,intent:evidence.id,
+                                                 editor:editor,range:range)
+    }
+
+    func deferredSource(_ request:SpeechRequest, task:UUID, value:String, in scene:Snapshot,
+                        surface:any WorkSurface, ledger:ActionLedger, now:TimeInterval) -> String? {
+        guard let waiting = intents[request.id]?.unfilled, waiting.task != task,
+              let words = inputSource(request,task:task), !Boundary.sensitive(words),
+              !ConversationHistory.privateContent(words), request.task == waiting.task,
+              let prior = linkedFact(for:task,display:scene.monitor.id,now:now), prior.id == waiting.task,
+              prior.entry.count == request.step, prior.entry.phase == TravelPhase.failed.rawValue,
+              ledger.holdsFocus(waiting.focus,task:prior.id,step:request.step,intent:waiting.intent,in:waiting.editor),
+              waiting.editor.matches(scene), waiting.editor.isCurrent(on:surface) else { return nil }
+        let source = prior.entry.request.trimmed
+        let bytes = Data(source.utf8)
+        guard waiting.range.upperBound <= bytes.count,
+              bytes[waiting.range].elementsEqual(value.utf8) else { return nil }
+        return source
     }
 
     func linkedFact(for child: UUID, display:UInt32?, now:TimeInterval) -> Fact? {
@@ -263,8 +343,17 @@ import Foundation
             }
             return .append(LiveRevision(trip:current.id,spoken:words,extending:current.goal))
         }
+        // The first packet of a turn is a plan even when the speaker
+        // started before the previous worker retired. Let the model resolve
+        // that relationship from the scoped facts, including a failed step.
+        let continuation = request.purpose == .plan && same && request.task == owner &&
+            (phase == .failed || phase == .finished) && request.effect != .fresh &&
+            candidateFacts(display:display,now:now).contains {
+                $0.id == owner && $0.entry.count == request.step &&
+                    (phase == .failed || $0.uncertain || $0.editor != nil)
+            }
         let review = request.purpose == .resolve || request.purpose == .extend || request.purpose == .repair ||
-                     (phase.active && request.purpose == .plan) || request.amendment
+                     (phase.active && request.purpose == .plan) || request.amendment || continuation
         if review {
             var selected = candidateFacts(display:display,now:now)
             if request.checksCompletion {

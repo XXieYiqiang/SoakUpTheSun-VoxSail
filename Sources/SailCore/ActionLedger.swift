@@ -65,10 +65,13 @@ import Foundation
             return page != current && scene.focus.field != nil
         }
         func matches(_ frame:Snapshot) -> Bool {
-            guard target.matchesView(frame), frame.focus.process > 0, frame.focus.window != 0,
+            guard target.matchesWindow(frame), frame.focus.process > 0, frame.focus.window != 0,
                   !frame.focus.isDesktop, !frame.focus.secure, page == frame.browserTitleID,
                   frame.focus.textFocus != false, field == frame.focus.field?.nilIfEmpty,
-                  area == frame.focus.editorArea else { return false }
+                  frame.editorWrite == nil || frame.editorWrite == version else { return false }
+            if target.window != frame.windowBounds || area != frame.focus.editorArea {
+                return value != nil && frame.confirmsWrite(version,from:target.focus)
+            }
             return field != nil || (frame.focus.textFocus == true && area != .unavailable)
         }
     }
@@ -85,6 +88,11 @@ import Foundation
         let operation:Int
         let written:Int?
         let providedValue:Bool
+        var isSearch = false
+        var submittedWrite:Bool {
+            if case .written = submission { return true }
+            return false
+        }
         var state:State
         var time:TimeInterval?
         var posted:Date?
@@ -114,6 +122,13 @@ import Foundation
             fields[version] = nil
             last[row.task] = nil
         }
+        // A recovered write can have a new owner but no new dispatch
+        // (for example when the user takes over before preflight).
+        if let owner = last.first(where:{ $0.value == old })?.key,
+           !rows.values.contains(where:{ $0.task == owner }) {
+            fields[old] = nil
+            last[owner] = nil
+        }
     }
 
     func independentEntry(_ text:String, task:UUID, in frame:Snapshot) -> Bool {
@@ -133,6 +148,10 @@ import Foundation
     }
 
     func state(_ action:UUID) -> State? { rows[action]?.state }
+    func acknowledgedOrObserved(_ id:UUID) -> Bool {
+        guard let state = rows[id]?.state else { return false }
+        return state == .acknowledged || state == .observed
+    }
     func hasDeliveryOrClaim(_ task:UUID) -> Bool {
         rows.values.contains { $0.task == task && $0.state != .notSent }
     }
@@ -142,6 +161,55 @@ import Foundation
     }
     func submitted(_ id: UUID) -> Bool { rows[id]?.submission != nil }
 
+    // A bound draft is not a pending key. Keep just its receipt and the
+    // range in the existing conversation excerpt, never a second copy of
+    // an editor value. An interrupted/partial write cannot become a draft.
+    enum EntryFact: Sendable {
+        case unsubmitted(UUID, Range<Int>)
+        case submitted, unconfirmed
+    }
+    func entryFact(for task:UUID, fields draft:DraftFields, request:String) -> EntryFact? {
+        // A native search also submits a query. The application opening
+        // is not proof that the requested search page actually loaded.
+        let latest = order.last { rows[$0]?.task == task && rows[$0]?.state != .notSent }
+        if let latest, let row = rows[latest], row.isSearch, row.posted != nil {
+            return row.state == .observed ? .submitted : .unconfirmed
+        }
+        guard let id = last[task], let field = fields[id] else { return nil }
+        if let key = field.submission {
+            guard key == latest, let row = rows[key] else { return nil }
+            return row.state == .observed ? .submitted : .unconfirmed
+        }
+        guard latest == id, !pending(task), acknowledgedOrObserved(id),
+              field.page != nil, BrowserNavigation.supports(field.target.focus.bundle),
+              let value = draft.onlyCompleteEntry(in:field.target.focus), !value.isEmpty,
+              field.value == Editor.fingerprint(value), !Boundary.sensitive(value),
+              !ConversationHistory.privateContent(value),
+              let range = Data(request.utf8).range(of:Data(value.utf8)) else { return nil }
+        return .unsubmitted(id,range)
+    }
+
+    /// A new task may acquire the unspent write once, never its old input
+    /// permission. A newer action, even in a different window, cuts the link.
+    func continueEntry(_ version:UUID, from prior:UUID, to task:UUID, in frame:Snapshot,
+                       value:String) -> Bool {
+        guard active == nil, prior != task, last[task] == nil, last[prior] == version,
+              let field = fields[version], field.submission == nil, !pending(prior), !pending(task),
+              rows[version]?.task == prior, acknowledgedOrObserved(version),
+              order.last(where:{ rows[$0]?.state != .notSent }) == version,
+              field.value == Editor.fingerprint(value), frame.editorWrite == version,
+              field.matches(frame), frame.confirmsWrite(version,from:field.target.focus) else { return false }
+        last[prior] = nil
+        last[task] = version
+        return true
+    }
+    func resumedWrite(task:UUID, in frame:Snapshot, value:String) -> Bool {
+        guard let version = last[task], let field = fields[version], field.task != task,
+              field.submission == nil, frame.editorWrite == version,
+              field.value == Editor.fingerprint(value), field.matches(frame) else { return false }
+        return frame.confirmsWrite(version,from:field.target.focus)
+    }
+
     // The next utterance can refer to a value still to be entered.
     // Never expose a sent, submitted or uncertain value for reuse.
     func hasUnfilledTarget(task:UUID, intent:UUID) -> Bool {
@@ -149,6 +217,19 @@ import Foundation
         return !work.isEmpty && work.allSatisfy {
             ($0.state == .acknowledged || $0.state == .observed) &&
                 !$0.providedValue && $0.submission == nil
+        }
+    }
+
+    /// Only the most recent confirmed focus can anchor an unwritten
+    /// argument. The caller may already hold its own unposted claim.
+    func holdsFocus(_ receipt:UUID, task:UUID, step:Int, intent:UUID, in editor:EmptyEditor) -> Bool {
+        guard let row = rows[receipt], row.task == task, row.step == step, row.intent == intent,
+              row.target.monitor == editor.monitor, row.target.focus.sameWindow(as:editor.focus),
+              row.posted != nil, acknowledgedOrObserved(receipt), !pending(task),
+              order.last(where:{ rows[$0]?.state != .notSent && rows[$0]?.state != .claimed }) == receipt
+        else { return false }
+        return !rows.values.contains {
+            $0.task == task && $0.state != .notSent && ($0.providedValue || $0.submission != nil)
         }
     }
 
@@ -177,11 +258,11 @@ import Foundation
     func confirmSubmission(task:UUID, on scene:Snapshot) -> Bool {
         let unknown = rows.values.filter { $0.task == task && ($0.state == .issued || $0.state == .unknown) }
         guard unknown.count == 1, let row = unknown.first, row.state == .unknown,
-              row.submission != nil, let at = row.posted, scene.taken > at,
+              row.submission != nil || row.isSearch, let at = row.posted, scene.taken > at,
               scene.taken.timeIntervalSinceNow >= -3, scene.image != nil,
               !scene.focus.secure, !scene.focus.isDesktop, !Boundary.restricted(scene.focus.bundle),
-              BrowserNavigation.supports(scene.focus.bundle), row.target.matchesView(scene),
-              let old = row.page, let new = scene.browserTitleID, old != new else { return false }
+              BrowserNavigation.supports(scene.focus.bundle), let old = row.page, let new = scene.browserTitleID,
+              old != new, row.target.matchesResultWindow(scene,written:row.submittedWrite) else { return false }
         observed(row.id)
         LatencyTrace.record(.submissionReview,outcome:.ok,task:row.task,request:row.id,step:row.step)
         return true
@@ -216,6 +297,10 @@ import Foundation
             return row.page == nil || scene.browserTitleID == nil || row.page == scene.browserTitleID
         }) { return .verify }
         guard let receipt = candidate else { return .ordinary }
+        // A candidate window can still belong to another task's write.
+        // Do not downgrade that write into an untracked Return.
+        if case .key = receipt, let write = scene.editorWrite, last[task] != write,
+           fields[write] != nil { return .stale }
         let untracked: Disposition
         if case .key = receipt {
             untracked = .existing
@@ -240,6 +325,7 @@ import Foundation
             if case .button(let name) = receipt, let label = field.button, name != label { return .ordinary }
             return .replay
         }
+        if field.task != task, scene.editorWrite != version { return .stale }
         guard field.matches(scene) else {
             if case .key = receipt { return .stale }
             return .ordinary
@@ -302,6 +388,7 @@ import Foundation
                                 intent:intent,target:ReceiptTarget(scene),page:scene.browserTitleID,
                                 submission:submission,operation:operation,written:written,providedValue:payload,state:.claimed)
         order.append(dispatch.id)
+        if case .webSearch = item.action { rows[dispatch.id]?.isSearch = true }
         // Carry the identity of the actual write through the driver. A
         // different worker cannot manufacture it by proposing Return.
         if written != nil { dispatch.moment?.entryVersion = dispatch.id }
@@ -357,6 +444,22 @@ import Foundation
     }
     func interrupt() {
         if let active { close(active) }
+    }
+}
+
+private extension ReceiptTarget {
+    /// A result can fill a larger area after a browser drops its
+    /// suggestions. This comparison is only for read-only verification.
+    /// Bounds alone can never prove a navigation or retarget a control.
+    func matchesResultWindow(_ frame:Snapshot,written:Bool) -> Bool {
+        guard matchesWindow(frame) else { return false }
+        if frame.windowBounds == window { return true }
+        guard written, focus.launched != nil, focus.window != 0,
+              BrowserNavigation.supports(focus.bundle), let original = window,
+              let current = frame.windowBounds, current.intersects(original),
+              original.intersects(monitor.bounds), current.intersects(monitor.bounds)
+        else { return false }
+        return true
     }
 }
 
@@ -616,11 +719,20 @@ extension ReceiptReview {
                 frame = live
             }
             guard frame.taken > posted, frame.taken > (previous?.taken ?? baseline.taken) else { continue }
-            guard usable(frame,captured:posted), frame.windowBounds == baseline.windowBounds else { return nil }
+            guard usable(frame,captured:posted),
+                  ReceiptTarget(baseline).matchesResultWindow(frame,written:baseline.editorWrite != nil)
+            else { return nil }
             let changed = changedPage(frame)
+            if frame.windowBounds != baseline.windowBounds, !changed {
+                guard finalAfter == nil else { return nil }
+                previous = nil
+                latestStable = nil
+                continue
+            }
             if changed, matches(frame) { return frame }
             if let finalAfter, frame.taken > finalAfter, let evidence = readingFrame {
                 guard evidence.focus.sameWindow(as:frame.focus), evidence.browserTitleID == frame.browserTitleID,
+                      evidence.windowBounds == frame.windowBounds,
                       frame.image != nil, !frame.significantlyDiffers(from:evidence) else { return nil }
                 if resolved { fulfilled?() }
                 return frame
@@ -628,7 +740,8 @@ extension ReceiptReview {
             latestStable = nil
             if let previous, frame.image != nil, previous.image != nil,
                (changed || frame.significantlyDiffers(from:baseline)),
-               previous.browserTitleID == frame.browserTitleID, !frame.significantlyDiffers(from:previous) {
+               previous.browserTitleID == frame.browserTitleID, previous.windowBounds == frame.windowBounds,
+               !frame.significantlyDiffers(from:previous) {
                 latestStable = frame
                 consider(frame)
             }

@@ -1156,8 +1156,9 @@ import Foundation
         }
         let pageScope = liveEvidence ? nil : lookupPage(words,policy:policy,model:planner)
         let continuationBrowser = liveEvidence ? nil : preparedSearch(words,policy:policy,model:planner)
-        if phase.active && !parkForReplacement() { return }
-        cancelWorker()
+        let write = policy.assessment?.unsubmittedEntry?.version
+        if phase.active && !parkForReplacement(preserving:nil,keepingWrite:write) { return }
+        cancelWorker(keepingWrite:write)
         updateResultVisibility(relationship, newTask: true)
         clearReturnState()
         anchorWork?.cancel()
@@ -1483,7 +1484,7 @@ import Foundation
         interruptWorker(reason, changeAt: nil)
     }
 
-    private func interruptWorker(_ reason: String, changeAt turn: Int?) {
+    private func interruptWorker(_ reason: String, changeAt turn: Int?, keepingWrite:UUID? = nil) {
         guard phase.active && phase != .paused else { return }
         if let trip, turn == nil { LatencyTrace.record(.run, outcome: .paused, task: trip.id, step: trip.steps.count) }
         if phase == .question {
@@ -1507,7 +1508,7 @@ import Foundation
         let didType = inserted
         let unfinished = wasSending ? writingNow?.interrupted(after: didType) : nil
         let delivered = awaitingScreenAfterInput
-        cancelWorker()
+        cancelWorker(keepingWrite:keepingWrite)
         if delivered && !pending.isEmpty {
             pending.removeFirst()
             feedback = "这一步已经发出，尚未检查结果。不要重复上一条操作。"
@@ -1856,10 +1857,12 @@ import Foundation
                                      beforeQuiet:beforeQuiet,delivery:delivery))
         onChange?()
     }
-    private func dropHeldInput() {
+    private func dropHeldInput(keepingWrite:UUID? = nil) {
         pressedWatch?.cancel()
         pressedWatch = nil
-        surface.releaseInputs()
+        if let keepingWrite, held == nil, !surface.inputIsHeld, let owner = surface as? any EditorWitnessSurface {
+            owner.releaseInputs(keepingWrite:keepingWrite)
+        } else { surface.releaseInputs() }
         held = nil
     }
     private func guardHeldInput(_ input: HeldInput, token: UUID) throws {
@@ -1877,7 +1880,7 @@ import Foundation
             }
         }
     }
-    private func cancelWorker() {
+    private func cancelWorker(keepingWrite:UUID? = nil) {
         if let question = session.entryQuestion {
             session.conversation.closeQuestion(for:question.task)
             session.entryQuestion = nil
@@ -1933,7 +1936,7 @@ import Foundation
         let receipt = acknowledgement
         acknowledgement = nil
         receipt?.resume(throwing: CancellationError())
-        dropHeldInput()
+        dropHeldInput(keepingWrite:keepingWrite)
         pointer = nil
         checkpoint = nil
         preview = ""
@@ -1978,7 +1981,17 @@ import Foundation
                                 liveEntries, enteredTexts, automaticInputs.withoutImages(), inputRun)
         }
         let marks = newMarks
-        cancelWorker()
+        let written = previousFields
+        let keep:UUID?
+        if let trip, phase == .failed || phase == .finished,
+           policy.continuousLive, policy.runsDirectly, !trip.rehearsal,
+           !outsideConversation.contains(trip.id), !stopAfterDispatch,
+           interruptedAction == nil, typing == nil, draftCompletion == nil,
+           !Boundary.sensitive(trip.goal), !ConversationHistory.privateContent(trip.goal),
+           case .unsubmitted(let version,_) = session.actions.entryFact(for:trip.id,fields:written,request:trip.goal) {
+            keep = version
+        } else { keep = nil }
+        cancelWorker(keepingWrite:keep)
         pending.removeAll()
         basis = nil
         lastScreen = nil
@@ -1993,7 +2006,8 @@ import Foundation
         trip?.result = reason
         if let trip, policy.continuousLive, !outsideConversation.contains(trip.id) {
             session.conversation.keep(trip,display:policy.displayID,now:uptime(),detail:reason,
-                                      unresolved:session.actions.pending(trip.id) || interruptedAction != nil || typing != nil || draftCompletion != nil)
+                                      unresolved:session.actions.pending(trip.id) || interruptedAction != nil || typing != nil || draftCompletion != nil,
+                                      ledger:session.actions,fields:written)
         }
         if let trip {
             history.insert(trip, at: 0)
@@ -2273,6 +2287,23 @@ extension Navigator {
         incompleteRow == nil && typing == nil && draftCompletion == nil && addition == nil
     }
 
+    /// This only releases a parallel OCR job. The model has already seen
+    /// the image. Dispatch still has to verify the field, value and page.
+    private func canSkipPageReading(_ proposal:Proposal, in scene:Snapshot, trip:Trip, token:UUID) -> Bool {
+        guard policy.modelDirected, policy.runsDirectly, !readOnlyReturn, !localReturn,
+              typing == nil, verifyAfterReturn == nil, draftCompletion == nil, spokenForm == nil,
+              !trip.checkingPosition, !trip.inspectionOnly, trip.viewRule == nil,
+              addition == nil, unresolvedSpeech == nil, let request = policy.evidence,
+              let posted = privateDispatch, posted.task == trip.id, posted.worker == token,
+              posted.step == trip.steps.count, posted.turn == request.turn,
+              session.actions.acknowledgedOrObserved(posted.id),
+              let speech = session.conversation.inputSource(request,task:trip.id),
+              proposal.literalEntry(in:speech), !Boundary.sensitive(speech),
+              scene.focus.launched != nil, scene.editorWrite == nil,
+              scene.browserTitleID != nil, BrowserNavigation.supports(scene.focus.bundle) else { return false }
+        return EmptyEditor(scene:scene,surface:surface) != nil
+    }
+
     private func plan(_ token: UUID, noteOnlyAt: inout (goal: String, steps: Int)?, retrying: Bool) async throws {
         trip?.execution?.close()
         guard let planner, let trip else { throw SailError("请在设置中接入模型，或改用本机指令。") }
@@ -2363,7 +2394,10 @@ extension Navigator {
                 let intent: LocalIntent
                 let opening = policy.evidence
                 do {
-                    intent = try await local.interpret(trip.goal, preferred: policy.searchProvider, current: trip)
+                    let activation = routed && afterLaunch ?
+                        LocalIntent.Activation(prefix:trip.speechCoverage.acted,request:trip.goal) : nil
+                    intent = try await local.interpret(trip.goal,preferred:policy.searchProvider,current:trip,
+                                                       activation:activation)
                     if liveTool, routed, intent == .screen, let opening {
                         PlanCoordinator.current?.requestedScreen(opening)
                     }
@@ -2383,7 +2417,31 @@ extension Navigator {
                     return
                 }
                 if intent == .clarify, routed || !local.isPrivateSession {
-                    throw SailError("还不能确定你要做什么。请补充目标或要执行的动作。")
+                    let question = "请补充目标或要执行的动作。"
+                    guard liveTool, routed, let evidence = policy.evidence,
+                          let source = session.conversation.inputSource(evidence,task:trip.id),
+                          !session.actions.pending(trip.id), !holdingForSpeech, !awaitingSpeechRevision
+                    else { throw SailError(question) }
+                    // The tool saw an immutable prefix. Its clarification
+                    // cannot retire a later microphone revision, nor is it
+                    // permission to infer or dispatch the missing argument.
+                    let state = policy.liveCommand?(source.trimmed)
+                    if unresolvedSpeech == trip.id && unreviewedTurn == evidence.turn ||
+                        state == .listening || state == .revising || state == .awaitingTranscript {
+                        _ = try await awaitSpeech(token,message:"正在接收后续要求。",
+                                                  until:.now + SpeechCadence.associationLimit)
+                        try check(token)
+                        if addition?.worker == token { throw CancellationError() }
+                        guard self.trip?.id == trip.id, policy.evidence == evidence,
+                              session.conversation.owns(evidence,task:trip.id)
+                        else { throw CancellationError() }
+                    }
+                    var item = PlanItem(.ask(question))
+                    item.clarificationFor = evidence.id
+                    pending = [.direct(item)]
+                    fromModel = true
+                    next = .observe
+                    return
                 }
                 guard trip.requests + 1 < policy.requests else { throw SailError("本次任务还需要一步看屏规划，已达到请求上限。") }
             }
@@ -3051,6 +3109,10 @@ extension Navigator {
             } else if !labelsReady, policy.continuousLive, policy.runsDirectly, response.independentOfTextReading,
                context.visualOpening == nil, !readOnlyReturn, typing == nil, verifyAfterReturn == nil,
                draftCompletion == nil, spokenForm == nil, !localReturn {
+                reading.cancel()
+                words = source.words
+            } else if !labelsReady, context.visualOpening == nil,
+                      canSkipPageReading(response,in:source,trip:trip,token:token) {
                 reading.cancel()
                 words = source.words
             } else if !labelsReady, policy.continuousLive || relativeTarget, policy.runsDirectly, response.isPlainCoordinateClick,
@@ -3914,7 +3976,23 @@ extension Navigator {
                 let state = policy.liveCommand?(spoken.trimmed)
                 if state == .awaitingTranscript {
                     let woke = try await awaitSpeech(token,message:"听到新的声音，正在等转写。",input:evidence)
-                    guard woke else { throw SailError("新语音尚未确认，已停在输入之前。") }
+                    guard woke else {
+                        let focused:Bool
+                        if case .key(let key) = lastInput { focused = key.focusesBrowserAddress }
+                        else { focused = privateDispatch?.clickEffect == .editor }
+                        if focused, case .text(let value) = item.action, fromModel, !item.needsPermission,
+                           policy.modelDirected, policy.continuousLive, policy.runsDirectly,
+                           policy.evidence == evidence, unresolvedSpeech == nil, addition == nil,
+                           !readOnlyReturn, !localReturn, !hintsOnly, !rehearsal, !checkPrint,
+                           !current.inspectionOnly, !current.checkingPosition, session.entryQuestion == nil,
+                           let sent = privateDispatch, sent.task == current.id, sent.worker == token,
+                           sent.step == current.steps.count,
+                           let field = EmptyEditor(scene:scene,surface:surface) {
+                            session.conversation.deferEntry(value,after:sent,editor:field,
+                                                            evidence:evidence,ledger:session.actions)
+                        }
+                        throw SailError("新语音尚未确认，已停在输入之前。")
+                    }
                     continue
                 }
                 let talking = active && state != .ready
@@ -4132,6 +4210,14 @@ extension Navigator {
                         throw SailError(disposition == .stale ? "输入框或页面已变化，未提交。" :
                             "这个版本已发出提交，未重复操作，请核对结果。")
                     case .ordinary, .existing:
+                        // Assignment may refer to an earlier write even
+                        // when AX could no longer identify the editor. A
+                        // visual fallback cannot turn it into a bare key.
+                        if disposition == .existing, current.desktopCount == 0,
+                           case .unsubmitted? = session.conversation.linkedFact(
+                            for:current.id,display:policy.displayID,now:uptime())?.editor {
+                            throw SailError("未核实上次写入的控件和内容，未提交。")
+                        }
                         // Historical releases and parked tasks have no
                         // field witness. Keep their conservative fence.
                         let distinct = disposition == .existing && session.actions.distinctEditor(task:current.id,in:scene)
@@ -4223,6 +4309,14 @@ extension Navigator {
                            Data(spoken.utf8).range(of:Data(input.value.utf8)) == nil {
                             input.preceding = session.conversation.pendingArgument(before:evidence,in:current,
                                                                                    ledger:session.actions)
+                            if input.preceding == nil, checkedInput == nil, !checkPrint,
+                               policy.modelDirected, current.steps.isEmpty, !current.inspectionOnly,
+                               !current.checkingPosition, !awaitingPartial, !rehearsal, !evidence.editorOnly,
+                               let source = session.conversation.deferredSource(evidence,task:current.id,
+                                    value:input.value,in:scene,surface:surface,ledger:session.actions,now:uptime()) {
+                                input.preceding = source
+                                checkedInput = CheckedInput(request:evidence,value:input.value,origin:.deferred)
+                            }
                         }
                         let stamp = session.revision
                         let reading = try await checkSpokenValue(input,trip:current,scene:scene,token:token)
@@ -4279,7 +4373,7 @@ extension Navigator {
                     continue
                 }
                 finalMessage = (action == .manageWorkspace || trip?.rangeVerified == true) ? feedback : ""
-                if answering || checkedInput != nil {
+                if answering || checkedInput?.endsAtEntry == true {
                     session.entryQuestion = nil
                     releaseStream()
                     pending = Array(pending.prefix(1))
@@ -4435,10 +4529,16 @@ extension Navigator {
     // This is evidence for verification, never an instruction to submit.
     private func writtenInput(in scene:Snapshot) -> SailAction? {
         if let lastInput { return lastInput }
-        guard policy.continuousLive, let trip, let sent = privateDispatch,
+        guard policy.continuousLive, let trip else { return nil }
+        if let value = previousFields.onlyCompleteEntry(in:scene.focus),
+           session.actions.resumedWrite(task:trip.id,in:scene,value:value) {
+            return .text(value)
+        }
+        guard let sent = privateDispatch,
               sent.task == trip.id, sent.worker == run, sent.step == trip.steps.count,
               let entry = sent.writtenField, entry.screen == scene.monitor.id,
-              entry.page == scene.browserTitleID, entry.focus == scene.focus,
+              entry.page == scene.browserTitleID,
+              entry.focus == scene.focus || scene.confirmsWrite(sent.id,from:entry.focus),
               let text = previousFields.onlyCompleteEntry(in:scene.focus)
         else { return nil }
         return .text(text)
@@ -4851,16 +4951,28 @@ extension Navigator {
     }
 
     private struct CheckedInput {
-        enum Origin { case correction(SpeechDispatch.FocusedEditor), editor(EmptyEditor) }
+        enum Origin { case correction(SpeechDispatch.FocusedEditor), editor(EmptyEditor), deferred }
         let request:SpeechRequest
         let value:String
         let origin:Origin
+
+        // Corrections and quoted fragments authorize only a write. A
+        // continuation was planned anew with the latest instruction. Any
+        // proposed next step still needs the normal fresh receipt checks.
+        var endsAtEntry:Bool {
+            if case .deferred = origin { return false }
+            return true
+        }
     }
 
     private func validInput(_ source:CheckedInput, scene:Snapshot, task:UUID) -> Bool {
         guard let evidence = policy.evidence, let previous = evidence.task,
               trip?.id == task, unresolvedSpeech == nil, addition == nil, source.request == evidence else { return false }
         switch source.origin {
+        case .deferred:
+            return trip?.steps.isEmpty == true &&
+                session.conversation.deferredSource(evidence,task:task,value:source.value,in:scene,
+                    surface:surface,ledger:session.actions,now:uptime()) != nil
         case .editor(let target):
             guard previous == task, evidence.editorOnly,
                   let words = session.conversation.inputSource(evidence,task:task),
@@ -4978,6 +5090,14 @@ extension Navigator {
             throw SailError("已停用滑杆控制，未发送输入。")
         }
         let recheckForm = draftCompletion != nil || previousFields.beforeSubmission(item, in: scene, goal: goal)
+        let fieldVersion:UUID?
+        if case .fresh(let version) = submission { fieldVersion = version } else { fieldVersion = nil }
+        func sameDelivery(_ frame:Snapshot) -> Bool {
+            guard deliveryScreen == frame.monitor.id, let deliveryFocus else { return false }
+            if deliveryFocus == frame.focus { return true }
+            guard let fieldVersion, case .key(let chord) = action, chord.description == "return" else { return false }
+            return frame.confirmsWrite(fieldVersion,from:deliveryFocus)
+        }
         // Only a non-sensitive single field completely filled by this very
         // step can avoid a page-wide OCR pass. Recheck after every await.
         let nativeCandidate: String? = {
@@ -4987,7 +5107,7 @@ extension Navigator {
                   case .key(let key) = action, key.description == "return",
                   case .text(let text) = writtenInput(in:scene),
                   text == previousFields.onlyCompleteEntry(in:scene.focus),
-                  scene.focus == deliveryFocus, deliveryScreen == scene.monitor.id,
+                  sameDelivery(scene),
                   scene.sameEditor(as:scene) else { return nil }
             return text
         }()
@@ -5011,7 +5131,7 @@ extension Navigator {
             try check(token)
             updated = try await observe(trip?.viewRule?.needsSortLabel != true && rangeRequest == nil && typing == nil && (!recheckForm || nativeCandidate != nil) && spokenForm == nil ? .image : .words, token)
             if let value = nativeCandidate, let reader = surface as? any OwnEntryChecking {
-                var evidence:EntryEvidence = updated.sameEditor(as:scene) && canReviewEntry(updated)
+                var evidence:EntryEvidence = updated.sameWrittenEditor(as:scene) && canReviewEntry(updated)
                     ? reader.checkOwnEntry(value,in:updated.focus) : .changed
                 // Web editors can publish their range before their value.
                 // Re-sample once at the next capture, never retype and
@@ -5023,7 +5143,7 @@ extension Navigator {
                     let fresh = try await observe(evidence == .unavailable ? .words : .image, token,
                                                   confirmingWith:surface as? any SettlingSurface)
                     try check(token)
-                    guard fresh.sameEditor(as:first), fresh.sameEditor(as:scene),
+                    guard fresh.sameWrittenEditor(as:first), fresh.sameWrittenEditor(as:scene),
                           fresh.taken > first.taken, canReviewEntry(fresh),
                           !surface.inputIsHeld, !stopAfterDispatch, addition == nil,
                           !awaitingSpeechRevision, !holdingForSpeech,
@@ -5075,7 +5195,7 @@ extension Navigator {
         }
         func canReviewEntry(_ frame: Snapshot) -> Bool {
             directInput() && recheckForm && draftCompletion == nil && !item.needsPermission
-                && interruptedAction == nil && deliveryScreen == frame.monitor.id && deliveryFocus == frame.focus
+                && interruptedAction == nil && sameDelivery(frame)
         }
         if recheckForm && !exactEntry {
             do {
@@ -5345,8 +5465,6 @@ extension Navigator {
                 throw SailError("待复制的文字已无法在当前窗口核实，未输入。")
             }
         }
-        let fieldVersion:UUID?
-        if case .fresh(let version) = submission { fieldVersion = version } else { fieldVersion = nil }
         let submittedValue = fieldVersion == nil ? nil : previousFields.onlyCompleteEntry(in:updated.focus)
         if checkSubmission {
             guard let id = trip?.id, session.actions.disposition(item,task:id,in:updated) == submission else {
@@ -5429,6 +5547,7 @@ extension Navigator {
         let previousFirst = firstDispatchAt
         let dispatchEvidence = policy.evidence
         var searchTargetLost = false
+        var heardBeforePosting = false
         let sending: SpeechDispatch?
         if policy.continuousLive, let trip, (planner as? ModelPlanner)?.isPrivateSession == true {
             let moment = rangeMoment ?? InputMoment.tracking(action)
@@ -5471,7 +5590,10 @@ extension Navigator {
                     // Local voice may have resumed during pointer travel,
                     // even before a new transcript fragment arrives.
                     let state = self.policy.liveCommand?(source.trimmed)
-                    if state == .awaitingTranscript { return false }
+                    if state == .awaitingTranscript {
+                        heardBeforePosting = true
+                        return false
+                    }
                     if recheckBoundary, self.speakingForTask?(taskID) == true,
                        state != .ready { return false }
                 }
@@ -5566,6 +5688,23 @@ extension Navigator {
             withdrawDispatch()
             timing?.end(.superseded)
             awaitingPartial = false
+            // The speech fence may close between the preflight and key
+            // down. Treat it like the same fence at the top of the loop.
+            // Keep only the last proposal, never its lease or approval.
+            // On wake the normal speech, target and value checks run again.
+            if heardBeforePosting, !searchTargetLost, !stopAfterDispatch, !surface.inputIsHeld,
+               let sending, session.actions.owns(sending.id), let fieldVersion,
+               updated.editorWrite == fieldVersion, exactEntry, fromModel, decision == .allow,
+               !item.needsPermission, pending.count == 1, stepStream?.finished != false,
+               stepStream?.hasIssue != true, addition == nil, unresolvedSpeech == nil,
+               let evidence = dispatchEvidence, evidence == self.policy.evidence,
+               session.conversation.owns(evidence,task:sending.task),
+               let source = session.conversation.inputSource(evidence,task:sending.task),
+               self.policy.liveCommand?(source.trimmed) == .awaitingTranscript {
+                releaseStream()
+                basis = updated
+                return false
+            }
             trip?.execution?.close()
             releaseStream()
             pending = []
@@ -5949,14 +6088,15 @@ extension Navigator {
             settlingHistory.dispatched(action, in: updated, run: token, policy: policy, elapsed: duration)
         }
         if action.opensApplication {
-            if let sending { session.actions.observed(sending.id) }
             // The old window cannot become a resume point for the app being opened.
             deliveryFocus = nil
             deliveryScreen = policy.continuousLive ? updated.monitor.id : nil
             windowBookmark = nil
             basis = nil
-            if case .webSearch = action, !fromModel, let sent = sending, let moment = sent.moment,
-               moment.searchLanding != nil {
+            if case .webSearch = action, let sent = sending, let moment = sent.moment,
+               moment.first != nil || moment.searchLanding != nil {
+                // Browser acceptance proves dispatch only. A missing probe
+                // leaves an uncertain receipt, just like a pending result.
                 transition(.waiting,"已发出搜索，正在核对结果页。")
                 let landing = try await moment.reviewSearch {
                     self.run == token && self.trip?.id == sent.task && self.privateDispatch?.id == sent.id &&
@@ -5967,11 +6107,12 @@ extension Navigator {
                 switch landing {
                 case .redirectLoop:
                     throw SailError("搜索页反复重定向，未显示结果。可在设置中选择其他搜索服务，未自动重试。")
-                case .pending:
+                case .pending, nil:
                     throw SailError("已向浏览器发送搜索，尚未核实结果页。未重复提交。")
-                case .results, nil: break
+                case .results: break
                 }
             }
+            if let sending { session.actions.observed(sending.id) }
             if fromModel {
                 if case .webSearch = action {
                     feedback = "搜索请求已处理。依据当前结果页完成未做的后续要求，不要重复搜索或另开相同页面。"
@@ -6531,6 +6672,20 @@ extension Navigator {
                held == nil, addition == nil, !surface.inputIsHeld, !stopAfterDispatch,
                !hintsOnly, !readOnlyReturn, stepStream?.hasIssue != true, spokenForm == nil {
                 var effect = SettlingEvidence.localEffect(action,needs:dependency,before:before,prior:last,now:newer)
+                // A fresh, empty AX editor after a focus shortcut is
+                // enough to request the next observation. It grants no
+                // write and does not certify that a new tab was created.
+                if dependency == .observe || dependency == .type,
+                   case .key(let key) = action, key.focusesBrowserAddress,
+                   newer.taken > before.taken, newer.monitor == before.monitor,
+                   newer.monitors == before.monitors, newer.focus.sameWindow(as:before.focus),
+                   newer.windowBounds == before.windowBounds, newer.focus.launched != nil,
+                   BrowserNavigation.supports(newer.focus.bundle), newer.sameEditor(as:newer),
+                   newer.focus.field != before.focus.field || newer.browserTitleID != before.browserTitleID,
+                   EmptyEditor(scene:newer,surface:surface) != nil {
+                    try check(token)
+                    return newer
+                }
                 // A queued keystroke needs a recipient, not a quiet page.
                 // The focused field may already have been empty when the
                 // click landed. This ends the wait only. Always run the
@@ -6560,7 +6715,9 @@ extension Navigator {
                 if !checkedWrite, dependency == .submit || dependency == .observe,
                    case .text(let text) = action, !text.isEmpty, text.count == delivered,
                    (dependency == .submit || last.taken > before.taken), newer.taken > last.taken,
-                   newer.sameEditor(as:before), newer.sameEditor(as:last),
+                   (newer.sameEditor(as:before) && newer.sameEditor(as:last)) ||
+                        privateDispatch.map({ $0.worker == token && $0.issued != nil &&
+                            newer.witnessedWrite($0.id,since:before) }) == true,
                    previousFields.onlyCompleteEntry(in:newer.focus) == text,
                    !Boundary.sensitive(trip?.goal ?? ""), let reader = surface as? any OwnEntryChecking {
                     let entry = reader.checkOwnEntry(text,in:newer.focus)
@@ -7587,9 +7744,9 @@ extension Navigator {
         parkForReplacement(preserving:nil)
     }
 
-    private func parkForReplacement(preserving target: UUID?) -> Bool {
+    private func parkForReplacement(preserving target: UUID?, keepingWrite:UUID? = nil) -> Bool {
         guard phase.active else { return true }
-        if phase != .paused { pause("已交还控制，准备切换任务。") }
+        if phase != .paused { interruptWorker("已交还控制，准备切换任务。",changeAt:nil,keepingWrite:keepingWrite) }
         if returning != nil {
             // The old record is still parked while the window is being verified.
             cancelWorker()
@@ -7635,7 +7792,8 @@ extension Navigator {
         let now = uptime()
         if policy.continuousLive, !outsideConversation.contains(trip.id) {
             session.conversation.keep(trip,display:policy.displayID,now:now,detail:status,
-                                      unresolved:interruptedAction != nil || issuedLastControl || typing != nil)
+                                      unresolved:session.actions.pending(trip.id) || interruptedAction != nil || issuedLastControl || typing != nil,
+                                      ledger:session.actions,fields:previousFields)
         }
         let row = ParkedTask(
             state: state, writing: .init(continuation: typing, completion: draftCompletion),
@@ -7670,7 +7828,7 @@ extension Navigator {
         }
         savedRuns.removeAll { $0.row.id == trip.id }
         savedRuns.append(slot)
-        cancelWorker()
+        cancelWorker(keepingWrite:keepingWrite)
         pending = []
         self.trip = nil
         basis = nil
@@ -9134,7 +9292,7 @@ extension Navigator {
            policy.continuousLive, planner === model, policy.displayID == limits.displayID,
            request.purpose == .resolve || request.purpose == .plan || request.purpose == .repair {
             coordinator.keep(current,display:policy.displayID,now:uptime(),detail:status,
-                             unresolved:session.actions.pending(current.id))
+                             unresolved:session.actions.pending(current.id),ledger:session.actions,fields:previousFields)
         }
         let assignment = coordinator.assign(request,words:words,trip:trip,display:limits.displayID,
                                             phase:phase,now:uptime())
@@ -9215,7 +9373,8 @@ extension Navigator {
             return blocked("上一步可能已发出，请核对后再继续。")
         }
         if nextPolicy.needsAssignment || request.purpose == .observe {
-            if !request.requiresBoundaryCheck && !request.checksCompletion { nextPolicy.liveCommand = nil }
+            if !request.requiresBoundaryCheck && !request.checksCompletion &&
+                nextPolicy.assessment?.unsubmittedEntry == nil { nextPolicy.liveCommand = nil }
             nextPolicy.planningRoute = .visual
             nextPolicy.visualIntent = true
             nextPolicy.preferPlanner = true
@@ -9373,21 +9532,57 @@ extension Navigator {
                 }
                 session.conversation.retainInput(text,from:priorSpeech,for:request,task:current.id)
             }
-            session.conversation.link(current.id,to:prior,confirmed:prior.uncertain)
+            session.conversation.link(current.id,to:prior,confirmed:prior.uncertain,
+                                      extending:reading.relation == .extend && reading.complete == true)
         }
         switch reading.relation {
         case .unaffected: throw SailError("无法为新任务使用旧的操作授权。")
         case .aside: return Proposal([.doAction(.answer("已忽略这段非操作内容。"))],after:.complete)
         case .duplicate:
             guard let prior else { throw SailError("未找到对应的执行记录。") }
-            guard prior.entry.phase == TravelPhase.finished.rawValue || prior.uncertain else {
-                throw SailError("已收到相同要求。上一步尚未完成，请确认要继续的操作。")
+            // A duplicate is settled by the original receipt. An untyped
+            // answer here would trigger the no-action recovery planner.
+            guard request.effect != .fresh else {
+                return clarify("这一步已有记录，请确认是否要重新执行。")
             }
-            return Proposal([.doAction(.answer("这一步已有完成回执。"))],after:.complete)
+            let detail:String
+            if case .submitted = prior.editor {
+                detail = "已核对上一步提交的结果，没有重复提交。"
+            } else if prior.entry.phase == TravelPhase.finished.rawValue || prior.uncertain {
+                detail = "这一步已有完成回执。"
+            } else {
+                return clarify("已收到相同要求。上一步尚未完成，请确认要继续的操作。")
+            }
+            var item = PlanItem(.answer(detail))
+            item.replyOutcome = .satisfied
+            return Proposal([.direct(item)],after:.complete)
         case .incomplete: return clarify("请说明要继续操作哪个目标。")
         case .extend,.correct,.separate: break
         }
         guard reading.complete == true else { return clarify("请补充完整的操作目标。") }
+        if reading.submitEntry {
+            // Resolve the reference and propose the key in one inference.
+            // No old coordinates, keys, approvals or unverified text cross
+            // tasks. The normal preflight and the driver must both agree.
+            let frame = context.scene
+            guard let prior, reading.relation == .extend,
+                  assessment.pendingEntry(in:frame) == slot,
+                  case .unsubmitted(let write,let range) = prior.editor,
+                  !current.inspectionOnly, !current.checkingPosition, !readOnlyReturn,
+                  current.steps.isEmpty, !planRecovery.isRecovering,
+                  !Boundary.sensitive(current.goal), !ConversationHistory.privateContent(current.goal),
+                  let reader = surface as? any OwnEntryChecking,
+                  let value = String(data:Data(prior.entry.request.utf8)[range],encoding:.utf8),
+                  reader.checkOwnEntry(value,in:frame.focus) == .exact,
+                  !surface.inputIsHeld, !stopAfterDispatch,
+                  session.actions.continueEntry(write,from:prior.id,to:current.id,in:frame,value:value)
+            else { return clarify("没有确认原输入框和内容，未提交。请确认当前目标。") }
+            deliveryFocus = frame.focus
+            deliveryScreen = frame.monitor.id
+            previousFields.record(value,at:frame.focus,startedEmpty:true)
+            lastEntry = value
+            return Proposal([.doAction(.key(try Chord("return")))],after:.observe)
+        }
         if let prior {
             feedback = prior.uncertain ?
                 "已核对之前的提交结果。仅处理新增要求，不要重发。" :
