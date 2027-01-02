@@ -104,6 +104,8 @@ enum InputDependency {
     package internal(set) var entryVersion:UUID?
     // Available only during the final check of a complete, owned entry.
     package internal(set) var submittingEntry:String?
+    // Set only after the native executor matched a new window to this key.
+    package var createdWindow: UInt32?
     // Read-only, scoped to the browser that received this exact URL.
     package var searchLanding:(@MainActor () async -> BrowserDestination.Landing)?
     // Check the existing tab. Never launch another navigation.

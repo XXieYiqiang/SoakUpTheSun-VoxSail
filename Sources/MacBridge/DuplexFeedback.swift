@@ -73,7 +73,7 @@ struct DuplexFeedback {
             }
             if isChat { return "已收到这句话，实时模型 还没有回复。你可以继续说。" }
             if !spelling && !recovering {
-                return "听到声音，尚未收到文字。可在「边听边准备」启用本机听写。"
+                return "听到了声音，尚未收到实时转写。可以继续补充或重复刚才的话。"
             }
             return "听到了声音，尚未收到回复。可以直接再说一次。"
         }

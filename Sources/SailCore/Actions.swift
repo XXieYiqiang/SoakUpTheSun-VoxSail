@@ -358,6 +358,11 @@ public enum SailAction: Hashable, Sendable {
     }
 }
 
+/// A visual model can describe an outcome. It cannot provide an input receipt.
+enum ReplyOutcome: String, CaseIterable, Sendable {
+    case answer, satisfied, blocked
+}
+
 public struct PlanItem: Hashable, Sendable {
     public var action: SailAction
     public var reason: String
@@ -367,6 +372,9 @@ public struct PlanItem: Hashable, Sendable {
     /// Local delivery hints. Neither is accepted from the model's wire format.
     package var reuseLinkTab = false
     package var verifySearchTab = false
+    // The lightweight planner can pick a named application without a
+    // visual frame. Only that proposal may reuse a matching speech vote.
+    var selectedApplication = false
     package var destinationWindow: UInt32?
     /// Set only by the on-device resolver. A disappeared accessibility
     /// target must never turn into a coordinate-only tap.
@@ -374,6 +382,7 @@ public struct PlanItem: Hashable, Sendable {
     package var requiresMenuPress = false
     public var replyPin: Pin?
     public var isFinding = false
+    var replyOutcome: ReplyOutcome?
     var passiveWait = false
     // Bound locally after an incomplete assignment, never decoded from a tool call.
     var clarificationFor: UUID?

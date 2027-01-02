@@ -3,17 +3,29 @@ import SailCore
 
 /// Some browsers put completions in a separate WindowServer surface. It
 /// can receive clicks while the original field continues to receive keys.
-/// Only a surface witnessed at or during this write can be bound. Never
-/// adjust hit testing, the media stream or the global window ordering.
+/// Bind the write to the actual editor. A list can disappear, resize or
+/// be recreated. It never receives keyboard authority of its own.
 @MainActor struct EditorOverlay {
     let version:UUID
     let owner:Focus
     let monitor:Monitor
     let bounds:CGRect
     let page:Int
-    let layer:UInt32
     let count:Int
-    private let ownsKeyboard:@MainActor () -> Bool
+    private let insertion:@MainActor () -> Resolution
+
+    enum Resolution:String {
+        case host, suggestion, display, application, field, protectedInput, geometry, window, page
+        case missingField, missingWindow, missingPage, inaccessible, modal, textLength, selection
+
+        var verified:Bool { self == .host || self == .suggestion }
+        var transient:Bool {
+            switch self {
+            case .missingField, .missingWindow, .missingPage, .inaccessible: return true
+            default: return false
+            }
+        }
+    }
 
     // A completion list may already be visible when typing starts.
     // Bind the keyboard window before recording the write. The list may
@@ -50,8 +62,14 @@ import SailCore
         return window.ownsInsertionPoint(in:bounds,units:0)
     }
 
-    init?(write:UUID, in scene:Snapshot, overlay:UInt32, units:Int,
+    init?(write:UUID, in scene:Snapshot, overlay:UInt32?, units:Int,
           ownsKeyboard:@escaping @MainActor () -> Bool) {
+        self.init(write:write,in:scene,overlay:overlay,units:units,
+                  insertion:{ ownsKeyboard() ? .host : .inaccessible })
+    }
+
+    init?(write:UUID, in scene:Snapshot, overlay:UInt32?, units:Int,
+          insertion:@escaping @MainActor () -> Resolution) {
         let f = scene.focus
         guard f.process > 0, f.launched != nil, f.window != 0, overlay != 0, overlay != f.window,
               !f.isDesktop, !f.secure, f.textFocus == true, f.field?.isEmpty == false,
@@ -64,21 +82,43 @@ import SailCore
         monitor = scene.monitor
         bounds = window
         page = title
-        layer = overlay
         count = units
-        self.ownsKeyboard = ownsKeyboard
+        self.insertion = insertion
+    }
+
+    func resolve(_ front:Focus, windows:[SystemView.VisibleWindow], display:UInt32?) -> Resolution {
+        guard display == monitor.id else { return .display }
+        guard !front.secure else { return .protectedInput }
+        guard front.process == owner.process, front.bundle == owner.bundle,
+              front.launched == owner.launched, !front.isDesktop else { return .application }
+        guard front.window != 0 else { return .missingWindow }
+        guard front.field != nil, front.textFocus != nil else { return .missingField }
+        guard front.field == owner.field, front.textFocus == true else { return .field }
+        guard case .bounds = front.editorArea else { return .missingField }
+        var candidate = front
+        candidate.window = owner.window
+        guard candidate == owner else { return .geometry }
+        let same = front.window == owner.window
+        let host: SystemView.VisibleWindow
+        if same {
+            guard let top = windows.first(where:{ $0.process == owner.process && $0.ordinary })
+            else { return .missingWindow }
+            host = top
+        } else {
+            guard let parent = Self.parent(of:front,in:windows) else { return .window }
+            host = parent
+        }
+        guard host.id == owner.window else { return .window }
+        guard host.bounds == bounds else { return .geometry }
+        guard let title = SystemView.browserTitleID(of:owner,in:windows) else { return .missingPage }
+        guard title == page else { return .page }
+        let result = insertion()
+        guard result == .host else { return result }
+        return same ? .host : .suggestion
     }
 
     func matches(_ front:Focus, windows:[SystemView.VisibleWindow], display:UInt32?) -> Bool {
-        guard display == monitor.id, front.window == layer else {
-            return false
-        }
-        var underlying = front
-        underlying.window = owner.window
-        guard underlying == owner else { return false }
-        guard let next = Self.parent(of:front,in:windows), next.id == owner.window, next.bounds == bounds,
-              SystemView.browserTitleID(of:owner,in:windows) == page else { return false }
-        return ownsKeyboard()
+        resolve(front,windows:windows,display:display) == .suggestion
     }
 
     func permits(_ action:SailAction, in frame:Snapshot, moment:InputMoment?,

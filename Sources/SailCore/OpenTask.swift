@@ -11,6 +11,9 @@ package struct OpenSpeech: Sendable, Equatable {
     let prefix: String
     let quiet: Bool
     var awaitingVerdict = false
+    // Only a speculative re-read of an admitted prefix shares the
+    // caption merge interval. A keyed decision never waits for this job.
+    var reviewAllowance: Duration = .zero
     // A score arrived after we started reading this exact spelling.
     // Do not start another read or consume it until the caller is ready.
     var retainOnly = false
@@ -350,8 +353,10 @@ package struct OpenTaskReading: Sendable, Equatable {
             pending.cancel()
             attempt(job)
         } else {
-            pending.collect(job,from:started ?? now,now:now,quiet:speech.awaitingVerdict ? maximum : quiet,
-                            maximum:maximum) { [weak self] value in
+            let extra = speech.awaitingVerdict ? min(maximum,speech.reviewAllowance) : .zero
+            let limit = maximum + extra
+            pending.collect(job,from:started ?? now,now:now,quiet:speech.awaitingVerdict ? limit : quiet,
+                            maximum:limit) { [weak self] value in
                 self?.attempt(value)
             }
         }

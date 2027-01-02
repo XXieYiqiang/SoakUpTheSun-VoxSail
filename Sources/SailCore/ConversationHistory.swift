@@ -52,7 +52,6 @@ public struct ConversationHistory: Sendable {
         let turn:Int
         let admitted:String
         let term:String
-        let supportedSuffix:Int?
         let time:TimeInterval
     }
     public struct Snapshot: Encodable, Sendable, Equatable {
@@ -64,9 +63,6 @@ public struct ConversationHistory: Sendable {
         // Routing-only fields must never be serialized with unrelated history.
         enum CodingKeys:String,CodingKey { case tasks, device, dialogue, currentTask, silenceMilliseconds }
         var lookup:LookupEvidence?
-        var disputedTarget:NameAgreement.Label?
-        var disputedNameTurn: Int? = nil
-        var earlierName: String? = nil
         var recentTurns: [String] { dialogue.filter { $0.role == .user }.map(\.text) }
         var empty: Bool { tasks.isEmpty && device == nil && dialogue.isEmpty && silenceMilliseconds == nil }
         /// The utterance timer can divide a name or number. Supply a
@@ -104,7 +100,6 @@ public struct ConversationHistory: Sendable {
     private var lastInput: TimeInterval?
     private var staged: (turn:Int, text:String, at:TimeInterval)?
     var lookup:LookupEvidence?
-    var nameCheck: (turn:Int, target:NameAgreement.Label, earlier:String?, time:TimeInterval)?
     private var repair: (turn:Int, previous:UUID, at:TimeInterval)?
     private var device: (String, TimeInterval)?
     public var revision: UInt64 { journal.version }
@@ -230,13 +225,6 @@ public struct ConversationHistory: Sendable {
            let latest = dialogue.last(where:{ $0.role == .user && $0.kind == "request" }),
            latest.task == owner, latest.turn == lookup.turn, latest.text.trimmed == lookup.admitted {
             result.lookup = lookup
-        }
-        if let check = nameCheck, (0...15).contains(now-check.time) {
-            result.disputedNameTurn = check.turn
-            result.disputedTarget = check.target
-            if let name = check.earlier, dialogue.contains(where:{ $0.role == .user && $0.text.contains(name) }) {
-                result.earlierName = name
-            }
         }
         return result
     }

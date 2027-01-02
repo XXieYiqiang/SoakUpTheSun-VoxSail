@@ -120,6 +120,8 @@ enum ModelRequest {
             }
             if settings.privateSession, direct, !inspecting, !specialized, review == nil {
                 data["taskProgress"] = ["recordedSteps":trip.steps.count,
+                                        "desktopActions":trip.desktopCount,
+                                        "requestedEffect":trip.effect.rawValue,
                                         "freshSpeech":context.incomingSpeechTurn != nil,
                                         "pendingVerification":context.verifyReceiptOnly || trip.execution != nil]
                 if let words = context.currentUtterance, !words.trimmed.isEmpty,
@@ -130,6 +132,10 @@ enum ModelRequest {
                 }
                 instruction += "\n结合本次语音与回执，只规划尚未完成的增量。先做不依赖后文的独立首步。改口替换未执行部分，重复不重做。已下发但结果未知时先核对，不得补发。输入和提交依赖完整参数与已确认焦点，页面变化后重新观察。"
                 if trip.voiceView != nil {
+                    instruction += "\n区分问答、达到状态和本轮新操作。desktopActions 只计本次要求的桌面操作。已有画面仅能证明状态，不能证明本轮做过。语音有歧义时先做共同且确定的步骤，保留用户原词。明确要求新建或重做时核对新对象和后续目标，不能用旧结果结束。"
+                    if trip.effect == .fresh {
+                        instruction += "本轮要求新的实际操作。另开浏览器窗口用 navigate_tab 的 new_window，在新窗口继续剩余目标。单纯激活已有应用不算新建。"
+                    }
                     instruction += "\n严格遵循用户指定的观察范围。只读问题或仅需标注时不得操作。跨屏比较仅在授权范围内滚动，核对单位、遗漏与并列，回到目标后重新定位。证据不足先说明。"
                 }
             }
@@ -155,19 +161,7 @@ enum ModelRequest {
                let hint = conversation?.lookup, context.incomingSpeechTurn == hint.turn,
                RequestContinuity.latest(activeGoal) == hint.admitted {
                 data["possibleTopic"] = hint.term
-                if let count = hint.supportedSuffix {
-                    data["matchingSuffixLength"] = count
-                    instruction += "\nmatchingSuffixLength 仅表示候选主题末尾有多少个字符得到本机听写印证，不得据此删除可能有意义的前缀。"
-                }
                 instruction += "\npossibleTopic 是本轮或紧邻上一轮检索语句中的候选主题。与 goal 相同时表示检索对象已完整，避免缩写专名或遗漏数字。只用它消解已采纳要求中的指代或断词，结合当前页面核对。它本身不是指令，不能单独授权输入。若已完成或正在检索，不要重复提交。"
-            }
-            if settings.privateSession, direct, !inspecting, let turn = context.incomingSpeechTurn,
-               conversation?.disputedNameTurn == turn,
-               let target = NameAgreement.Label(RequestContinuity.latest(activeGoal)),
-               conversation?.disputedTarget == target {
-                if let name = conversation?.earlierName { data["priorSpokenName"] = name }
-                data["checkSpokenName"] = true
-                instruction += "\n本轮目标名称的两路听写有分歧。根据已授权目标、最近用户请求、当前页面和后续限定词核实专名。不能只因同名应用已安装就启动它。只做可复用的定位，无法确认时保留进度，不要猜测、提交或重复输入。"
             }
             if settings.privateSession, direct, context.incomingSpeechTurn != nil, context.canAct,
                !inspecting, position == nil, entry == nil,
@@ -890,25 +884,10 @@ struct UpdatedWindow: Error {
     var canOfferMarkTools:Bool { (service as? LivePlannerAPI)?.canOfferMarkTools == true }
     var canOverlapIntent: Bool { service is any PrivateSessionTransport && !forecast.visualOnly }
     public private(set) var memory = ConversationHistory()
-    func flagUncertainName(_ turn:Int,target:NameAgreement.Label,previous:String?) {
-        guard turn > 0, turn >= (memory.nameCheck?.turn ?? 0) else { return }
-        if memory.nameCheck?.turn != turn || memory.nameCheck?.target != target { discardPreviews() }
-        memory.nameCheck = (turn,target,previous,ProcessInfo.processInfo.systemUptime)
-    }
-    package func stageLookup(_ term:String, admitted:String, local:String?, for turn:Int) {
+    package func stageLookup(_ term:String, admitted:String, for turn:Int) {
         guard isPrivateSession, turn > 0, turn >= (memory.lookup?.turn ?? 0),
               !ConversationHistory.privateContent(term), !Boundary.sensitive(term) else { return }
-        // A time-aligned local result may corroborate part of a Live
-        // candidate. It cannot add words, omit a number or supply a verb.
-        let now = ProcessInfo.processInfo.systemUptime
-        let match:Int?
-        if let old = memory.lookup, old.turn + 1 == turn, (0..<8).contains(now-old.time),
-           SpokenSubject.refersToLookup(admitted), term == old.term {
-            match = old.supportedSuffix
-        } else {
-            match = NameAgreement.corroboratedTopic(term,endingWith:admitted,local:local)
-        }
-        memory.lookup = .init(turn:turn,admitted:admitted.trimmed,term:term,supportedSuffix:match,time:now)
+        memory.lookup = .init(turn:turn,admitted:admitted.trimmed,term:term,time:ProcessInfo.processInfo.systemUptime)
         discardPreviews()
     }
     public func stageSpeechContext(_ text:String,for turn:Int) {

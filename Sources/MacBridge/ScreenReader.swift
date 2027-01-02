@@ -281,11 +281,25 @@ struct ScreenScope:Equatable {
             else { return raw }
             return (target.focus,target.bounds,raw.windows)
         }
-        guard browser == entry.owner.process, entry.matches(raw.focus,windows:raw.windows,display:display) else {
-            editorOverlay = nil
-            return raw
+        // A capture without a browser/display identity cannot authenticate
+        // an editor. It also has no authority to discard another capture's write.
+        guard let browser, let display else { return raw }
+        var current = raw
+        var result = entry.resolve(current.focus,windows:current.windows,display:display)
+        if result.transient, browser == entry.owner.process {
+            // Quartz and AX sample independently while a completion panel opens.
+            // Retry only a missing observation, never a different target.
+            try await Task.sleep(for:.milliseconds(32))
+            try Task.checkCancellation()
+            current = try await SystemView.sample(desktopOn:display,browser:browser)
+            guard editorOverlay?.version == lease else { return current }
+            result = entry.resolve(current.focus,windows:current.windows,display:display)
         }
-        return (entry.owner,entry.bounds,raw.windows)
+        guard browser == entry.owner.process, result.verified else {
+            if !result.transient { editorOverlay = nil }
+            return current
+        }
+        return (entry.owner,entry.bounds,current.windows)
     }
     private var planningBoundary:TimeInterval = 0
     func invalidatePlanningFrames() {

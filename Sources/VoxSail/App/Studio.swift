@@ -1148,10 +1148,6 @@ extension Studio {
                 guard let call, call.sessionID == session else { return .unavailable }
                 return call.commandState(for: words, turn: turn)
             }
-            policy.disputesSpelling = { [weak call] evidence, words, value in
-                guard let call, call.sessionID == session else { return false }
-                return call.disputesSpelling(evidence,words:words,value:value)
-            }
         }
         policy.canReviewMarks = { [weak self] in
             guard let self else { return false }

@@ -370,4 +370,30 @@ import Foundation
         default: return nil
         }
     }
+
+    /// Supply the immediately preceding accepted microphone turn only
+    /// to the independent reader. It may supply context, never a command.
+    func pendingArgument(before request:SpeechRequest, in trip:Trip, ledger:ActionLedger) -> String? {
+        guard request.turn > 1, request.task == trip.id, request.purpose == .extend,
+              request.correctionStart == nil, !request.checksPause, !request.editorOnly,
+              request.decisionSource != nil, !request.checksCompletion, !trip.inspectionOnly,
+              !ledger.pending(trip.id), let words = inputSource(request,task:trip.id),
+              !Boundary.sensitive(words), !ConversationHistory.privateContent(words),
+              let bound = intents[request.id]?.revision,
+              bound.goal(for:words).utf8.elementsEqual(trip.goal.utf8) else { return nil }
+        let parents = intents.values.filter {
+            $0.state == .superseded(request.id) && $0.revision?.trip == trip.id &&
+                $0.request.turn == request.turn-1
+        }
+        guard parents.count == 1, let parent = parents.first, let old = parent.revision,
+              parent.request.purpose == .plan || parent.request.purpose == .extend,
+              parent.request.correctionStart == nil, parent.request.decisionSource != nil,
+              parent.request.receivedAt <= request.receivedAt,
+              parent.request.receivedAt.duration(to:.now) < .seconds(Self.lifetime),
+              !Boundary.sensitive(old.spoken), !ConversationHistory.privateContent(old.spoken),
+              !old.spoken.trimmed.isEmpty, !old.spoken.contains(LiveRevision.additionSeparator),
+              trip.goal.utf8.elementsEqual((old.goal(for:old.spoken) + LiveRevision.additionSeparator + words).utf8),
+              ledger.hasUnfilledTarget(task:trip.id,intent:parent.request.id) else { return nil }
+        return old.spoken
+    }
 }

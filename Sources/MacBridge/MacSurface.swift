@@ -526,8 +526,10 @@ import SailCore
         if let p = effective.point {
             let position = monitor.position(p)
             guard !covered(position) else {
-                if case .scroll = effective { throw ObstructedTarget(reason:.covered) }
-                throw SailError("提示栏遮住了目标，请移动提示栏后再试。")
+                switch effective {
+                case .scroll, .click, .hover: throw ObstructedTarget(reason:.covered)
+                default: throw SailError("提示栏遮住了目标，请移动提示栏后再试。")
+                }
             }
             let automaticPointer: Bool
             switch effective {
@@ -614,6 +616,13 @@ import SailCore
         // only the window identity and the count of the submitted prefix.
         // Capture the original tab identities before issuing the only shortcut.
         let originalTabs = item.verifySearchTab ? await tabs(in:verified) : nil
+        let opening:SystemView.WindowCreation?
+        if case .key(let key) = effective, key.description == BrowserNavigation.newWindow.shortcut,
+           BrowserNavigation.supports(expected.bundle), automaticOperation() {
+            guard let creation = SystemView.WindowCreation(scene:verified,windows:SystemView.browserWindows(expected.process))
+            else { throw SailError("未能核对浏览器原有窗口，未发送新建快捷键。") }
+            opening = creation
+        } else { opening = nil }
         try InputMoment.current?.checkAdmission()
         try Task.checkCancellation()
         let editorWindow: AccessibilityProbe.WindowWitness?
@@ -773,9 +782,9 @@ import SailCore
                 let beforeKey: Bool
                 if case .key = item.action { beforeKey = !lastCheck.isFinite } else { beforeKey = false }
                 lastCheck = now
-                // Command-T has already gone down. Key release stays within
-                // the lease. Its own postcondition below checks the new tab.
-                if item.verifySearchTab && !beforeKey { return }
+                // The shortcut can move focus before key-up. Key release
+                // stays in the lease, then verify the resulting object below.
+                if (item.verifySearchTab || opening != nil) && !beforeKey { return }
                 let title = beforeKey && (previousEditor != nil || item.isBrowserShortcut(in: expected.bundle))
                     ? verified.browserTitleID : nil
                 let rows = title.map { _ in SystemView.windows(browser: expected.process) }
@@ -788,9 +797,10 @@ import SailCore
                     guard focus.field == expected.field, focus.textFocus == expected.textFocus else {
                         throw SailError("按键前输入焦点已切换。")
                     }
-                    if let entry = previousEditor, let rows, !focus.sameWindow(as:expected) {
+                    if let entry = previousEditor, let rows,
+                       !focus.sameWindow(as:expected) || InputMoment.current?.submittingEntry != nil {
                         guard sharedDisplay == monitor, automaticOperation(), hardwareIsIdle,
-                              entry.matches(focus,windows:rows,display:monitor.id),
+                              entry.resolve(focus,windows:rows,display:monitor.id).verified,
                               entry.permits(effective,in:verified,moment:InputMoment.current,read:{
                                   self.checkEntry($0,in:expected,overlay:entry)
                               }), hardwareIsIdle, readyForInput() else {
@@ -854,13 +864,32 @@ import SailCore
                 if count > 0 && count <= typedUnits.count { prefixUnits += typedUnits[count-1] }
                 progress(count)
             })
-        if case .text(let value) = effective, let overlay = typingOverlay, let editorWindow,
+        if case .text(let value) = effective, let editorWindow,
            let rect = verified.windowBounds, let version = InputMoment.current?.entryVersion,
            prefixUnits == value.utf16.count, sharedDisplay == monitor, automaticOperation(), hardwareIsIdle {
             let count = prefixUnits
-            reader.editorOverlay = EditorOverlay(write:version,in:verified,overlay:overlay,units:count) {
-                editorWindow.ownsInsertionPoint(in:rect,units:count)
+            reader.editorOverlay = EditorOverlay(write:version,in:verified,overlay:typingOverlay,units:count,
+                insertion:{ editorWindow.insertionPoint(in:rect,units:count) })
+        }
+        if let opening {
+            let start = ContinuousClock.now
+            for ms in [0,32,82,160,300,540,890,1300] {
+                if ms > 0 { try await Task.sleep(until:start.advanced(by:.milliseconds(ms)),clock:.continuous) }
+                try Task.checkCancellation()
+                guard hardwareIsIdle, automaticOperation(), readyForInput(),
+                      sharedDisplay == nil || sharedDisplay == monitor, !IsSecureEventInputEnabled(),
+                      let app = SystemView.external, app.processIdentifier == expected.process,
+                      app.launchDate == expected.launched else { break }
+                let (front,bounds) = SystemView.current()
+                guard !front.secure, front.process == expected.process else { break }
+                if opening.accepts(front,bounds:bounds,focused:{ box in
+                    AccessibilityProbe.WindowWitness(focus:front,bounds:box,owner:app)?.isDocumentWindow == true
+                }), SystemView.current().0.sameWindow(as:front), hardwareIsIdle {
+                    InputMoment.current?.createdWindow = front.window
+                    return
+                }
             }
+            throw SailError("已发出新建窗口快捷键，未确认新窗口。已停止后续输入，没有重复新建。")
         }
         if item.verifySearchTab, case .key(let command) = effective, command.description == BrowserNavigation.newTab.shortcut {
             // Wait only for this navigation, not a global screen change.

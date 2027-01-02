@@ -259,7 +259,7 @@ extension MacSurface: OwnEntryChecking {
         let rows = overlay.map { _ in SystemView.windows(browser:focus.process) }
         let front = SystemView.current(measureEditor:true,visibleWindows:rows).0
         if let overlay, let rows {
-            guard overlay.owner == focus, overlay.matches(front,windows:rows,display:overlay.monitor.id)
+            guard overlay.owner == focus, overlay.resolve(front,windows:rows,display:overlay.monitor.id).verified
             else { return .changed }
         } else if front != focus { return .changed }
         return value.utf16.elementsEqual(expected.utf16) ? .exact : .different

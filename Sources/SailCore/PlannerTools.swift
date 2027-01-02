@@ -14,7 +14,7 @@ enum PlannerTools {
         var sections = [
             "只调用函数。核对 goal、补充与回执，继续未完成部分。" +
                 (redirect ? "本轮已观察过。依据当前画面判断完成、换方法或说明具体阻碍，勿重复等待或操作。" : "加载中用 wait，不重发。") +
-                (direct ? "确实无法推进时用 reply 简述缺少的条件，finished=true，勿提问。" : "目标不明用 ask。"),
+                (direct ? "确实无法推进用 reply 的 blocked 说明具体条件，勿用答复代替操作。" : "目标不明用 ask。"),
             direct ? (openingOnly ? "只给确定的第一个动作。act 的 steps 仅一项，先写 op。" :
                 "act 只写 steps，每步先写 op。仅同一窗口内可确定的动作才能连续给出。聚焦与明确的原文可同组，仅用户明确要求提交时追加 return。遇页面、候选项或目标变化，先停下观察。") :
             openingOnly ? "只给确定的第一个动作。act 先写 after=observe、sequence=false，再写 steps，只有一项，先写 op。"
@@ -203,8 +203,13 @@ enum PlannerTools {
             guard row["text"] != nil, Set(row.keys).isSubset(of: expected) else { throw ProposalError("回答参数无效。") }
             observe = try Fields(row).boolean("finished") == false
             row.removeValue(forKey: "finished")
+            if let value = row.removeValue(forKey:"outcome") {
+                guard let name = value as? String, let kind = ReplyOutcome(rawValue:name),
+                      !observe || kind == .answer else { throw ProposalError("回答结果无效。") }
+            }
             for key in expected where key != "text" && row[key] is NSNull { row.removeValue(forKey: key) }
             guard row.count == 1 || row["at"] != nil else { throw ProposalError("指定回答样式时请给出位置。") }
+            row["outcome"] = input["outcome"]
         case .finish:
             guard row.isEmpty || Set(row.keys) == ["text"] else { throw ProposalError("完成参数无效。") }
             if row.isEmpty { row["text"] = "已完成" }

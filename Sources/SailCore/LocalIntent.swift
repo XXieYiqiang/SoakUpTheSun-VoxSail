@@ -95,7 +95,9 @@ public enum LocalIntent: Equatable, Sendable {
         case .search(let request):
             return .direct(PlanItem(.webSearch(request), reason:request.review, needsPermission:true))
         case .launch(let name):
-            return .direct(PlanItem(.launch(name), reason:"规划模型理解的应用名称，请先核对。", needsPermission:true))
+            var item = PlanItem(.launch(name), reason:"规划模型理解的应用名称，请先核对。", needsPermission:true)
+            item.selectedApplication = true
+            return .direct(item)
         case .screen, .clarify: return nil
         }
     }

@@ -89,6 +89,13 @@ public struct LiveOperator {
     package enum Refusal { case background, repeated, interrupted, unverified }
     package private(set) var refusal:Refusal?
     package var pendingAmendment: Bool { modelStream && timeline.hasAmendment }
+    package var collectingAmendment: Bool { modelStream && !quiet && timeline.cumulativeUpdate }
+    // Packet ownership still follows every revision, including whitespace.
+    // Only the deadline for merging plans follows the last content token.
+    package var continuationAt:ContinuousClock.Instant? {
+        guard modelStream, envelope.turn == turn, envelope.intact, let end = envelope.contentEnd else { return nil }
+        return end.arrived + SpeechRechecks.continuation
+    }
     package var preservingFirst:Bool { modelStream && timeline.preservingFirst }
     package var pendingFirst:SpeechRequest? { modelStream ? timeline.pendingFirst : nil }
     package var pendingProgress:SpeechRequest? { modelStream ? timeline.pendingProgress : nil }
@@ -600,7 +607,7 @@ public struct LiveOperator {
         // below keeps the full revision so a late answer cannot cross it.
         let source = modelStream ? envelope.contentEnd?.revision : revision
         guard ready, !closed, vocabulary == .current, handback == nil, !openVeto,
-              !timeline.invalid, !timeline.hasAmendment, !trailingSeparator,
+              !timeline.invalid, !timeline.hasAmendment || vote != nil, !trailingSeparator,
               let owner = speech.progress.task, pendingScope == nil, !envelope.missingSource,
               !envelope.awaitingCoverage, !words.isEmpty, words != committed,
               envelope.coversActive(words),
@@ -613,6 +620,8 @@ public struct LiveOperator {
         // prepare the picture without buying a new request per syllable.
         return OpenSpeech(task:owner,step:speech.progress.step,turn:turn,revision:revision,
                           words:words,prefix:committed,quiet:quiet,awaitingVerdict:modelStream && scores == nil,
+                          reviewAllowance:modelStream && !quiet && scores == nil && !committed.isEmpty &&
+                            envelope.intact && envelope.contentEnd?.source != nil ? cadence.argumentInterval : .zero,
                           retainOnly:retaining,checksDelivery:modelStream && quiet && scores != nil &&
                             timeline.checksDelivery(of:source,progress:speech.progress),continuity:vote)
     }

@@ -72,10 +72,10 @@ extension PlannerCapabilities {
         .init("wait", .wait, "screen 等画面更新，user 等用户补充，step 等用户亲手完成当前步骤。",
               ["for": .waitFor], label: "等待"),
         .init("ask", .ask, "缺少关键信息时请用户补充。", ["text": .text], label: "询问"),
-        .init("reply", .finding, "简短回答。可在 at 附近显示，无要求的位置和样式填 null。还有后续时 finished=false。",
-              ["text": .nonempty(140), "finished": .flag, "at": .nullable(.point), "ink": .nullable(.ink),
+        .init("reply", .finding, "answer 用于问答或中间说明。satisfied 仅在目标状态已满足且无需新动作时给出可见依据。blocked 说明具体阻碍。后两种填 finished=true。位置样式无要求填 null。",
+              ["text": .nonempty(140), "outcome": .replyOutcome, "finished": .flag, "at": .nullable(.point), "ink": .nullable(.ink),
                "size": .nullable(.size), "background": .nullable(.plate), "life": .nullable(.life)], label: "回答"),
-        .init("done", .finish, "全部要求已完成或复核无需修改。", [:], label: "完成"),
+        .init("done", .finish, "本轮操作有回执且全部要求已完成，或复核标注无需修改。", [:], label: "完成"),
         .init("task", .nameTask, "为当前任务命名，null 撤销名称。不会切换任务。", ["name": .taskName]),
         .init("take_note", .takeNote, "记录跨页事实或进度，不含凭证或计划中的动作。", ["text": .note]),
         .init("adjust_annotation", .adjustMark, "修改一项已有标注。移动中心、编辑文字或调外观三选一。文字用 whole 整段替换或 append 追加，line 填 null。insert 在指定行前插入，replace 改该行，remove 删该行且 caption 填空串。行号从 1 开始。外观中 null 保持原值。",
@@ -202,7 +202,7 @@ extension PlannerCapabilities {
     /// Compile provider JSON only when building a menu. Every offered object,
     /// including nested variants, is closed and requires all its properties.
     enum Parameter: Sendable {
-        case text, flag, nonempty(Int), taskName, note, caption, line, navigation
+        case text, flag, nonempty(Int), taskName, note, caption, line, navigation, replyOutcome
         case observe, steps, waitFor, lines, seconds, delay, duration, button, modifiers
         case point, rect, pages, pins, ink, size, plate, life, markChange
         indirect case nullable(Parameter)
@@ -223,6 +223,7 @@ extension PlannerCapabilities {
             case .caption: return ["type": "string", "maxLength": 500]
             case .line: return integer(1, 500)
             case .navigation: return choices(BrowserNavigation.allCases.map(\.rawValue))
+            case .replyOutcome: return choices(ReplyOutcome.allCases.map(\.rawValue))
             case .observe: return choices(["observe"])
             case .steps:
                 let variants = (scope == .position ? positionSteps : desktopSteps).filter { variant in

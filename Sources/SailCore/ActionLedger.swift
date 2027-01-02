@@ -84,6 +84,7 @@ import Foundation
         let submission:Submission?
         let operation:Int
         let written:Int?
+        let providedValue:Bool
         var state:State
         var time:TimeInterval?
         var posted:Date?
@@ -140,6 +141,16 @@ import Foundation
         rows.values.contains { $0.task == task && ($0.state == .unknown || $0.state == .issued) }
     }
     func submitted(_ id: UUID) -> Bool { rows[id]?.submission != nil }
+
+    // The next utterance can refer to a value still to be entered.
+    // Never expose a sent, submitted or uncertain value for reuse.
+    func hasUnfilledTarget(task:UUID, intent:UUID) -> Bool {
+        let work = rows.values.filter { $0.task == task && $0.intent == intent && $0.state != .notSent }
+        return !work.isEmpty && work.allSatisfy {
+            ($0.state == .acknowledged || $0.state == .observed) &&
+                !$0.providedValue && $0.submission == nil
+        }
+    }
 
     /// A generic key receipt from an older worker cannot identify this
     /// field. Replace that historical fence only with a confirmed delivery
@@ -282,9 +293,14 @@ import Foundation
         }
         try reserve()
         active = dispatch.id
+        let payload:Bool
+        switch item.action {
+        case .webSearch, .visit, .text: payload = true
+        default: payload = false
+        }
         rows[dispatch.id] = Row(id:dispatch.id,task:dispatch.task,step:dispatch.step,worker:dispatch.worker,
                                 intent:intent,target:ReceiptTarget(scene),page:scene.browserTitleID,
-                                submission:submission,operation:operation,written:written,state:.claimed)
+                                submission:submission,operation:operation,written:written,providedValue:payload,state:.claimed)
         order.append(dispatch.id)
         // Carry the identity of the actual write through the driver. A
         // different worker cannot manufacture it by proposing Return.

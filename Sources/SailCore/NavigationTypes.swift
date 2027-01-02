@@ -116,8 +116,19 @@ public struct Trip: Identifiable, Sendable {
     // A stamped speech request supplies its own scope. A matching word
     // later in the transcript must not change permission on the first step.
     private(set) var voiceView: VoiceView?
+    private(set) var effect: SpeechRequest.Effect = .unspecified
+    private var effectTurn: Int?
+    var replyOutcome: ReplyOutcome?
     mutating func adoptScope(_ evidence: SpeechRequest?) {
         guard let evidence else { return }
+        if evidence.turn != effectTurn || !evidence.amendment || evidence.purpose == .repair ||
+           evidence.purpose == .observe || evidence.correctionStart != nil || evidence.revisedOpening {
+            effect = evidence.effect
+        } else if evidence.effect == .fresh || effect == .unspecified {
+            effect = evidence.effect
+        }
+        replyOutcome = nil
+        effectTurn = evidence.turn
         if evidence.purpose == .observe { voiceView = .current }
         else if evidence.scansList { voiceView = .list }
         else if voiceView == nil || !evidence.amendment { voiceView = .directed }
@@ -188,6 +199,9 @@ public struct Trip: Identifiable, Sendable {
     // nor observations that satisfied it count against this new request.
     mutating func retireRequest() {
         requestBoundary = steps.count
+        effect = .unspecified
+        effectTurn = nil
+        replyOutcome = nil
         revisedAfterStep = requestBoundary
         attempts = AttemptMemory()
         resumedComparison = nil
@@ -199,6 +213,29 @@ public struct Trip: Identifiable, Sendable {
         deliveredGraphic = false
     }
     var previousResult: PreviousResult?
+    var desktopCount: Int {
+        steps.dropFirst(requestBoundary).filter { $0.delivery == .desktop }.count
+    }
+    var awaitingEffect: Bool {
+        guard effect != .unspecified, requestBoundary <= steps.count,
+              !steps.contains(where: { $0.delivery == .partialInput || $0.delivery == .unverified }) else { return false }
+        let recent = steps.dropFirst(requestBoundary)
+        guard !recent.contains(where: { $0.delivery == .annotation }) else { return false }
+        guard recent.contains(where: { $0.delivery == .desktop }) else { return true }
+        // Opening the application can finish while the very same utterance
+        // is still arriving. Its receipt covers only the delivered prefix.
+        if effect == .fresh, speechCoverage.launched != nil { return true }
+        let reached = speechCoverage.acted
+        return !reached.isEmpty && goal.utf8.count > reached.utf8.count &&
+            goal.utf8.starts(with:reached.utf8) && !SpeechEnvelope.displayTail(goal,after:reached)
+    }
+    func needsAction(insteadOf item: PlanItem) -> Bool {
+        guard case .answer = item.action, item.replyPin?.style != .ring,
+              item.replyOutcome != .blocked, awaitingEffect else { return false }
+        // A state target may already be satisfied on the current screen.
+        // A request to cause a new effect can never be satisfied that way.
+        return effect == .fresh || item.replyOutcome != .satisfied
+    }
     /// A zoom or screen read alone cannot fulfil a request for input.
     /// Never retry over an uncertain delivery, even across utterances.
     var onlyObservedLatestRequest:Bool {
@@ -212,6 +249,10 @@ public struct Trip: Identifiable, Sendable {
     public var deliveryStatus: String {
         guard mode == .automatic, !rehearsal, phase == .failed || phase == .finished else { return phase.title }
         if steps.contains(where: { $0.delivery == .unverified }) { return "未能验证" }
+        if phase == .finished, desktopCount == 0 {
+            if replyOutcome == .satisfied { return "已符合要求" }
+            if replyOutcome == .answer { return "已答复" }
+        }
         if phase == .failed, steps.contains(where: {
             $0.delivery == .partialInput || $0.delivery == .desktop || $0.delivery == .annotation
         }) { return "已执行部分" }
@@ -236,6 +277,7 @@ public struct Trip: Identifiable, Sendable {
             }
             return parts.joined(separator:" · ")
         }
+        if replyOutcome == .satisfied { return "状态已满足 · 未重复操作" }
         if steps.contains(where: { $0.delivery == .reply }) { return "仅文字回复" }
         return steps.isEmpty ? "未执行" : "仅查看"
     }
@@ -598,6 +640,38 @@ public struct NavigationPolicy: Sendable {
     var needsAssignment: Bool { assessment != nil }
     var modelDirected: Bool { continuousLive && runsDirectly && evidence != nil }
 
+    /// Keep the model's tool route when a longer scored request follows
+    /// an activation on the same turn. Never carry it across a new task,
+    /// a correction, a submission, or a request to create a new object.
+    func toolAfterActivation(_ trip:Trip) -> Bool {
+        guard modelDirected, !needsAssignment, planningRoute == .tools,
+              let request = evidence, request.route == planningRoute, request.amendment,
+              request.turn == speechTurn, request.task == trip.id, request.purpose == .extend,
+              request.correctionStart == nil, !request.checksPause, !request.checksCompletion,
+              !request.editorOnly, !request.scansList, trip.effect != .fresh,
+              trip.steps.count == 1, trip.steps.first?.delivery == .desktop,
+              trip.speechCoverage.launched != nil, !trip.inspectionOnly, !trip.checkingPosition
+        else { return false }
+        let prefix = trip.speechCoverage.acted
+        return !prefix.isEmpty && trip.goal.utf8.count > prefix.utf8.count &&
+            trip.goal.utf8.starts(with:prefix.utf8) && !SpeechEnvelope.displayTail(trip.goal,after:prefix)
+    }
+
+    /// Only for a lightweight planner's own output. A review requested
+    /// by a visual proposal is never changed here. The same automatic
+    /// mode and boundary still apply immediately before dispatch.
+    func openingTool(_ proposed: Instruction, spoken: String) -> Instruction {
+        guard modelDirected, !needsAssignment, let evidence, evidence.step == 0,
+              evidence.anchoredFirst, evidence.effect != .fresh, !evidence.revisedOpening,
+              evidence.correctionStart == nil, !evidence.checksPause, !evidence.editorOnly,
+              case .direct(var item) = proposed, item.selectedApplication, case .launch(let name) = item.action,
+              !Boundary.sensitive(spoken), recognizesApplication(name,in:spoken)
+        else { return proposed }
+        item.needsPermission = false
+        item.reason = ""
+        return .direct(item)
+    }
+
     func recognizesApplication(_ name:String,in source:String) -> Bool {
         guard Boundary.permitsAppName(name), liveApplicationNames.contains(name.normalized),
               let match = source.range(of:name,options:[.literal,.caseInsensitive]) else { return false }
@@ -630,8 +704,6 @@ public struct NavigationPolicy: Sendable {
     // Set on the short-lived preview copy only, never on an execution policy.
     package var previewPositionHint: String?
     package var liveCommand: (@MainActor @Sendable (String) -> LiveCommand.State)?
-    // A device-only reading may dispute a proposed spelling, never supply it.
-    package var disputesSpelling: (@MainActor @Sendable (SpeechRequest,String,String) -> Bool)?
     public var canReviewMarks: (@MainActor @Sendable () -> Bool)?
     public var liveSeesScreen: (@MainActor @Sendable () -> Bool)?
     var focusBrowser: BrowserSearch.Browser?

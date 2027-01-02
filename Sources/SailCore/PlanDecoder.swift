@@ -117,9 +117,13 @@ public enum PlanDecoder {
                 continue
             }
             if intent == .finding {
-                if row.raw["at"] == nil { try row.only("op text") }
+                if row.raw["at"] == nil { try row.only("op text outcome") }
                 guard !sequence, after != .guide, afterMarks else { throw ProposalError("答案只可跟在标注后面。") }
                 var result = PlanItem(.answer(try row.string("text", max: 140)))
+                result.replyOutcome = try row.choice("outcome")
+                if let kind = result.replyOutcome, kind != .answer, after != .complete {
+                    throw ProposalError("终态答复必须结束本轮。")
+                }
                 if row.raw["at"] != nil, case .answer(let text) = result.action {
                     let point = try row.point("at")
                     var pin = Pin(area:Patch(around:point,width:0.025,height:0.035),caption:text,

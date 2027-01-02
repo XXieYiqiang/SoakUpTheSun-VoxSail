@@ -140,7 +140,7 @@ enum PlannerCapabilities {
         .init("ask", .ask, "text"), .init("handoff", .handoff, "text"),
         .init("verify", .confirmIntent, "text"),
         .init("say", .answer, "text", optional: "at id ink life size background"),
-        .init("finding", .finding, "text", optional: "at ink life size background", form: .exact),
+        .init("finding", .finding, "text", optional: "at ink life size background outcome", form: .exact),
         .init("delay", .delay, "ms"), .init("watch", .watch, "seconds"),
         .init("wait_user", .waitForUser, form: .exact), .init("wait_step", .waitForStep, form: .exact)
     ]

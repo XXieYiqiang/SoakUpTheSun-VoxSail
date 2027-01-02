@@ -603,6 +603,12 @@ import Foundation
             return true
         }
         guard listeningAfterLaunch?.isCancelled == false else { return false }
+        // A worker with no action may need the first longer range to
+        // identify its target. Coalesce only repeated expansions of an
+        // already extended prefix. Never wait on the first such handoff.
+        if evidence.amendment, !refresh, preservingFirst, waitingForMoreWords, phase == .waiting,
+           let next, next.step == 0, next.preservesFirst,
+           next.extendsCoverage(of:evidence), next.correctionStart == nil { return false }
         if let next, next.step > evidence.step, !next.explicitContinuation,
            next.task == task, next.extendsCoverage(of:evidence),
            phase == .waiting, waitingForMoreWords, addition == nil, !policy.needsAssignment,
@@ -2314,7 +2320,8 @@ extension Navigator {
             return
         }
         guard trip.requests < policy.requests else { throw SailError("已达到本次任务的模型请求上限。") }
-        let afterLaunch = trip.steps.count == 1 && trip.liveOpening?.followsWithSearch(trip.goal) == true
+        let afterLaunch = routed ? policy.toolAfterActivation(trip) && !session.actions.pending(trip.id) :
+            trip.steps.count == 1 && trip.liveOpening?.followsWithSearch(trip.goal) == true
         self.trip?.recheckIntent = false
         // The route belongs to this admission. A quick worker proposes an
         // instruction only. Both lanes have the same single input consumer.
@@ -2370,7 +2377,7 @@ extension Navigator {
                 try check(token)
                 if addition?.worker == token { throw CancellationError() }
                 if let action = intent.instruction, (!afterLaunch && !browserTool) || intent.isSearch {
-                    pending = [action]
+                    pending = [policy.openingTool(action,spoken:trip.goal)]
                     fromModel = false
                     next = .complete
                     return
@@ -3000,7 +3007,7 @@ extension Navigator {
                 releaseStream()
                 pointer = nil
                 nextCue = nil
-                pending = [item]
+                pending = [policy.openingTool(item,spoken:chosenGoal)]
                 fromModel = false
                 next = .complete
                 return
@@ -3542,8 +3549,9 @@ extension Navigator {
                     if policy.continuousLive, policy.runsDirectly, !current.rehearsal,
                        current.steps.isEmpty || (fromModel && !hintsOnly && !current.inspectionOnly &&
                         policy.visualOpening == nil && !localReturn && !readOnlyReturn &&
-                        current.onlyObservedLatestRequest && AutomaticInquiry.expectsAction(current.goal)) {
-                        guard fromModel, AutomaticInquiry.expectsAction(current.goal) else {
+                        (current.awaitingEffect && current.replyOutcome != .satisfied ||
+                         current.onlyObservedLatestRequest && AutomaticInquiry.expectsAction(current.goal))) {
+                        guard fromModel, current.awaitingEffect || AutomaticInquiry.expectsAction(current.goal) else {
                             throw SailError("尚未收到可执行步骤，本次没有操作。")
                         }
                         try retryWithoutReceipt(current)
@@ -4005,6 +4013,13 @@ extension Navigator {
                 default: break
                 }
             }
+            if fromModel, next == .complete, pending.count == 1, case .answer(let reason) = item.action,
+               item.replyOutcome == .blocked {
+                trip?.replyOutcome = .blocked
+                trip?.execution?.close()
+                finish(.failed,reason:reason)
+                return
+            }
             if fromModel, policy.continuousLive, policy.runsDirectly, next == .complete,
                pending.count == 1, case .answer = item.action, current.missingGraphic,
                item.replyPin == nil || item.replyPin?.style == .label {
@@ -4015,15 +4030,18 @@ extension Navigator {
             if fromModel, policy.continuousLive, policy.runsDirectly, !current.rehearsal,
                pending.count == 1, next == .complete, !current.inspectionOnly,
                !readOnlyReturn, !localReturn, !hintsOnly, policy.visualOpening == nil,
-               case .answer = item.action, current.onlyObservedLatestRequest {
-                let promise = AutomaticInquiry.promisesOnly(item) && AutomaticInquiry.expectsAction(current.goal)
-                if promise || AutomaticInquiry.suggestionOnly(item,for:current.goal) {
+               case .answer = item.action, current.onlyObservedLatestRequest || current.awaitingEffect {
+                // Only an older untyped answer needs the compatibility check.
+                let legacy = current.effect == .unspecified && item.replyOutcome == nil
+                if current.needsAction(insteadOf:item) || (legacy &&
+                    (AutomaticInquiry.promisesOnly(item) && AutomaticInquiry.expectsAction(current.goal) ||
+                     AutomaticInquiry.suggestionOnly(item,for:current.goal))) {
                     try retryWithoutReceipt(current)
                     finalMessage = ""
                     continue
                 }
             }
-            if fromModel, policy.runsDirectly, AutomaticInquiry.requested(by: item),
+            if fromModel, policy.runsDirectly, item.replyOutcome == nil, AutomaticInquiry.requested(by: item),
                !clarifiesAssignment(item,task:current.id),
                !AutomaticInquiry.explicitlyRequested(in: current.goal) {
                 // A clarification cannot consume input. A boundary that
@@ -4198,8 +4216,14 @@ extension Navigator {
                         pending = Array(pending.prefix(1))
                         sequence = nil
                         next = .complete
-                    } else if let input = SpokenValue(action,spoken:spoken,answering:session.entryQuestion != nil),
+                    } else if var input = SpokenValue(action,spoken:spoken,answering:session.entryQuestion != nil),
                               input.answering || !input.literal || evidence.editorOnly {
+                        if !input.answering, case .text = action, fromModel, !item.needsPermission,
+                           scene.focus.textFocus == true, scene.focus.field != nil, !scene.focus.secure,
+                           Data(spoken.utf8).range(of:Data(input.value.utf8)) == nil {
+                            input.preceding = session.conversation.pendingArgument(before:evidence,in:current,
+                                                                                   ledger:session.actions)
+                        }
                         let stamp = session.revision
                         let reading = try await checkSpokenValue(input,trip:current,scene:scene,token:token)
                         try check(token)
@@ -5295,7 +5319,7 @@ extension Navigator {
         if let evidence = policy.evidence, let id = trip?.id, action.changesDesktop,
            held == nil, typing == nil, draftCompletion == nil, !surface.inputIsHeld {
             guard inputReadiness(evidence,task:id) == .ready,
-                  let spoken = session.conversation.inputSource(evidence,task:id) else {
+                  session.conversation.inputSource(evidence,task:id) != nil else {
                 throw SailError("语音要求已变化，未发出旧操作。")
             }
             if let question = session.entryQuestion {
@@ -5304,16 +5328,6 @@ extension Navigator {
                       question.isCurrent(on:surface,now:uptime()) else {
                     throw SailError("原输入框已经变化，未写入更正内容。")
                 }
-            }
-            if !copiedValue, let spelling = policy.disputesSpelling,
-               let input = SpokenValue(action,spoken:spoken), spelling(evidence,spoken,input.value) {
-                if case .text = action, decision == .allow,
-                   let question = makeEntryQuestion(evidence,scene:updated,token:token) {
-                    timing?.end(.superseded)
-                    try await askSpelling(question)
-                    return false
-                }
-                throw SailError("两次听写的字词不一致，未输入或提交。请说明这个词具体是哪几个字。")
             }
         }
         if let checkedInput {
@@ -5643,6 +5657,9 @@ extension Navigator {
             return false
         } catch let error as ObstructedTarget {
             try check(token)
+            // A pointer may already have gone down when a driver reports an
+            // obstruction. Only a known pre-dispatch miss can be relocated.
+            guard sending?.issued == nil, sending?.moment?.first == nil else { throw error }
             withdrawDispatch()
             switch error.reason {
             case .covered: timing?.end(.covered)
@@ -6012,7 +6029,7 @@ extension Navigator {
         } else {
             after = try await settle(updated, token: token, following: action,
                                      canAdapt: !resumingWindow && decision == .allow,
-                                     destination: item.destinationWindow, delivered: deliveredCharacters)
+                                     destination: sending?.moment?.createdWindow ?? item.destinationWindow, delivered: deliveredCharacters)
         }
         try check(token)
         if policy.continuousLive, closes, !updated.focus.sameWindow(as:after.focus),
@@ -6077,6 +6094,14 @@ extension Navigator {
         // dispatch receipt from deciding where the next plan may start.
         // Never send the rest of the old row to a newly activated app.
         var freshActivation = false
+        if let created = sending?.moment?.createdWindow {
+            guard after.focus.window == created, after.focus.process == updated.focus.process,
+                  after.focus.launched == updated.focus.launched, after.focus.bundle == updated.focus.bundle,
+                  after.monitor == updated.monitor, !after.focus.secure else {
+                throw SailError("刚创建的窗口已不在前台，未继续输入。")
+            }
+            freshActivation = true
+        }
         if case .click(let point,.single) = action, let sending, privateDispatch?.id == sending.id,
            policy.runsDirectly, fromModel, policy.visualOpening == nil, decision == .allow,
            !item.needsPermission, !checkPrint, !checkSubmission, !resumingWindow, !readOnlyReturn,
@@ -6593,16 +6618,26 @@ extension Navigator {
 
     private func retryWithoutReceipt(_ current:Trip) throws {
         let turn = admittedSpeech(for:current.id)
-        guard current.onlyObservedLatestRequest, privateDispatchBegan(for:current.id,turn:turn) == nil,
+        // A confirmed prefix is an immutable receipt. It permits reviewing
+        // the unserved suffix, never reissuing an unsettled desktop event.
+        let prefixDelivered:Bool
+        if current.awaitingEffect, current.desktopCount > 0,
+           let sent = privateDispatch, sent.task == current.id, sent.issued != nil,
+           let state = session.actions.state(sent.id) {
+            prefixDelivered = state == .acknowledged || state == .observed
+        } else { prefixDelivered = false }
+        guard current.onlyObservedLatestRequest || current.awaitingEffect,
+              prefixDelivered || privateDispatchBegan(for:current.id,turn:turn) == nil, !session.actions.pending(current.id),
               !current.exploredAlternative, !current.checkingPosition, !current.inspectionOnly,
               pendingInspection == nil, addition == nil, interruptedAction == nil, lastInput == nil,
               verifyAfterReturn == nil, !awaitingScreenAfterInput, !awaitingPartial, !surface.inputIsHeld,
               !holdingForSpeech, !awaitingSpeechRevision else {
-            throw SailError("规划没有返回操作，本次未执行。")
+            throw SailError(current.desktopCount > 0 ? "已保留执行记录，后续要求尚未完成。" : "规划没有返回操作，本次未执行。")
         }
         try redirectInquiry(current:current)
-        trip?.notePlanning("没有收到操作，重新查看一次")
-        feedback = "最新要求尚未下发操作。保留较早的已执行回执，仅核对新要求和最新画面。若可执行请给出实际的下一步。口头承诺和建议不算执行。若目标已满足或无法执行，简述可观察的依据。不要推测或重复此前任务。"
+        trip?.notePlanning("正在核对剩余要求")
+        let gap = current.desktopCount > 0 ? "最新要求尚未下发操作。保留首步，结合 speechProgress 和回执继续。" : "本轮没有下发桌面操作。"
+        feedback = gap + "根据完整要求和当前画面给出实际下一步。区分另建对象与已有状态，继续新对象内的后续要求。仅要求达到的状态已经满足时用 reply 的 satisfied 陈述可见依据。确实无法执行用 blocked 说明阻碍。勿重复已发出的动作。"
     }
 
     private func retryMissingGraphic(_ current: Trip) throws {
@@ -6627,7 +6662,8 @@ extension Navigator {
               current.steps.count < policy.steps, (!current.inspectionOnly || current.missingGraphic && !current.forcedInspection),
               !hintsOnly, !readOnlyReturn, !localReturn, held == nil, !surface.inputIsHeld,
               typing == nil, spokenForm == nil, draftCompletion == nil, policy.visualOpening == nil,
-              interruptedAction == nil, !awaitingPartial, !LocalIntent.isAsideOrRefusal(current.goal) else {
+              interruptedAction == nil, !awaitingPartial,
+              policy.evidence != nil || !LocalIntent.isAsideOrRefusal(current.goal) else {
             throw SailError("目前无法确定下一步，未继续操作。")
         }
         trip?.exploredAlternative = true
@@ -7126,6 +7162,7 @@ extension Navigator {
             next = .observe
             detail = "已收到补充"
         case .answer(let response):
+            trip?.replyOutcome = item.replyOutcome
             let text = partialRank ? "仅限已查看的区域，尚未核实全列表排名。\n" + response : response
             let automatic = fromModel && policy.runsDirectly
             let rendering = InkPresentation(goal: trip?.goal ?? "", automatic: automatic)
@@ -7898,12 +7935,18 @@ extension Navigator {
         try applySpoken(offer, policy: policy, service: local)
     }
 
-    /// Preserve a direct handoff when the recognizer revises a single
-    /// sentence before its first action. A live addition to an existing
-    /// task, a prior delivery or a visual handoff must still see the page.
+    /// A new scored range can complete an independent tool request.
+    /// Previous window coordinates are never inherited by this path.
     private func routeRevision(_ goal: String, replacing: Bool, visual: Bool) {
         policy.visualOpening = nil
         trip?.progressInterval.newRequest()
+        if let current = trip, policy.toolAfterActivation(current), !session.actions.pending(current.id),
+           interruptedAction == nil, !awaitingPartial, !readOnlyReturn, !hintsOnly {
+            trip?.recheckIntent = true
+            trip?.planFirst = false
+            policy.visualIntent = false
+            return
+        }
         let launched = trip?.steps.count == 1 && trip?.liveOpening?.followsWithSearch(goal) == true
         let browserTool = !policy.continuousLive && !policy.preferPlanner && BrowserClause(goal)?.browser != nil
         let direct = replacing && (!visual || browserTool) && (trip?.steps.isEmpty == true || launched) &&
@@ -7965,8 +8008,7 @@ extension Navigator {
         }
         if let evidence = policy.evidence, evidence.task == current.id, evidence.purpose == .extend,
            evidence.amendment, !evidence.scansList, evidence.correctionStart == nil,
-           !evidence.waitsForBoundary || (!evidence.explicitContinuation && !evidence.preservesFirst &&
-                                         !evidence.checksCompletion && !evidence.checksPause),
+           !evidence.waitsForBoundary || evidence.canPrepareReplacementValue,
            current.steps.isEmpty, fromModel, let scene = basis, !scene.focus.secure, scene.focus.field != nil,
            case .direct(let item) = pending.first, case .text = item.action, !item.needsPermission,
            let spoken = session.conversation.inputSource(evidence,task:current.id),
@@ -8317,21 +8359,34 @@ extension Navigator {
     // first previously admitted, independently identified location can
     // pass. The very next input is held even if it came in the same batch.
     private func protectedHead(_ item:PlanItem, in scene:Snapshot, task:Trip) -> RetainedTarget? {
-        guard let vote = session.continuity, vote.task == task.id, task.steps.isEmpty,
+        // Activating a named, installed application has no dependency on
+        // the current pixels. A browser query or shortcut still does.
+        let activation:Bool
+        if case .launch = item.action { activation = true } else { activation = false }
+        guard let vote = session.continuity, !vote.preparingOnly || activation,
+              vote.task == task.id, task.steps.isEmpty,
               vote.head == policy.evidence, unreviewedTurn == vote.head.turn, .now < vote.until,
               session.conversation.inputSource(vote.head,task:task.id) != nil,
-              fromModel, !policy.needsAssignment, !task.inspectionOnly, !task.checkingPosition,
+              fromModel || (activation && item.selectedApplication),
+              !policy.needsAssignment, !task.inspectionOnly, !task.checkingPosition,
               !task.missingGraphic, !vote.head.scansList, !item.needsPermission, !scene.focus.secure,
               scene.focus.textFocus != true || scene.focus.field != nil,
-              !BrowserNavigation.supports(scene.focus.bundle) || scene.browserTitleID != nil,
+              activation || !BrowserNavigation.supports(scene.focus.bundle) || scene.browserTitleID != nil,
               !hintsOnly, !readOnlyReturn, !localReturn, !surface.inputIsHeld,
               interruptedAction == nil, held == nil, checkpoint == nil, !task.forcedInspection,
               addition == nil, !awaitingPartial, !awaitingScreenAfterInput,
               !session.actions.pending(task.id), !holdingForSpeech, !awaitingSpeechRevision,
               let model = planner as? ModelPlanner,
-              model.forecastStillCurrent(scene) else { return nil }
+              activation || model.forecastStillCurrent(scene) else { return nil }
         let proof:RetainedTarget
         switch item.action {
+        case .launch:
+            guard vote.head.anchoredFirst, vote.head.correctionStart == nil,
+                  !vote.head.revisedOpening, !vote.head.checksPause, !vote.head.editorOnly,
+                  !Boundary.sensitive(task.goal), !LiveRevision.literal(task.goal),
+                  let app = retentionCandidate(item,in:scene,independent:true),
+                  app.matches(item,in:scene) else { return nil }
+            proof = app
         case .click(_, .single), .scroll(_, .some):
             guard !Boundary.sensitive(task.goal), !LiveRevision.literal(task.goal),
                   let location = retentionCandidate(item,in:scene,independent:true),
@@ -8881,9 +8936,14 @@ extension Navigator {
            unresolvedSpeech == speech.task, unreviewedTurn == speech.turn {
             session.continuity = vote
             if vote != priorVote, listeningAfterLaunch?.isCancelled == false,
-               case .direct(let head) = pending.first, let scene = basis, let trip,
-               protectedHead(head,in:scene,task:trip) != nil {
-                listeningAfterLaunch?.cancel()
+               case .direct(let head) = pending.first, let trip {
+                // A lightweight proposal has no stored screenshot. Wake the
+                // worker to re-sample metadata and verify the same application.
+                if head.selectedApplication, case .launch = head.action, waitingInput == vote.head {
+                    listeningAfterLaunch?.cancel()
+                } else if let scene = basis, protectedHead(head,in:scene,task:trip) != nil {
+                    listeningAfterLaunch?.cancel()
+                }
             }
         }
         // A continuity vote can only release a verified first target. It

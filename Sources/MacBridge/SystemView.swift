@@ -37,6 +37,40 @@ extension NSScreen {
         var ordinary:Bool { layer == 0 && bounds.width > 15 && bounds.height > 12 }
     }
 
+    // A restored or previously hidden browser window is not a new one.
+    // Compare opaque ids only within this application lifetime.
+    static func browserWindows(_ pid:pid_t) -> Set<UInt32>? {
+        guard pid > 0, let rows = CGWindowListCopyWindowInfo([.optionAll,.excludeDesktopElements],
+            kCGNullWindowID) as? [[String:Any]] else { return nil }
+        return Set(rows.compactMap { row in
+            guard (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+                  (row[kCGWindowLayer as String] as? NSNumber)?.intValue == 0 else { return nil }
+            return (row[kCGWindowNumber as String] as? NSNumber)?.uint32Value
+        })
+    }
+
+    struct WindowCreation {
+        let original:Focus
+        let display:Monitor
+        let windows:Set<UInt32>
+        init?(scene:Snapshot, windows:Set<UInt32>?) {
+            let f = scene.focus
+            guard !f.secure, !f.isDesktop, f.process > 0, f.launched != nil,
+                  BrowserNavigation.supports(f.bundle), let windows,
+                  f.window == 0 || windows.contains(f.window) else { return nil }
+            original = f
+            display = scene.monitor
+            self.windows = windows
+        }
+
+        func accepts(_ f:Focus, bounds:CGRect?, focused:(CGRect) -> Bool) -> Bool {
+            guard f.process == original.process, f.launched == original.launched, f.bundle == original.bundle,
+                  !f.isDesktop, !f.secure, f.window != 0, !windows.contains(f.window),
+                  let bounds, !bounds.isEmpty, display.bounds.intersects(bounds) else { return false }
+            return focused(bounds)
+        }
+    }
+
     nonisolated static func windows(includeDesktop: Bool = false, browser: pid_t? = nil) -> [VisibleWindow] {
         let options: CGWindowListOption = includeDesktop ? .optionOnScreenOnly : [.optionOnScreenOnly, .excludeDesktopElements]
         guard
@@ -603,18 +637,27 @@ extension AccessibilityProbe {
             guard !application.isTerminated, let current = Self.frontWindow(identity.process) else { return false }
             return CFEqual(original, current)
         }
+        var isDocumentWindow: Bool {
+            guard isFront(), attribute(original,kAXModalAttribute) as? Bool != true,
+                  (attribute(original,"AXSheets") as? [Any])?.isEmpty != false else { return false }
+            return attribute(original,kAXSubroleAttribute) as? String == kAXStandardWindowSubrole
+        }
         // A selected completion is acceptable *during* typing. It must
         // never authorize Return. Check the field's actual AX window as
         // well as the application focus and the collapsed insertion point.
         func ownsInsertionPoint(in bounds:CGRect, units:Int) -> Bool {
-            guard units >= 0, !IsSecureEventInputEnabled(), SystemView.external == application,
-                  verifies(identity,bounds:bounds), isFront(),
-                  attribute(original,kAXModalAttribute) as? Bool != true,
-                  (attribute(original,"AXSheets") as? [Any])?.isEmpty != false else { return false }
+            insertionPoint(in:bounds,units:units) == .host
+        }
+        func insertionPoint(in bounds:CGRect, units:Int) -> EditorOverlay.Resolution {
+            guard units >= 0, !IsSecureEventInputEnabled() else { return .protectedInput }
+            guard SystemView.external == application else { return .application }
+            guard verifies(identity,bounds:bounds), isFront() else { return .missingWindow }
+            guard attribute(original,kAXModalAttribute) as? Bool != true,
+                  (attribute(original,"AXSheets") as? [Any])?.isEmpty != false else { return .modal }
             let app = AXUIElementCreateApplication(identity.process)
             AXUIElementSetMessagingTimeout(app,0.055)
             guard let raw = attribute(app,kAXFocusedUIElementAttribute),
-                  CFGetTypeID(raw) == AXUIElementGetTypeID() else { return false }
+                  CFGetTypeID(raw) == AXUIElementGetTypeID() else { return .missingField }
             let field = raw as! AXUIElement
             AXUIElementSetMessagingTimeout(field,0.055)
             let keys = [kAXRoleAttribute,kAXSubroleAttribute,"AXProtectedContent",kAXPositionAttribute,
@@ -625,17 +668,19 @@ extension AccessibilityProbe {
             guard AXUIElementGetPid(field,&pid) == .success, pid == identity.process,
                   AXUIElementCopyMultipleAttributeValues(field,keys as CFArray,[],&values) == .success,
                   let row = values as? [AnyObject], row.count == keys.count,
-                  let p = decodeProfile(Array(row.prefix(5))), !p.secure, p.area == identity.editorArea,
-                  [kAXTextFieldRole,kAXComboBoxRole].contains(p.role),
-                  identity.field == "\(p.role)-\(CFHash(field))", row[5] as? Bool == true,
-                  CFGetTypeID(row[6]) == AXUIElementGetTypeID(), CFEqual(row[6],original),
-                  let size = row[7] as? NSNumber, CFGetTypeID(size) == CFNumberGetTypeID(),
-                  Int(exactly:size.doubleValue) == units, CFGetTypeID(row[8]) == AXValueGetTypeID()
-            else { return false }
+                  let p = decodeProfile(Array(row.prefix(5))) else { return .inaccessible }
+            guard !p.secure else { return .protectedInput }
+            guard p.area == identity.editorArea, [kAXTextFieldRole,kAXComboBoxRole].contains(p.role),
+                  identity.field == "\(p.role)-\(CFHash(field))", row[5] as? Bool == true else { return .field }
+            guard CFGetTypeID(row[6]) == AXUIElementGetTypeID(), CFEqual(row[6],original) else { return .window }
+            guard let size = row[7] as? NSNumber, CFGetTypeID(size) == CFNumberGetTypeID(),
+                  CFGetTypeID(row[8]) == AXValueGetTypeID() else { return .inaccessible }
+            guard Int(exactly:size.doubleValue) == units else { return .textLength }
             var range = CFRange()
-            return AXValueGetValue(row[8] as! AXValue,.cfRange,&range) &&
-                range.location == units && range.length == 0 && isFront() &&
-                SystemView.external == application && !IsSecureEventInputEnabled()
+            guard AXValueGetValue(row[8] as! AXValue,.cfRange,&range) else { return .inaccessible }
+            guard range.location == units, range.length == 0 else { return .selection }
+            guard isFront(), SystemView.external == application else { return .window }
+            return IsSecureEventInputEnabled() ? .protectedInput : .host
         }
         func raise(_ focus: Focus, bounds: CGRect) -> Bool {
             guard verifies(focus, bounds: bounds) else { return false }

@@ -31,6 +31,15 @@ package struct SpeechRequest: Sendable, Equatable {
     // including after a focus change or a slow driver call.
     var requiresBoundaryCheck: Bool { waitsForBoundary || inferredEnd != nil }
 
+    // Replacing a discarded proposal can overlap a read of the new
+    // words with the next frame. Never carry over the proposed string.
+    var canPrepareReplacementValue: Bool {
+        guard purpose == .extend, amendment, step == 0, !checksCompletion, !checksPause,
+              !editorOnly, !scansList, correctionStart == nil, !revisedOpening else { return false }
+        return (!explicitContinuation && !preservesFirst) ||
+            (explicitContinuation && preservesFirst && anchoredFirst)
+    }
+
     // A scored extension can arrive before or after the transcript timer.
     // The timer alone never proves that the microphone is quiet.
     fileprivate mutating func inferBoundary(at now:ContinuousClock.Instant) {
@@ -40,6 +49,8 @@ package struct SpeechRequest: Sendable, Equatable {
     }
     var preservesFirst = false
     var anchoredFirst = false
+    enum Effect: String, Sendable { case unspecified, operation, fresh }
+    var effect: Effect = .unspecified
     // The model retired an admitted opening before delivery. This scopes
     // speculative restarts and blind reads, never authorization.
     var revisedOpening = false
@@ -122,6 +133,7 @@ struct SpeechTimeline {
         let task: UUID
         let revision: Int
         let until: ContinuousClock.Instant
+        var preparingOnly = false
     }
     private(set) var continuity: Continuity?
     // A weaker score after a posted operation can request a read of
@@ -143,6 +155,16 @@ struct SpeechTimeline {
     private var notice:Notice?
     private var rolling: (request:SpeechRequest, signal:LiveDecision.Speech)?
     var hasAmendment:Bool { rolling != nil }
+    // A ready score for a longer spelling carries the same operation.
+    // Only the unsolicited amendment is collected. The worker may still
+    // pull an independent next step, and cancellation always wins.
+    var cumulativeUpdate:Bool {
+        guard let (next,signal) = rolling, next.purpose == .extend, next.amendment,
+              next.task != nil, !next.checksPause, !next.checksCompletion,
+              !next.scansList, next.correctionStart == nil else { return false }
+        return signal.stage == .ready && (signal.revision == nil || signal.revision == .independent) &&
+            !signal.requiresFreshEffect
+    }
     func canReviewCorrection(_ next:SpeechRequest,for task:UUID) -> Bool {
         guard let prior, prior.id == next.id, prior.turn == next.turn,
               prior.purpose == .plan, prior.step == 0, prior.task == nil || prior.task == task,
@@ -574,6 +596,16 @@ struct SpeechTimeline {
                 claim.amendment && !repair && !replan
         }
         claim.explicitContinuation = signal.revision == .supplement || claim.preservesFirst
+        if purpose != .observe && !checksPause && !disputed {
+            if signal.requiresFreshEffect { claim.effect = .fresh }
+            else if signal.route.text { claim.effect = .operation }
+            if let prior, prior.id == identity, prior.turn == turn,
+               prior.task == nil || prior.task == progress.task, claim.amendment,
+               prior.revision > interruptedThrough, !repair,
+               claim.preservesFirst || claim.anchoredFirst || signal.revision == .supplement {
+                if prior.effect == .fresh || claim.effect == .unspecified { claim.effect = prior.effect }
+            }
+        }
         claim.scansList = signal.revision == .scan
         claim.editorOnly = editorOnly
         if replan { claim.revisedOpening = true }
@@ -625,6 +657,17 @@ struct SpeechTimeline {
         // a later, unambiguous verdict. Do not start a competing review yet.
         if (!paused && (disputed || incremental || checksPause)) || (disputed && responding) {
             rolling = (claim,signal)
+            // A ready decision can both extend the argument and confirm an
+            // already-planned, independent opening. Do not consume the tail
+            // or turn the vote itself into a new request.
+            if !paused, !disputed, !checksPause, !pendingArgument, !provisional,
+               claim.preservesFirst, claim.anchoredFirst, !claim.revisedOpening,
+               claim.correctionStart == nil, !claim.editorOnly, !claim.scansList,
+               let task = claim.task, let prior, prior.revision > max(closedThrough,interruptedThrough),
+               !prior.requiresBoundaryCheck, prior.effect != .fresh, claim.effect != .fresh {
+                continuity = Continuity(head:prior,task:task,revision:span.revision,
+                                        until:item.arrived + SpeechCadence.associationLimit,preparingOnly:true)
+            }
             reason = disputed || checksPause ? "correctionPending" : "amendmentBuffered"
             return .updated
         }
