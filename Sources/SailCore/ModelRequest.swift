@@ -14,6 +14,7 @@ struct ModelPacket: Sendable {
     var candidates: Int?
     var verifyingPrior = false
     var verifyingCorrection = false
+    var toolSource:String?
     var pendingEntry:Int?
     var workspace: WorkspaceTools = []
     var otherWindow: UInt32?
@@ -32,7 +33,8 @@ struct ModelPacket: Sendable {
         if openTask {
             var result = Proposal([])
             result.openReading = try OpenTaskReading.decode(text,candidates:candidates,verifying:verifyingPrior,
-                                                            correcting:verifyingCorrection,pendingEntry:pendingEntry)
+                                                            correcting:verifyingCorrection,pendingEntry:pendingEntry,
+                                                            toolSource:toolSource)
             return result
         }
         if let controls { return try controls.decode(text) }
@@ -481,7 +483,8 @@ enum ModelRequest {
             data["goal"] = context?.trip.goal
             if let assignment = context?.assignment {
                 data["candidates"] = assignment.candidates.map(\.payload)
-                instruction += "\n" + OpenTaskReading.assignmentGuide
+                instruction = OpenTaskReading.assignmentGuide
+                if assignment.offersTool { instruction += "\n" + OpenTaskReading.inlineToolGuide }
                 if let pendingEntry {
                     data["activeEntry"] = pendingEntry
                     instruction += "\nactiveEntry 是原窗口仍有输入焦点且未提交的候选编号。仅当本轮明确要求执行当前可见的普通检索、查询词和归属完全一致时，可直接提议 gesture=submit_entry，candidate 必须为该编号，relation=extend，complete=true，route=automatic，planFirst=false，x、y、lines 为 0。不得重输或修改内容。发送、付款、账号、隐私、表单、存在歧义或改口时禁用。"
@@ -642,7 +645,8 @@ enum ModelRequest {
             } else if review != nil {
                 body["response_format"] = OpenTaskReading.format(assignment:context.assignment != nil,
                     verifying:context.assignment?.requiresReview == true,correcting:context.assignment?.request.correctionStart != nil,
-                    pendingEntry:pendingEntry != nil)
+                    pendingEntry:pendingEntry != nil,candidates:context.assignment?.candidates.count,
+                    offersTool:context.assignment?.offersTool == true)
                 body["max_tokens"] = 192
             } else if context.trip.planFirst, position == nil, !images.isEmpty { body["plan_first"] = true }
         }
@@ -658,6 +662,7 @@ enum ModelRequest {
                            openTask:review != nil, candidates:context?.assignment?.candidates.count,
                            verifyingPrior:context?.assignment?.requiresReview == true,
                            verifyingCorrection:context?.assignment?.request.correctionStart != nil,
+                           toolSource:context?.assignment?.offersTool == true ? context?.assignment?.words : nil,
                            pendingEntry:pendingEntry, workspace:workspace,
                            otherWindow:workspace.contains(.sibling) ? context?.scene.otherWindow : nil, preparedID:preparedID)
     }
@@ -1482,7 +1487,7 @@ extension ModelPlanner {
                         "messages":[["role":"system","content":guide],
                                     ["role":"user","content":String(decoding:content,as:UTF8.self)]],
                         "response_format":completing ? OpenTaskReading.completionFormat(scored:floor != nil) :
-                            OpenTaskReading.format(assignment:true,correcting:true,checkingInput:true)]
+                            OpenTaskReading.format(assignment:true,correcting:true,checkingInput:true,candidates:1)]
         var request = URLRequest(url:try settings.endpoint())
         request.httpMethod = "POST"
         request.httpBody = try JSONSerialization.data(withJSONObject:body,options:.sortedKeys)

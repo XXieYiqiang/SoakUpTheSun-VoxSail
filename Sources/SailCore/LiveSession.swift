@@ -13,10 +13,11 @@ public enum LiveSession {
         public let answer: String
         package var measuresSelection = false
         package var usesContinuity = false
+        package var usesActivation = false
     }
     static func proposal(
         offer: String, key: String, wake: String, video: Bool = true, classify: Bool = false, operating: Bool = false,
-        api: LiveAPI = LiveAPI(), measuringSelection:Bool = false, continuity:Bool = false
+        api: LiveAPI = LiveAPI(), measuringSelection:Bool = false, continuity:Bool = false, activation:Bool = false
     ) throws -> URLRequest {
         try SpeechChannel.validateKey(key)
         guard !operating || video else { throw SailError("实时操作需要选择显示器。") }
@@ -46,7 +47,7 @@ public enum LiveSession {
         if operating {
             session["triggers"] = [LiveOperator.trigger(planning:api.usesLuna,
                 measuringSelection:measuringSelection && api.model == Self.model,
-                continuity:continuity && api.model == Self.model)]
+                continuity:continuity && api.model == Self.model,activation:activation)]
             session["speech_eagerness"] = "high"
             session["delegation"] = api.usesLuna ? LiveOperator.decisionDelegation : ["type": "client"]
             session["instructions"] = """
@@ -126,13 +127,13 @@ public enum LiveSession {
     public static func start(
         offer: String, key: String, wake: String, video: Bool = true, classify: Bool = false, operating: Bool = false,
         api: LiveAPI = LiveAPI(), reconnecting:Bool = false, measuringSelection:Bool = false,
-        continuity:Bool = true
+        continuity:Bool = true, activation:Bool = true
     ) async throws -> Agreement {
         try Task.checkCancellation()
         let extended = continuity && operating && api.usesLuna && !measuringSelection && api.model == Self.model
         let request = try proposal(
             offer: offer, key: key, wake: wake, video: video, classify: classify, operating: operating,
-            api: api, measuringSelection:measuringSelection, continuity:extended)
+            api: api, measuringSelection:measuringSelection, continuity:extended, activation:extended && activation)
         let cfg = URLSessionConfiguration.ephemeral
         cfg.urlCache = nil
         cfg.httpCookieStorage = nil
@@ -158,8 +159,11 @@ public enum LiveSession {
                    let message = try? JSONSerialization.jsonObject(with:detail) as? [String:Any],
                    let failure = message["error"] as? [String:Any],
                    let field = failure["param"] as? String, field.hasPrefix("session.triggers") {
+                    // Negotiate down one level at a time. A server that
+                    // rejects a new choice may still support continuity.
                     return try await start(offer:offer,key:key,wake:wake,video:video,classify:classify,
-                                           operating:operating,api:api,reconnecting:reconnecting,continuity:false)
+                                           operating:operating,api:api,reconnecting:reconnecting,
+                                           continuity:activation,activation:false)
                 }
                 if let rejection = rejection(status: http.statusCode, body: detail) { throw rejection }
                 throw StatusFailure(http.statusCode)
@@ -180,6 +184,7 @@ public enum LiveSession {
             var agreement = try decode(data, video:video)
             agreement.measuresSelection = operating && api.usesLuna && api.model == Self.model && measuringSelection
             agreement.usesContinuity = extended
+            agreement.usesActivation = extended && activation
             return agreement
         } catch let error as StatusFailure {
             if reconnecting, error.isTransient { throw RetryableLinkFailure() }

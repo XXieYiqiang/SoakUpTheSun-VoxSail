@@ -48,6 +48,7 @@ package struct SpeechRequest: Sendable, Equatable {
         inferredEnd = now
     }
     var applicationSpelling: SpeechEnvelope.ApplicationSpelling?
+    var selectedApplication:String?
     var selection: LocalIntent.Selection?
     var preservesFirst = false
     var anchoredFirst = false
@@ -84,6 +85,15 @@ package struct SpeechRequest: Sendable, Equatable {
     package var measuredSelection: FirstToolSelection?
     package var decisionSource: String?
     var interruptedThrough = 0
+
+    // Some sessions do not provide a continuity score. A ready decision
+    // still authorizes new planning, never reuse of the old first step.
+    fileprivate var readyWithoutContinuity = false
+    var authorizesPlan: Bool {
+        (anchoredFirst || readyWithoutContinuity) && !revisedOpening && !requiresBoundaryCheck && !editorOnly &&
+            !scansList && correctionStart == nil && !checksPause && !checksCompletion
+    }
+    var currentOpening: Bool { anchoredFirst && authorizesPlan }
 
     func continues(_ previous:SpeechRequest) -> Bool {
         !previous.waitsForBoundary && explicitContinuation && extendsCoverage(of:previous)
@@ -139,7 +149,9 @@ struct SpeechTimeline {
         let task: UUID
         let revision: Int
         let until: ContinuousClock.Instant
-        var preparingOnly = false
+        // A vote about the prefix alone cannot validate a location, a
+        // shortcut or a payload. Only an already selected app is eligible.
+        var activationOnly = false
     }
     private(set) var continuity: Continuity?
     // A weaker score after a posted operation can request a read of
@@ -399,7 +411,8 @@ struct SpeechTimeline {
                          canPlan: Bool, pendingArgument: Bool, openQuote:Bool = false,
                          provisional: Bool = false, paused: Bool = false,
                          executing:Bool = false, completed:Bool = false,
-                         repair:Bool = false, correctionStart:Int? = nil, checksPause:Bool = false) -> Verdict {
+                         repair:Bool = false, correctionStart:Int? = nil, checksPause:Bool = false,
+                         applicationNames:Set<String> = []) -> Verdict {
         guard !invalid, turn == span.turn, let item = span.fragment(source),
               item.revision > closedThrough, item.revision > lastDecision, item.revision > lastClaim,
               let began else { reason = "superseded"; return .ignore }
@@ -461,15 +474,28 @@ struct SpeechTimeline {
             reason = canPlan ? "missingEvidence" : "closed"
             return .decline
         }
-        // An idle, unissued first step can have conflicting stage and
-        // confidence evidence. Freeze its proposal. Only a new, complete
-        // dual-score verdict may resolve a low-confidence ready signal.
+        // Scope the two decisions independently. The first-step score is
+        // needed to authorize new work. A lower score on a longer source
+        // does not cancel an already authorized opening when the model
+        // explicitly attests that its destination has not changed.
         let unissued = signal.scores.addressed >= floor &&
             !pendingArgument && !repair && correctionStart == nil && !checksPause &&
             uninterrupted && executing && progress.task != nil && progress.step == 0 &&
             prior?.id == identity && prior?.step == 0 && prior?.purpose == .plan &&
             (prior?.task == nil || prior?.task == progress.task) &&
             !item.formatting && end.bytes.upperBound > prefixEnd
+        let keepsOpening = unissued && !openQuote && !provisional && !signal.requiresFreshEffect &&
+            (signal.firstIntact ?? 0) >= floor && signal.stage == .ready &&
+            (signal.revision == nil || signal.revision == .independent) &&
+            progress.task == span.admittedOwner && prior?.currentOpening == true && prior?.effect != .fresh
+        if keepsOpening, signal.scores.actionable < floor, let prior, let task = progress.task {
+            // No request, new goal, or correction. Expire on the next
+            // microphone packet, even if its verdict is still in flight.
+            continuity = Continuity(head:prior,task:task,revision:span.revision,
+                                    until:item.arrived + SpeechCadence.associationLimit,activationOnly:true)
+            reason = "openingUnchanged"
+            return .collect
+        }
         let completion: SpeechRequest.Completion?
         if unissued, signal.revision == .unchanged, signal.stage == .unfinished, signal.scores.actionable >= floor {
             completion = .unchanged
@@ -602,6 +628,8 @@ struct SpeechTimeline {
         // task or even one recorded effect ends this reuse opportunity.
         claim.anchoredFirst = (signal.firstIntact ?? 0) >= floor && signal.stage == .ready &&
             signal.revision == nil && !repair
+        claim.readyWithoutContinuity = signal.firstIntact == nil && signal.stage == .ready &&
+            signal.revision == nil && signal.ready(at:floor) && !repair && !disputed
         if let prior, purpose == .extend, executing, progress.step == 0, prior.step == 0,
            prior.id == identity, prior.turn == turn, prior.task == nil || prior.task == progress.task,
            prior.revision > closedThrough, signal.stage == .ready, signal.revision == nil {
@@ -632,6 +660,10 @@ struct SpeechTimeline {
         if claim.anchoredFirst, claim.step == 0, !claim.revisedOpening, !openQuote, !disputed,
            !checksPause, !signal.requiresFreshEffect {
             claim.applicationSpelling = span.applicationSpelling
+            if signal.activatesApplication, purpose == .plan, progress.task == nil, !claim.amendment,
+               !pendingArgument, !provisional, !editorOnly {
+                claim.selectedApplication = span.terminalApplication(in:applicationNames)
+            }
         }
         claim.scansList = signal.revision == .scan
         claim.editorOnly = editorOnly
@@ -693,7 +725,7 @@ struct SpeechTimeline {
                let task = claim.task, let prior, prior.revision > max(closedThrough,interruptedThrough),
                !prior.requiresBoundaryCheck, prior.effect != .fresh, claim.effect != .fresh {
                 continuity = Continuity(head:prior,task:task,revision:span.revision,
-                                        until:item.arrived + SpeechCadence.associationLimit,preparingOnly:true)
+                                        until:item.arrived + SpeechCadence.associationLimit,activationOnly:true)
             }
             reason = disputed || checksPause ? "correctionPending" : "amendmentBuffered"
             return .updated

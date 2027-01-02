@@ -417,6 +417,7 @@ struct SpeechDecision {
         return fragment.id
     }
     var progress: Progress { Progress(task:context.task,step:context.step) }
+    var applicationNames: Set<String> { context.applicationNames }
     var executing: Bool { context.task != nil && context.phase.active && context.phase != .paused }
     var completed: Bool { context.task != nil && context.phase == .finished }
 

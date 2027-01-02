@@ -556,7 +556,8 @@ public enum DuplexStatus: Sendable {
             omni = OmniSession(operating:operating,wake:options.policy.wake)
         } else if operating {
             stream = LiveOperator(id:agreement.id,decisions:api.usesLuna,afterTurn:speechTurn,currentProtocol:true,planningPercent:api.effectivePlanningPercent,
-                                  measuringSelection:agreement.measuresSelection,allowContinuity:agreement.usesContinuity)
+                                  measuringSelection:agreement.measuresSelection,allowContinuity:agreement.usesContinuity,
+                                  allowActivation:agreement.usesActivation)
         } else {
             captions = LiveCaptions(id:agreement.id,policy:options.policy,classify:options.classify)
         }

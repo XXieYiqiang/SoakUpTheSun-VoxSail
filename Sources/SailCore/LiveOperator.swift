@@ -23,9 +23,10 @@ public struct LiveOperator {
         let route = LiveDecision.Question.target.definition(planning:true)
         return ["type": "decisions", "decisions": ["model": advisor, "questions": [route]] as [String: Any]]
     }
-    static func trigger(planning: Bool, measuringSelection:Bool = false, continuity:Bool = false) -> [String: Any] {
+    static func trigger(planning: Bool, measuringSelection:Bool = false, continuity:Bool = false,
+                        activation:Bool = false) -> [String: Any] {
         let keys: [LiveDecision.Question] = planning ? [.userRequest, .firstStep, .stage] : [.userRequest, .firstStep]
-        var questions = keys.map { $0.definition(planning:planning) }
+        var questions = keys.map { $0.definition(planning:planning,activation:activation && continuity && !measuringSelection) }
         if planning, measuringSelection { questions.append(FirstToolSelection.question) }
         else if planning, continuity { questions.append(LiveDecision.continuityQuestion) }
         return LiveDecision.trigger(questions)
@@ -320,6 +321,7 @@ public struct LiveOperator {
     private let decisions: Bool
     private let measuringSelection: Bool
     private let allowContinuity: Bool
+    private let allowActivation: Bool
     // A negotiated connection starts with its own vocabulary. A compatible
     // reader may infer it once, only from a correlated, complete decision.
     private var vocabulary: LiveDecision.Vocabulary?
@@ -601,7 +603,8 @@ public struct LiveOperator {
         // A local continuity vote carries no planning or handoff rights.
         // It can only attest an existing, independently verified target.
         let retaining = modelStream && !quiet && scores != nil
-        let vote = retaining ? timeline.continuity : nil
+        let vote = retaining || (modelStream && scores != nil && timeline.continuity?.activationOnly == true)
+            ? timeline.continuity : nil
         // A withheld decision still belongs to the last spoken fragment.
         // Formatting can follow it without another vote. The public claim
         // below keeps the full revision so a late answer cannot cross it.
@@ -631,7 +634,7 @@ public struct LiveOperator {
         } else { allowance = .zero }
         return OpenSpeech(task:owner,step:speech.progress.step,turn:turn,revision:revision,
                           words:words,prefix:committed,quiet:quiet,awaitingVerdict:modelStream && scores == nil,
-                          reviewAllowance:allowance,retainOnly:retaining,checksTail:checksTail,
+                          reviewAllowance:allowance,retainOnly:retaining || vote?.activationOnly == true,checksTail:checksTail,
                           checksDelivery:modelStream && quiet && scores != nil &&
                             timeline.checksDelivery(of:source,progress:speech.progress),continuity:vote)
     }
@@ -765,9 +768,11 @@ public struct LiveOperator {
         return String(directed.dropFirst(committed.count)).trimmed
     }
     public init(id: String, decisions: Bool = true, afterTurn:Int = 0, currentProtocol: Bool = false,
-                planningPercent:Int = 70, measuringSelection:Bool = false, allowContinuity:Bool = true) {
+                planningPercent:Int = 70, measuringSelection:Bool = false, allowContinuity:Bool = true,
+                allowActivation:Bool = false) {
         self.measuringSelection = currentProtocol && decisions && measuringSelection
         self.allowContinuity = currentProtocol && decisions && allowContinuity && !measuringSelection
+        self.allowActivation = self.allowContinuity && allowActivation
         speech.planningFloor = Double(min(100,max(50,planningPercent))) / 100
         vocabulary = currentProtocol ? .current : nil
         turn = max(0,afterTurn)
@@ -1335,7 +1340,8 @@ public struct LiveOperator {
         let syntax = SpeechSyntax(control)
         let refused = LocalIntent.explicitRefusal(words)
         let explicitRefusal = syntax.reported || syntax.negative || refused
-        let brake = !speech.answering && (explicitRefusal || syntax.brake != nil) && !ConversationCue.hasReplacement(words)
+        let replacement = ConversationCue.hasReplacement(words)
+        let brake = !speech.answering && (explicitRefusal || syntax.brake != nil) && !replacement
         // A brake with a new clause can refer to a prior task in terms
         // the local grammar does not know. Require an addressed, ready
         // verdict AND a separate, grounded correction before planning it.
@@ -1345,7 +1351,7 @@ public struct LiveOperator {
         let correction = signal?.revision == .refining ||
             (signal?.stage == .unfinished && signal?.revision == nil && syntax.brake != nil)
         let mayReviewCorrection = speech.executing ||
-            (speech.progress.task == nil && committed.isEmpty && ConversationCue.hasReplacement(words))
+            (speech.progress.task == nil && committed.isEmpty && replacement)
         let correctionStart = correction && mayReviewCorrection && !speech.answering &&
             !explicitRefusal && words.utf8.starts(with:committed.utf8) &&
             words.utf8.count > committed.utf8.count ? committed.utf8.count : nil
@@ -1378,14 +1384,19 @@ public struct LiveOperator {
         } == true
         let pendingArgument = (openQuote && (quotedOnly || speech.answering || explicitRefusal || brake)) ||
             (!speech.answering && SpeechLexicon.acknowledgement(words))
-        let unscoped = signal?.route == .automatic && signal?.revision == nil &&
-            signal?.stage == .ready && !speech.answering && committed.isEmpty
-        let provisional = unscoped && (emptyResponse || SpokenContinuation.incompleteHead(words))
+        // Picking a tool does not supply a missing target. An address
+        // alone may prepare the surface but cannot occupy an intent.
+        let opening = signal?.revision == nil && signal?.stage == .ready && !speech.answering && committed.isEmpty
+        let provisional = opening && (emptyResponse ||
+            (signal?.route == .automatic && SpokenContinuation.incompleteHead(words)))
+        let directTarget = !speech.answering && !explicitRefusal && !replacement &&
+            syntax.brake == nil && !syntax.literal
         let outcome = timeline.assess(signal,source:source,span:envelope,progress:speech.progress,
                                       floor:speech.planningFloor,at:now,canPlan:allowed,
                                       pendingArgument:pendingArgument,openQuote:openQuote,provisional:provisional,paused:quiet,
                                       executing:speech.executing && !speech.answering,completed:speech.completed,
-                                      repair:repair,correctionStart:correctionStart,checksPause:checksPause)
+                                      repair:repair,correctionStart:correctionStart,checksPause:checksPause,
+                                      applicationNames:directTarget ? speech.applicationNames : [])
         routingReason = timeline.reason
         if case .ignore = outcome { return .none }
         scores = signal?.scores
@@ -1533,7 +1544,7 @@ public struct LiveOperator {
                                 automaticAfterPause: Bool) -> Effect {
         routingReason = "unbound"
         let result = verdict.speech(planning:decisions,accepting:vocabulary,measuringSelection:measuringSelection,
-                                    allowContinuity:allowContinuity)
+                                    allowContinuity:allowContinuity,allowActivation:allowActivation)
         if modelStream || (speech.automaticSession && vocabulary == .current && revision == 0) {
             return modelDecision(verdict,signal:result,now:now,automatic:automaticAfterPause || revision == 0)
         }

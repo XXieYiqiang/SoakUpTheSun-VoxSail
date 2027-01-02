@@ -143,15 +143,19 @@ public enum LocalIntent: Equatable, Sendable {
         private let anchor: String
 
         init?(tool:Tool, quote:String, speech:OpenSpeech) {
-            let source = speech.words.trimmed
             guard speech.checksTail, !speech.awaitingVerdict, !speech.checksDelivery,
-                  speech.step == 0 || (speech.step == 1 && tool == .search),
-                  !quote.isEmpty, quote.utf8.elementsEqual(quote.trimmed.utf8),
+                  speech.step == 0 || (speech.step == 1 && tool == .search) else { return nil }
+            self.init(tool:tool,quote:quote,words:speech.words,prefix:speech.prefix)
+        }
+
+        init?(tool:Tool, quote:String, words:String, prefix:String = "") {
+            let source = words.trimmed
+            guard !quote.isEmpty, quote.utf8.elementsEqual(quote.trimmed.utf8),
                   let match = source.range(of:quote,options:.literal),
                   source[match].utf8.elementsEqual(quote.utf8),
                   source.range(of:quote,options:[.literal,.backwards]) == match,
                   source.range(of:quote,options:[.caseInsensitive,.widthInsensitive]) == match,
-                  source[..<match.upperBound].utf8.count > speech.prefix.trimmed.utf8.count else { return nil }
+                  source[..<match.upperBound].utf8.count > prefix.trimmed.utf8.count else { return nil }
             self.tool = tool
             self.range = source[..<match.lowerBound].utf8.count..<source[..<match.upperBound].utf8.count
             anchor = source

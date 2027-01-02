@@ -29,11 +29,17 @@ import Foundation
         let touched: TimeInterval
         var uncertain: Bool
         var editor:ActionLedger.EntryFact?
+        // Zero recorded steps alone cannot distinguish a failed plan from
+        // an event posted just before the driver lost its callback.
+        var unissued = false
+        var activatedOnly = false
         var payload: [String:Any] {
             var result:[String:Any] = ["goal":entry.request, "state":entry.phase, "steps":entry.count, "result":entry.result,
              "issuedUnknown":uncertain, "recent":entry.steps.suffix(4).map {
                 ["action":$0.action, "result":$0.outcome]
              }]
+            if unissued { result["notSent"] = true }
+            if activatedOnly { result["activationOnly"] = true }
             switch editor {
             case .unsubmitted: result["entryState"] = "written"
             case .submitted: result["entryState"] = "submitted"
@@ -49,6 +55,13 @@ import Foundation
         let candidates: [Fact]
         let deadline: TimeInterval
         var requiresReview: Bool { candidates.contains(where:\.uncertain) }
+        // Only a fully scoped tool request with no previous payload can
+        // select a tool while resolving its relationship to the old task.
+        var offersTool: Bool {
+            request.route == .tools && request.currentOpening && request.effect != .fresh &&
+                (request.purpose == .plan || request.purpose == .extend) &&
+                !candidates.isEmpty && candidates.allSatisfy { $0.unissued || $0.activatedOnly }
+        }
         var unsubmittedEntry:(slot:Int,version:UUID)? {
             guard !requiresReview, let id = request.task, request.effect != .fresh,
                   request.correctionStart == nil, !request.checksPause, !request.checksCompletion,
@@ -82,7 +95,7 @@ import Foundation
     private(set) var active: UUID?
     private(set) var epoch = UUID()
     nonisolated static let lifetime: TimeInterval = 30
-    static let limit = 3
+    nonisolated static let limit = 3
 
     func reset() {
         epoch = UUID()
@@ -110,8 +123,14 @@ import Foundation
         let entry = ConversationHistory.entry(trip,status:detail)
         if !Boundary.sensitive(trip.goal), !ConversationHistory.privateContent(trip.goal) {
             let editor = ledger?.entryFact(for:trip.id,fields:fields,request:entry.request)
+            let unissued = trip.steps.isEmpty && !uncertain && editor == nil && previousTask[trip.id] == nil &&
+                ledger?.hasDeliveryOrClaim(trip.id) == false
+            let activated = !uncertain && editor == nil && previousTask[trip.id] == nil &&
+                trip.steps.count == 1 && trip.steps.first?.delivery == .desktop &&
+                trip.speechCoverage.launched != nil && ledger?.hasDeliveryOrClaim(trip.id) == true &&
+                ledger?.pending(trip.id) == false
             recent.insert(Fact(id:trip.id,display:display,entry:entry,touched:now,
-                               uncertain:uncertain,editor:editor),at:0)
+                               uncertain:uncertain,editor:editor,unissued:unissued,activatedOnly:activated),at:0)
             var count = 0
             recent.removeAll { fact in
                 if fact.uncertain { return false }
@@ -168,7 +187,8 @@ import Foundation
               fact.uncertain || now - fact.touched <= Self.lifetime else { return false }
         return recent.contains {
             $0.id == fact.id && $0.display == display && $0.touched == fact.touched &&
-                $0.entry.count == fact.entry.count && $0.uncertain == fact.uncertain
+                $0.entry.count == fact.entry.count && $0.uncertain == fact.uncertain &&
+                $0.unissued == fact.unissued && $0.activatedOnly == fact.activatedOnly
         }
     }
 
@@ -284,10 +304,24 @@ import Foundation
         return Array(selected.prefix(Self.limit))
     }
 
+    // A later version of the same microphone request can supersede a
+    // failed, unissued prefix. It must cover the prefix, not splice in
+    // another goal or carry authority across a correction.
+    private func covers(_ next:SpeechRequest, words:String, previous:Intent?, task:UUID) -> Bool {
+        guard let previous, previous.revision?.trip == task, previous.request.step == 0,
+              previous.request.purpose == .plan || previous.request.purpose == .extend,
+              previous.request.correctionStart == nil, !previous.request.checksPause,
+              !previous.request.editorOnly, !previous.request.scansList,
+              next.extendsCoverage(of:previous.request), let prior = previous.revision?.spoken.trimmed,
+              !prior.isEmpty, words.trimmed.utf8.starts(with:prior.utf8),
+              words.trimmed.utf8.count > prior.utf8.count else { return false }
+        return true
+    }
+
     /// Only an exact source revision can update an intent. A subsequent
     /// turn may provide new instructions, but cannot revive a retired run.
     func assign(_ request: SpeechRequest, words: String, trip: Trip?, display: UInt32?,
-                phase: TravelPhase, now: TimeInterval) -> Assignment {
+                phase: TravelPhase, now: TimeInterval, ledger:ActionLedger? = nil) -> Assignment {
         let previous = intents[request.id]
         guard request.turn >= latestTurn, request.revision > (previous?.request.revision ?? 0),
               request.turn > latestTurn || active == request.id || previous != nil else { return .ignored }
@@ -343,19 +377,32 @@ import Foundation
             }
             return .append(LiveRevision(trip:current.id,spoken:words,extending:current.goal))
         }
-        // The first packet of a turn is a plan even when the speaker
-        // started before the previous worker retired. Let the model resolve
-        // that relationship from the scoped facts, including a failed step.
+        // A new, independently admitted plan needs no ownership inference
+        // if the retired worker never reached the driver. Keep its context
+        // for explicit continuations. Never revive its proposal or approval.
+        let facts = candidateFacts(display:display,now:now)
+        if same, phase == .failed, let trip, trip.phase == .failed, trip.steps.isEmpty,
+           request.task == trip.id, request.step == 0, request.authorizesPlan,
+           let active, let retired = active == request.id ? previous : intents[active],
+           case .needsUser = retired.state, retired.revision?.trip == trip.id,
+           let ledger, facts.first?.id == trip.id,
+           facts.allSatisfy({ $0.unissued && !ledger.hasDeliveryOrClaim($0.id) }) {
+            let newTurn = previous == nil && request.purpose == .plan &&
+                !request.amendment && retired.request.turn < request.turn
+            if newTurn || (active == request.id && covers(request,words:words,previous:previous,task:trip.id)) {
+                return .start
+            }
+        }
         let continuation = request.purpose == .plan && same && request.task == owner &&
             (phase == .failed || phase == .finished) && request.effect != .fresh &&
-            candidateFacts(display:display,now:now).contains {
+            facts.contains {
                 $0.id == owner && $0.entry.count == request.step &&
                     (phase == .failed || $0.uncertain || $0.editor != nil)
             }
         let review = request.purpose == .resolve || request.purpose == .extend || request.purpose == .repair ||
                      (phase.active && request.purpose == .plan) || request.amendment || continuation
         if review {
-            var selected = candidateFacts(display:display,now:now)
+            var selected = facts
             if request.checksCompletion {
                 guard request.amendment, request.correctionStart == 0, request.step == 0,
                       active == request.id, previous?.request.turn == request.turn,
@@ -378,6 +425,23 @@ import Foundation
                                         deadline:now + Self.lifetime))
         }
         return .start
+    }
+
+    // Completion checks are read-only work on one incomplete prefix.
+    // A newer, fully admitted spelling makes that question obsolete. This
+    // never releases an explicit correction, pause or prior submission.
+    func replacesCompletion(_ assessment:Assessment, with request:SpeechRequest, words:String,
+                            task:Trip, display:UInt32?, now:TimeInterval, ledger:ActionLedger) -> Bool {
+        let prefix = assessment.request
+        guard prefix.checksCompletion, !prefix.checksPause, prefix.purpose == .repair,
+              request.authorizesPlan, request.extendsCoverage(of:prefix),
+              request.task == task.id, request.step == 0, task.steps.isEmpty,
+              active == request.id, owner == task.id, now < assessment.deadline,
+              words.utf8.starts(with:assessment.words.utf8), words.utf8.count > assessment.words.utf8.count,
+              assessment.candidates.count == 1, let fact = assessment.candidates.first,
+              fact.unissued, fact.id == prefix.task, stillValid(fact,display:display,now:now),
+              !ledger.hasDeliveryOrClaim(task.id), !ledger.hasDeliveryOrClaim(fact.id) else { return false }
+        return true
     }
 
     @discardableResult func block(_ request: SpeechRequest, _ reason: String) -> Assignment {

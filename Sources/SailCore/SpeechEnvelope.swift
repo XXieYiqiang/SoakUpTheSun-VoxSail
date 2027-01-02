@@ -122,6 +122,30 @@ struct SpeechEnvelope {
         else { return bytes(effectiveBytes) ?? "" }
         return prefix + suffix
     }
+
+    // The model supplied a role only. Resolve a single installed label
+    // spanning entire keyed transcript fragments at the end of this turn.
+    // No substring extraction inside a fragment or synthesized argument.
+    func terminalApplication(in names:Set<String>) -> String? {
+        guard intact, gap == nil, !names.isEmpty, !fragments.isEmpty,
+              contentEnd?.source != nil, !activeSpelling.contains(where:\.isNewline) else { return nil }
+        let source = activeSpelling.trimmed
+        let lower = addressJoin?.upperBound ?? startByte
+        var match:String?
+        for fragment in fragments.reversed() {
+            let start = fragment.bytes.lowerBound
+            guard start >= lower, fragment.source != nil else { break }
+            guard !fragment.formatting, let text = bytes(start..<totalBytes) else { continue }
+            let label = text.trimmed
+            guard names.contains(label.normalized), source.hasSuffix(label),
+                  Boundary.permitsAppName(label) else { continue }
+            let preceding = String(source.dropLast(label.count)).normalized
+            guard match == nil, !preceding.isEmpty, !names.contains(where:{ !$0.isEmpty && preceding.contains($0) })
+            else { return nil }
+            match = label
+        }
+        return match
+    }
     // Trim only a separately rejected address, never a parameter. A split
     // address can bridge formatting packets but not a change of speaker.
     mutating func joinSplitAddress(delta:String, start:Int?) {
